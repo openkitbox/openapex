@@ -11,6 +11,7 @@ pub mod instance;
 pub mod lifecycle;
 pub mod project;
 pub(crate) mod reload;
+mod rpc;
 pub mod runtime;
 pub mod service;
 mod session_retention;
@@ -26,14 +27,20 @@ pub use ox_llm::model_catalog;
 pub use ox_mcp as mcp;
 pub use ox_schema::{id, slug};
 pub use ox_tools as tool;
+pub use rpc::server::{
+    ConnectionHandler, HookFuture, RPC_SOCKET_NAME, RpcServer, ShutdownHook, rpc_socket_path,
+};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use salvo::Service;
 use salvo::conn::JoinedAcceptor;
 use salvo::prelude::*;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::api::AppState;
 use ox_core::config::Config;
@@ -318,6 +325,9 @@ pub struct ServeOptions {
     pub grace: Duration,
     pub socket_path: PathBuf,
     pub lock_path: PathBuf,
+    /// Independent local RPC socket. Kept explicit so isolated servers never
+    /// borrow the production `<home>/.ox/run/ox-rpc.sock` path.
+    pub rpc_socket_path: PathBuf,
 }
 
 impl Default for ServeOptions {
@@ -327,7 +337,55 @@ impl Default for ServeOptions {
             grace: Duration::from_secs(15),
             socket_path: ox_schema::paths::socket_path(),
             lock_path: ox_schema::paths::lock_path(),
+            rpc_socket_path: rpc_socket_path(),
         }
+    }
+}
+
+/// Owns the RPC accept loop until the HTTP composition has fully shut down.
+struct RpcListener {
+    stop: CancellationToken,
+    shutdown: Arc<CancellationToken>,
+    task: JoinHandle<()>,
+}
+
+impl RpcListener {
+    async fn start(state: &AppState, path: &Path) -> Result<Self> {
+        let server = RpcServer::bind(path).await?;
+        let stop = server.stop_token();
+        let shutdown = Arc::new(CancellationToken::new());
+        let service = Arc::new(Service::new(build_router(state.clone())));
+        let connection_shutdown = Arc::clone(&shutdown);
+        let connection_state = state.clone();
+        let handler: ConnectionHandler = Arc::new(move |stream| {
+            let service = Arc::clone(&service);
+            let state = connection_state.clone();
+            let shutdown = Arc::clone(&connection_shutdown);
+            Box::pin(async move {
+                rpc::server::serve_connection(stream, service, state, shutdown.child_token()).await;
+            })
+        });
+        let hook_shutdown = Arc::clone(&shutdown);
+        let hook: ShutdownHook = Arc::new(move || {
+            let shutdown = Arc::clone(&hook_shutdown);
+            Box::pin(async move { shutdown.cancel() })
+        });
+        let task = tokio::spawn(async move {
+            if let Err(error) = server.serve(handler, hook).await {
+                tracing::error!(%error, "local RPC server stopped with an error");
+            }
+        });
+        Ok(Self {
+            stop,
+            shutdown,
+            task,
+        })
+    }
+
+    async fn finish(self) {
+        self.shutdown.cancel();
+        self.stop.cancel();
+        let _ = self.task.await;
     }
 }
 
@@ -346,18 +404,24 @@ pub async fn run_with(config: Config, opts: ServeOptions) -> Result<()> {
     let outcome = async {
         if opts.exit_when_idle {
             let (state, router) = compose(config).await?;
-            serve_with(uds, state, router, Some(opts.grace), Signals::Handle).await
+            let rpc = RpcListener::start(&state, &opts.rpc_socket_path).await?;
+            let outcome = serve_with(uds, state, router, Some(opts.grace), Signals::Handle).await;
+            rpc.finish().await;
+            outcome
         } else {
             let tcp = TcpListener::new(config.listen.clone()).try_bind().await?;
             let (state, router) = compose(config).await?;
-            serve_with(
+            let rpc = RpcListener::start(&state, &opts.rpc_socket_path).await?;
+            let outcome = serve_with(
                 JoinedAcceptor::new(tcp, uds),
                 state,
                 router,
                 None,
                 Signals::Handle,
             )
-            .await
+            .await;
+            rpc.finish().await;
+            outcome
         }
     }
     .await;
@@ -453,6 +517,7 @@ pub async fn run_service(
                     return Err(error.into());
                 }
             };
+        let rpc = RpcListener::start(&state, &opts.rpc_socket_path).await?;
         let runtime = Arc::clone(&state.runtime);
         let stop = runtime.stop().clone();
         let runtime_for_watch = Arc::clone(&runtime);
@@ -473,7 +538,10 @@ pub async fn run_service(
         };
         let acceptor = JoinedAcceptor::new(tcp, uds);
         let serve = async { serve_with(acceptor, state, router, plan.idle, Signals::Handle).await };
-        run_after_registration(adoption, serve, || registration_guard.release()).await
+        let outcome =
+            run_after_registration(adoption, serve, || registration_guard.release()).await;
+        rpc.finish().await;
+        outcome
     }
     .await;
     let _ = std::fs::remove_file(&opts.socket_path);

@@ -429,6 +429,7 @@ submitting changes.
 
 ## Docs
 
+- [Local NDJSON RPC](docs/local-rpc.md) — local Unix-socket JSON-RPC methods, errors, reconnect and isolation smoke.
 - [Skills](skills/README.md) — project skill layout and loading.
 - [Local evaluation](tools/local-eval/README.md) — auditable ACP runner and
   smoke harness.

@@ -33,22 +33,13 @@
 //! be given together; without them the stream is pure live (upstream
 //! behavior).
 //!
-//! ## No-dup discipline
+//! ## No-dup discipline / backpressure / lag
 //!
-//! The broadcast receiver is subscribed **before** the replay query runs.
-//! Events published while the replay reads are buffered there; any buffered
-//! durable event of the replayed session with `seq <=` the last replayed
-//! seq is dropped, so the replay/live boundary neither duplicates nor loses
-//! events. Ephemeral events have no seq and are always passed through
-//! (missing one during a disconnect matches upstream's volatile contract).
-//!
-//! ## Backpressure / lag
-//!
-//! Publishers never block on slow clients (tokio broadcast). If a consumer
-//! falls more than `BROADCAST_CAPACITY` events behind, the receiver gets
-//! `Lagged` — the stream is then no longer complete, so it is closed and
-//! the client reconnects with its cursor (upstream fails the stream on
-//! subscriber overflow; reconnect-with-cursor is ox's repair path).
+//! Replay, dedup, heartbeat timing and lag handling live in the shared
+//! [`crate::rpc::stream::event_feed`]; this module only frames its items as
+//! SSE bytes. That keeps the wire identical while the RPC subscription uses
+//! the same cursor and replay rules. Publishers never block on slow clients;
+//! a lagged subscriber closes so the client can reconnect with its cursor.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -60,23 +51,32 @@ use salvo::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use salvo::http::{HeaderName, HeaderValue, StatusCode};
 use salvo::prelude::*;
 use serde_json::json;
-use tokio::sync::broadcast;
 use tokio::sync::mpsc;
-use tokio::time::MissedTickBehavior;
 
 use super::state;
+use crate::rpc::stream::FeedItem;
+use crate::rpc::stream::FeedOptions;
+use crate::rpc::stream::FeedSink;
+use crate::rpc::stream::ReplayCursor;
+use crate::rpc::stream::event_feed;
 use ox_core::event_bus::EventBus;
-use ox_schema::event::EventEnvelope;
+
+/// RPC-side subscription API lives beside the shared feed; re-exported here so
+/// the local socket wiring consumes the same module path as `/api/event`.
+pub use crate::rpc::stream::EndReason;
+pub use crate::rpc::stream::REBUILD_EVENT_KINDS;
+pub use crate::rpc::stream::REBUILD_READ_METHODS;
+pub use crate::rpc::stream::SUBSCRIPTION_MAX_BYTES;
+pub use crate::rpc::stream::SUBSCRIPTION_MAX_FRAMES;
+pub use crate::rpc::stream::Subscription;
+pub use crate::rpc::stream::is_ephemeral_delta;
+pub use crate::rpc::stream::is_rebuild_event;
+pub use crate::rpc::stream::subscription_ended_frame;
 
 /// Capacity of the per-connection channel feeding the HTTP body. When a
 /// client stalls, the producer parks here (backpressure) without blocking
 /// publishers.
 const BODY_CHANNEL_CAPACITY: usize = 64;
-
-/// Aggregate position a replay covered: `(aggregate_id, last_replayed_seq)`.
-/// Live events from this same aggregate at or below this seq were already
-/// delivered by the replay and must be dropped.
-type ReplayCursor = (String, i64);
 
 pub(crate) struct StreamOptions {
     pub(crate) period: Duration,
@@ -87,11 +87,6 @@ pub(crate) struct StreamOptions {
     pub(crate) follow: bool,
     pub(crate) runtime: Arc<crate::runtime::Runtime>,
 }
-
-/// How many durable envelopes one replay query materializes at most. Frames
-/// are rendered page by page, so a reconnect into a long session never holds
-/// the whole log in memory.
-const REPLAY_PAGE: i64 = 500;
 
 #[handler] // operation_id: event.subscribe
 pub(crate) async fn subscribe(req: &mut Request, depot: &mut Depot, res: &mut Response) {
@@ -225,8 +220,7 @@ async fn session_exists(db: &ox_db::Db, session_id: &str) -> bool {
     }
 }
 
-/// Shared SSE plumbing: optional replay from `cursor`, then live forwarding
-/// (filtered to `only`'s aggregate when set) until the client goes away.
+/// SSE plumbing: the shared feed emits items; this adapter only frames them.
 pub(crate) async fn stream(res: &mut Response, bus: EventBus, options: StreamOptions) {
     let StreamOptions {
         period,
@@ -237,120 +231,26 @@ pub(crate) async fn stream(res: &mut Response, bus: EventBus, options: StreamOpt
         follow,
         runtime,
     } = options;
-    // Subscribe to the broadcast BEFORE the replay query runs (in the task
-    // below): anything committed while the replay reads is buffered here and
-    // deduplicated against the replayed range.
-    let mut live = bus.subscribe();
     let (tx, rx) = mpsc::channel::<String>(BODY_CHANNEL_CAPACITY);
+    let sink = SseSink { tx };
     let stop = runtime.stop().clone();
 
     let task = tokio::spawn(async move {
-        // Upstream sends `server.connected` immediately on connect (no
-        // `created` field on this frame).
-        if connected {
-            let frame =
-                json!({ "id": ox_schema::id::id("evt"), "type": "server.connected", "data": {} });
-            if tx.send(format!("data: {frame}\n\n")).await.is_err() {
-                return; // client already gone
-            }
-        }
-
-        // Replay the requested durable range, remembering where it ended.
-        // Paged: a reconnect into a long session reads one bounded page at a
-        // time instead of the whole log, and the emitted frames are identical
-        // (same seq order, one page boundary is invisible on the wire).
-        let mut replayed: Option<ReplayCursor> = None;
-        if let Some((session_id, after)) = cursor {
-            let mut after = after;
-            let mut last_seq: Option<i64> = None;
-            loop {
-                match tokio::select! {
-                    result = bus.event_log(&session_id, after, REPLAY_PAGE) => result,
-                    _ = stop.cancelled() => return,
-                } {
-                    Ok(events) => {
-                        for env in &events {
-                            if matches_event_type(env, types.as_deref())
-                                && render_frame(&tx, env).await.is_err()
-                            {
-                                return; // client disconnected mid-replay
-                            }
-                        }
-                        let complete = (events.len() as i64) < REPLAY_PAGE;
-                        match events
-                            .last()
-                            .and_then(|last| last.durable.as_ref().map(|d| d.seq))
-                        {
-                            Some(seq) => {
-                                after = seq;
-                                last_seq = Some(seq);
-                            }
-                            None => break,
-                        }
-                        if complete {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::error!(error = %error, "event replay failed; closing stream");
-                        return;
-                    }
-                }
-            }
-            replayed = last_seq.map(|seq| (session_id, seq));
-        }
-        if !follow {
-            return; // finite log: dropping `tx` ends the body
-        }
-
-        // Live loop: forward broadcast events, emit heartbeats when idle.
-        // interval_at (not interval) so the first heartbeat waits a full
-        // period instead of firing immediately.
-        let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = stop.cancelled() => return,
-                _ = heartbeat.tick() => {
-                    if tx.send(": heartbeat\n\n".to_owned()).await.is_err() {
-                        return; // client disconnected
-                    }
-                }
-                event = live.recv() => match event {
-                    Ok(env) => {
-                        if let Some(aggregate) = &only
-                            && env
-                                .durable
-                                .as_ref()
-                                .is_none_or(|durable| durable.aggregate_id != *aggregate)
-                        {
-                            continue;
-                        }
-                        // Drop durable events the replay already delivered.
-                        if let Some((aggregate_id, seq)) = &replayed
-                            && let Some(durable) = &env.durable
-                            && durable.aggregate_id == *aggregate_id
-                            && durable.seq <= *seq
-                        {
-                            continue;
-                        }
-                        if !matches_event_type(&env, types.as_deref()) {
-                            continue;
-                        }
-                        if render_frame(&tx, &env).await.is_err() {
-                            return; // client disconnected
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        // The stream can no longer be complete: close it so
-                        // the client reconnects with its cursor.
-                        tracing::warn!(skipped, "event subscriber lagged; closing stream for resync");
-                        return;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return,
-                },
-            }
-        }
+        event_feed(
+            bus,
+            FeedOptions {
+                period,
+                cursor,
+                only,
+                types,
+                connected,
+                follow,
+                match_ephemeral_session: false,
+                stop,
+            },
+            &sink,
+        )
+        .await;
     });
     if let Err(task) = runtime.adopt(task)
         && let Err(error) = task.await
@@ -359,6 +259,34 @@ pub(crate) async fn stream(res: &mut Response, bus: EventBus, options: StreamOpt
     }
 
     sse_stream(res, rx);
+}
+
+/// SSE framing of the shared feed. End notifications are RPC-only, so the
+/// HTTP wire stays byte-for-byte unchanged on shutdown.
+struct SseSink {
+    tx: mpsc::Sender<String>,
+}
+
+impl FeedSink for SseSink {
+    async fn send(&self, item: FeedItem) -> bool {
+        let frame = match item {
+            // Upstream sends `server.connected` immediately with no `created`.
+            FeedItem::Connected => format!(
+                "data: {}\n\n",
+                json!({ "id": ox_schema::id::id("evt"), "type": "server.connected", "data": {} })
+            ),
+            FeedItem::Event(env) => match serde_json::to_string(&env) {
+                Ok(line) => format!("data: {line}\n\n"),
+                Err(error) => {
+                    tracing::warn!(error = %error, event_type = %env.kind, "failed to encode event frame");
+                    return true;
+                }
+            },
+            FeedItem::Heartbeat => ": heartbeat\n\n".to_owned(),
+            FeedItem::Ended(_) => return true,
+        };
+        mpsc::Sender::send(&self.tx, frame).await.is_ok()
+    }
 }
 
 /// 200 with the SSE header set, streaming `rx` as the body.
@@ -379,30 +307,6 @@ pub(super) fn sse_stream(res: &mut Response, rx: mpsc::Receiver<String>) {
         HeaderValue::from_static("nosniff"),
     );
     res.stream(EventBody { rx });
-}
-
-fn matches_event_type(env: &EventEnvelope, types: Option<&[String]>) -> bool {
-    types.is_none_or(|types| {
-        types.is_empty()
-            || env.kind == "server.connected"
-            || types.iter().any(|kind| kind == &env.kind)
-    })
-}
-
-/// Serialize one bus envelope into an SSE frame and push it to the body.
-async fn render_frame(
-    tx: &mpsc::Sender<String>,
-    env: &EventEnvelope,
-) -> Result<(), mpsc::error::SendError<String>> {
-    // Serialization of `EventEnvelope<Value>` is infallible in practice;
-    // a failure drops the frame rather than tearing down the stream.
-    match serde_json::to_string(env) {
-        Ok(line) => tx.send(format!("data: {line}\n\n")).await,
-        Err(error) => {
-            tracing::warn!(error = %error, event_type = %env.kind, "failed to encode event frame");
-            Ok(())
-        }
-    }
 }
 
 /// 400 `InvalidCursorError` (cursor parameters only; mirrors the upstream
