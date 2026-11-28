@@ -378,7 +378,7 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
         // The prefix shape re-renders the live prefix per attempt: a repair
         // attempt sends the same prefix with a different tail, which is still a
         // cache hit on everything before the instruction.
-        let request = match &plan.prefix {
+        let mut request = match &plan.prefix {
             Some(prefix) => prefixed_request(PrefixRequest {
                 model,
                 system_static: prefix.system_static,
@@ -392,6 +392,10 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
             }),
             None => historian_request_with_prompt(model, &user_prompt, ctx.reasoning_effort),
         };
+        // Both shapes are hidden completions for this session; the prefix
+        // shape reuses its live cache key, the fail-open shape gets the same
+        // stable identity instead of a body-derived guess.
+        request.set_routing_session_id(plan.session_id);
 
         let text = match collect_text_bounded(ctx.chat, &request, &model.provider_id).await {
             Ok(text) => text,

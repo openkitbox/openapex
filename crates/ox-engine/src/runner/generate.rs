@@ -109,6 +109,8 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
     messages.push(ChatMessage::user(prompt));
 
     let mut request = ChatRequest::new(model.id.clone(), messages);
+    // A side question still belongs to the session whose context it reads.
+    request.set_routing_session_id(session_id);
     request.tools = ctx.tools.definitions_shared();
     request.apply_reasoning_effort(model.variant.as_deref());
     let _bill = super::request_budget::apply(&ctx, &mut request, &model.provider_id, layers)?;

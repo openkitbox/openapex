@@ -779,6 +779,9 @@ async fn prefixed_summary_request(
         reasoning_effort: model.variant.as_deref(),
     });
     fold_input::tighten_tool_outputs(&mut request.messages);
+    // The summary continues this session's live prefix through a hidden
+    // completion; identity keeps it on the same endpoint cache key.
+    request.set_routing_session_id(&ctx.session_id);
     Ok(request)
 }
 
@@ -817,7 +820,8 @@ async fn summarize_flat(
     messages: &[ChatMessage],
     emit_deltas: bool,
 ) -> std::result::Result<String, SessionError> {
-    let request = summarization_request(model, messages);
+    let mut request = summarization_request(model, messages);
+    request.set_routing_session_id(&ctx.session_id);
     summarized_reply(ctx, request, &model.provider_id, emit_deltas).await
 }
 

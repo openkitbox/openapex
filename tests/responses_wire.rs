@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use ox::llm::chat_completions::stream::StreamEvent;
 use ox::llm::chat_completions::wire::{
     ChatMessage, ChatRequest, FunctionCall, FunctionType, ToolCall, ToolChoice, ToolDef,
 };
@@ -13,8 +14,9 @@ use ox::llm::responses::options::{ResponsesOptions, ResponsesStateMode};
 use ox::llm::responses::replay::{ResponsesOrigin, ResponsesReplayInput, ResponsesReplayState};
 use ox::llm::responses::wire::serde_json;
 use ox::llm::responses::wire::serde_json::json;
-use ox::llm::responses::wire::{InputContent, InputItem};
 use ox::llm::responses::wire::{build_request, input_fingerprint};
+use ox::llm::responses::{ResponsesDecoder, from_provider_state};
+use ox::llm::sse::SseDecoder;
 
 fn raw_items() -> Vec<serde_json::Value> {
     vec![
@@ -228,18 +230,37 @@ fn foreign_model_falls_back_to_readable_text_in_manual_mode() {
     );
 }
 
-/// Build a state whose fingerprint describes the logical history through the
-/// assistant turn: exactly what a chained follow-up must confirm before it
-/// drops that prefix. Written with the same item shapes the builder emits.
-fn state_for_prefix(model: &str) -> ResponsesReplayState {
-    let raw = raw_items();
-    let mut items = vec![InputItem::Message {
-        role: "user",
-        content: vec![InputContent::InputText { text: "hello" }],
-    }];
-    items.extend(raw.iter().map(InputItem::Raw));
-    let (fingerprint, len) = input_fingerprint(&items);
-    state_with_items(model, raw, fingerprint, len)
+/// The replay state production stores: emitted by the SSE decoder from the
+/// first turn's request fingerprint and the response's raw output items.
+fn decoder_state() -> Arc<ResponsesReplayState> {
+    let first = ChatRequest::new(
+        "gpt-5",
+        vec![ChatMessage::system("system"), ChatMessage::user("hello")],
+    );
+    let options = ResponsesOptions::default();
+    let body = build_request(&first, &options, None).expect("first turn builds");
+    let (hash, len) = body.logical_fingerprint().expect("fingerprint is recorded");
+
+    let terminal = json!({
+        "type": "response.completed",
+        "response": { "id": "resp_1", "output": raw_items() },
+    })
+    .to_string();
+    let mut decoder = ResponsesDecoder::new()
+        .with_replay("vendor", "https://vendor.example/v1/responses", "gpt-5")
+        .with_fingerprint(hash, len);
+    let mut events = Vec::new();
+    decoder
+        .decode(&terminal, &mut events)
+        .expect("terminal decodes");
+    let record = events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::ProviderState(record) => Some(record),
+            _ => None,
+        })
+        .expect("decoder emits replay state");
+    from_provider_state(Some(record)).expect("state decodes")
 }
 
 fn chained_request() -> ChatRequest {
@@ -257,7 +278,7 @@ fn chained_request() -> ChatRequest {
 
 #[test]
 fn chained_modes_send_only_the_suffix_after_a_matching_prefix() {
-    let replay = state_for_prefix("gpt-5");
+    let replay = decoder_state();
     let request = chained_request();
 
     let previous = ResponsesOptions {
@@ -265,7 +286,7 @@ fn chained_modes_send_only_the_suffix_after_a_matching_prefix() {
         previous_response_id: Some("resp_1".to_owned()),
         ..Default::default()
     };
-    let body = build_request(&request, &previous, Some(&replay)).expect("prefix matches");
+    let body = build_request(&request, &previous, Some(replay.as_ref())).expect("prefix matches");
     let value = serde_json::to_value(&body).expect("create body serializes");
     assert_eq!(
         value["input"],
@@ -285,7 +306,8 @@ fn chained_modes_send_only_the_suffix_after_a_matching_prefix() {
         conversation: Some(json!("conv_1")),
         ..Default::default()
     };
-    let body = build_request(&request, &conversation, Some(&replay)).expect("prefix matches");
+    let body =
+        build_request(&request, &conversation, Some(replay.as_ref())).expect("prefix matches");
     let value = serde_json::to_value(&body).expect("create body serializes");
     assert_eq!(value["conversation"], json!("conv_1"));
     assert_eq!(

@@ -79,6 +79,13 @@ impl ChatCompletionsClient {
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
         }
+        if let Some(value) = request
+            .routing_session_id
+            .as_deref()
+            .and_then(|id| reqwest::header::HeaderValue::from_str(id).ok())
+        {
+            builder = builder.header("x-session-id", value);
+        }
         let response = builder.send().await?;
         let status = response.status();
         if !status.is_success() {

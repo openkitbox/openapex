@@ -103,15 +103,18 @@ pub struct ResponsesRequest<'a> {
     pub stream: bool,
     /// Server-side retention: off in manual mode, on in chain modes.
     pub store: bool,
-    /// Fingerprint of the full logical input, before any suffix trimming.
-    /// The caller stores it in the replay state so the next turn can confirm
-    /// that the prefix it is about to drop is unchanged. Never on the wire.
+    /// Fingerprint of the full logical input of the turn that produced this
+    /// body, before the response's raw items are appended. The caller stores
+    /// it in the replay state so the next turn can confirm that history is
+    /// unchanged before dropping it and replaying the state's own items.
+    /// Never on the wire.
     #[serde(skip)]
     fingerprint: Option<(String, usize)>,
 }
 
 impl ResponsesRequest<'_> {
-    /// Fingerprint of the full logical input, for the next turn's replay state.
+    /// Fingerprint of the logical input before the response's raw items, for
+    /// the next turn's replay state.
     #[must_use]
     pub fn logical_fingerprint(&self) -> Option<(&str, usize)> {
         self.fingerprint
@@ -449,6 +452,7 @@ pub fn build_request<'a>(
     let fingerprint = input_fingerprint(&input);
 
     if mode != ResponsesStateMode::Manual {
+        let state = state.expect("a chained mode always has a state");
         let end = match boundary {
             Some(end) => end,
             None => {
@@ -458,11 +462,16 @@ pub fn build_request<'a>(
                 ));
             }
         };
-        let (prefix, len) = input_fingerprint(&input[..end]);
-        if !state
-            .expect("a chained mode always has a state")
-            .fingerprint_matches(&prefix, len)
-        {
+        // The recorded fingerprint describes the input this response saw: the
+        // history before the raw items it produced. Those items come from the
+        // state itself, so only the history before them needs verification.
+        let recorded = end.checked_sub(state.items.len()).ok_or_else(|| {
+            ChatError::Upstream(
+                "Responses: replay boundary is shorter than its raw items".to_owned(),
+            )
+        })?;
+        let (prefix, len) = input_fingerprint(&input[..recorded]);
+        if !state.fingerprint_matches(&prefix, len) {
             return Err(ChatError::Upstream(format!(
                 "Responses: input prefix changed since the stored response \
                  ({len} bytes, {prefix}); reset the chain or use manual mode"
@@ -548,7 +557,8 @@ pub fn build_request<'a>(
 /// A streaming hasher avoids materializing the serialized prefix.
 ///
 /// The caller puts the pair into [`ResponsesReplayState`] when the response
-/// completes; the next turn compares it before dropping the same prefix.
+/// completes; the next turn compares the same history before dropping it and
+/// replaying the state's raw items.
 #[must_use]
 pub fn input_fingerprint(items: &[InputItem<'_>]) -> (String, usize) {
     struct Sink {

@@ -89,7 +89,9 @@ impl<'a> PreparedCheckpoint<'a> {
         self.slices.is_empty()
     }
 
-    /// Build one request without copying the complete checkpoint.
+    /// Build one request without copying the complete checkpoint. Slices are
+    /// detached from the live session, so no cache-affinity identity is set:
+    /// pinning a synthetic slice to a conversation would forge a parent.
     pub fn request_for(&self, position: usize) -> Result<ChatRequest> {
         let slice = self.slices.get(position).ok_or_else(|| {
             anyhow::anyhow!("checkpoint slice position {position} is out of range")

@@ -328,6 +328,9 @@ async fn generate_inner(
         model.id.clone(),
         vec![ChatMessage::system(PROMPT_TITLE), ChatMessage::user(text)],
     );
+    // The title describes this session; its hidden completion stays on the
+    // session's cache key even though it uses a different role model.
+    request.set_routing_session_id(session_id);
     request.apply_reasoning_effort(model.variant.as_deref());
     let response =
         crate::completion::collect_text(&chat, &request, Some(&model.provider_id), "title").await?;

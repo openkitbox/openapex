@@ -235,6 +235,9 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
         params.model.id.clone(),
         chat_messages,
     );
+    // The live turn owns this session: consecutive steps share the identity,
+    // so the endpoint can keep their cache prefix on one key.
+    request.set_routing_session_id(&ctx.session_id);
     request.responses_replay_state = responses_replay_for(ctx, params, &rows)?;
     request.tools = ctx.tools.definitions_shared();
     // The session's selected reasoning level (model variant) rides every

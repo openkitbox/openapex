@@ -65,6 +65,10 @@ pub struct ChatRequest {
     /// only: never serialized onto any Chat wire.
     #[serde(default, skip)]
     pub responses_replay_state: Option<std::sync::Arc<ResponsesReplayState>>,
+    /// Session identity for the endpoint's cache affinity header. Routing
+    /// metadata only: never serialized onto the Chat body.
+    #[serde(default, skip)]
+    pub routing_session_id: Option<std::sync::Arc<str>>,
 }
 
 impl ChatRequest {
@@ -82,6 +86,17 @@ impl ChatRequest {
             stream_options: IncludeUsage,
             responses_options: None,
             responses_replay_state: None,
+            routing_session_id: None,
+        }
+    }
+
+    /// Attach a session identity for cache affinity, after applying the
+    /// endpoint's header-value rules. Invalid values leave the request
+    /// unchanged rather than producing an unusable header.
+    pub fn set_routing_session_id(&mut self, id: &str) {
+        let id = id.trim();
+        if session_id_valid(id) {
+            self.routing_session_id = Some(std::sync::Arc::from(id));
         }
     }
 
@@ -101,6 +116,15 @@ impl ChatRequest {
         self.responses_options = Some(serde_json::to_value(options)?);
         Ok(())
     }
+}
+
+/// Whether a value is safe to send as the session affinity header.
+///
+/// Mirrors the endpoint's explicit-session rules: non-empty after trimming,
+/// at most 128 bytes, ASCII and free of control characters.
+#[must_use]
+fn session_id_valid(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.is_ascii() && !id.chars().any(char::is_control)
 }
 
 impl Serialize for ChatRequest {
@@ -606,5 +630,52 @@ mod tests {
             .expect("unknown internal keys stay harmless on the Chat wire");
         assert!(request.responses_options.is_none());
         assert!(request.responses_replay_state.is_none());
+    }
+
+    #[test]
+    fn routing_session_id_never_enters_chat_bytes() {
+        let mut request = ChatRequest::new("m", vec![ChatMessage::user("hello")]);
+        let baseline = serde_json::to_string(&request).expect("baseline serializes");
+        assert!(!baseline.contains("routing_session_id"));
+        assert!(!baseline.contains("x-session-id"));
+
+        request.set_routing_session_id(" ses_verify ");
+        assert_eq!(request.routing_session_id.as_deref(), Some("ses_verify"));
+        assert_eq!(
+            serde_json::to_string(&request).expect("routing metadata stays off the wire"),
+            baseline
+        );
+        assert_eq!(
+            serialized_len(&request).expect("counting writer agrees with to_string"),
+            baseline.len()
+        );
+    }
+
+    #[test]
+    fn invalid_routing_session_ids_are_ignored() {
+        let too_long = "x".repeat(129);
+        for id in [
+            "",
+            "   ",
+            too_long.as_str(),
+            "ses\nverify",
+            "sésion",
+            "ses\u{7f}",
+        ] {
+            let mut request = ChatRequest::new("m", vec![ChatMessage::user("hello")]);
+            request.set_routing_session_id(id);
+            assert!(
+                request.routing_session_id.is_none(),
+                "invalid id {id:?} must not be attached"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_session_id_is_not_deserialized_from_chat_bytes() {
+        let with_unknown = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"routing_session_id":"ses_verify"}"#;
+        let request: ChatRequest = serde_json::from_str(with_unknown)
+            .expect("routing metadata on the wire stays harmless");
+        assert!(request.routing_session_id.is_none());
     }
 }

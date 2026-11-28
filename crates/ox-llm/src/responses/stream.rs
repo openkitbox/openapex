@@ -102,7 +102,8 @@ impl ResponsesDecoder {
     }
 
     /// Bind the input fingerprint so the next chained turn can verify that the
-    /// prefix it drops is byte-identical to the one this response saw.
+    /// history before this response's raw items is byte-identical to what the
+    /// response saw.
     #[must_use]
     pub fn with_fingerprint(mut self, hash: &str, len: usize) -> Self {
         self.fingerprint = Some((hash.to_owned(), len));

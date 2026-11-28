@@ -43,7 +43,9 @@ use super::verify::{
 };
 
 /// Build a dreamer's hidden completion request. Dreamer has no parent session,
-/// so the request deliberately leaves reasoning effort unset.
+/// so the request deliberately leaves reasoning effort unset and attaches no
+/// cache-affinity session identity: a synthetic batch has no conversation to
+/// pin to.
 #[must_use]
 pub fn dreamer_request(
     model: &ox_schema::support::ModelRef,
