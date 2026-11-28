@@ -15,6 +15,8 @@
 //! - The first entry is the default agent ([`default_agent`]).
 //! - `rust-expert` is the strict Rust code-review agent: a read-only subagent
 //!   using the review toolset with a Rust-specific system layer.
+//! - `designer` is the read-only design-direction agent: a subagent with a
+//!   self-contained design system layer and no implementation tools.
 //! - This table is the only authority on which agent ids exist; no other layer
 //!   keeps a second list.
 //! - Prompt bodies live in `ox-engine::prompt`; this table only selects a layer
@@ -47,6 +49,8 @@ pub enum SystemLayer {
     Review,
     /// The strict Rust code-review lens, built on the reviewer's contract.
     RustExpert,
+    /// The design direction and review lens, with no implementation workflow.
+    Designer,
 }
 
 /// Which registered tools an agent sees.
@@ -91,6 +95,9 @@ pub(crate) const REVIEW_AGENT: &str = "review";
 /// The strict Rust code-review agent (`subagent` with `agent: "rust-expert"`):
 /// it applies a Rust-specific review lens with the same read-only toolset.
 pub(crate) const RUST_EXPERT_AGENT: &str = "rust-expert";
+/// The design agent (`subagent` with `agent: "designer"`): it gives product,
+/// interaction, visual and graphic design direction and review without writing code.
+pub(crate) const DESIGNER_AGENT: &str = "designer";
 
 /// Tools a subagent session must not have. `question` opens a form only the
 /// user can answer; no UI watches a child session and a foreground tool call
@@ -176,6 +183,22 @@ pub(crate) const REVIEW_TOOLS: &[&str] = &[
     "webfetch",
 ];
 
+/// The complete toolset of the `designer` agent.
+///
+/// A strict subset of [`READ_ONLY_TOOLS`]: reading the brief, the current
+/// design system and reference material is enough. The `ctx_*` writers,
+/// `subagent` and `question` are absent (a child has no UI to answer a form),
+/// and no implementation or verification tool is included.
+pub(crate) const DESIGN_TOOLS: &[&str] = &[
+    "capability_search",
+    "ctx_search",
+    "glob",
+    "grep",
+    "read",
+    "skill",
+    "webfetch",
+];
+
 /// Upstream's `Agent.Info.default` rules (`schema/src/agent.ts:38-52`).
 const BASE_RULES: &[(&str, &str, Effect)] = &[
     ("*", "*", Effect::Allow),
@@ -221,8 +244,8 @@ static GENERAL_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
 });
 
 /// Read-only agents: upstream's explore rules (`plugin/agent.ts:74-93`), with
-/// `skill` added for ox's own read-only skill loader. `review` and
-/// `rust-expert` use the same set: their toolsets are subsets of these
+/// `skill` added for ox's own read-only skill loader. `review`, `rust-expert`
+/// and `designer` use the same set: their toolsets are subsets of these
 /// capabilities plus `shell`, which upstream also allows for explore.
 static READ_ONLY_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     rules(&[
@@ -246,7 +269,7 @@ static READ_ONLY_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
 static UNKNOWN_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| rules(&[("*", "*", Effect::Deny)]));
 
 /// The built-in agents in display order. The first entry is the default agent.
-static AGENTS: LazyLock<[Agent; 5]> = LazyLock::new(|| {
+static AGENTS: LazyLock<[Agent; 6]> = LazyLock::new(|| {
     [
         Agent {
             id: APEX_ID,
@@ -281,6 +304,13 @@ static AGENTS: LazyLock<[Agent; 5]> = LazyLock::new(|| {
             mode: Mode::Subagent,
             system: SystemLayer::RustExpert,
             tools: Tools::Only(REVIEW_TOOLS),
+            permissions: &READ_ONLY_RULES,
+        },
+        Agent {
+            id: DESIGNER_AGENT,
+            mode: Mode::Subagent,
+            system: SystemLayer::Designer,
+            tools: Tools::Only(DESIGN_TOOLS),
             permissions: &READ_ONLY_RULES,
         },
     ]
@@ -327,4 +357,35 @@ pub fn read_only() -> &'static Agent {
 /// Look up an id the table is known to contain.
 fn builtin(id: &str) -> &'static Agent {
     get(id).expect("the built-in agent table always contains its named ids")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DESIGN_TOOLS, DESIGNER_AGENT, Mode, READ_ONLY_RULES, READ_ONLY_TOOLS, SystemLayer, Tools,
+        get,
+    };
+
+    #[test]
+    fn designer_is_a_read_only_subagent() {
+        let designer = get(DESIGNER_AGENT).expect("designer must be registered");
+        assert_eq!(designer.mode, Mode::Subagent);
+        assert_eq!(designer.system, SystemLayer::Designer);
+        assert_eq!(designer.tools, Tools::Only(DESIGN_TOOLS));
+        assert_eq!(designer.permissions, &READ_ONLY_RULES[..]);
+
+        let Tools::Only(names) = designer.tools else {
+            panic!("designer must have an explicit allow-list");
+        };
+        assert!(
+            names.len() < READ_ONLY_TOOLS.len(),
+            "designer tools must be a proper subset of the read-only tools"
+        );
+        for name in names {
+            assert!(
+                READ_ONLY_TOOLS.contains(name),
+                "`{name}` is not a read-only tool"
+            );
+        }
+    }
 }

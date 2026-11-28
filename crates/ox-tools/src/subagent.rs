@@ -405,8 +405,8 @@ fn subagent_definition() -> ToolDef {
         "subagent",
         "Spawn a child session, delegate a prompt to it, and wait for its final reply. The child has its own context window and transcript; only its final message returns to this conversation. The output includes a sessionID you can pass back later to continue that specific conversation with the subagent. New child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.\n\n\
              Subagents always run in the background: the call returns immediately with a sessionID, and you receive a <subagent> message when it goes idle, including after later work. Do not sleep, poll, or proactively check on its progress.\n\n\
-             Several subagent calls in one turn run in parallel, up to a server-wide limit of active subagents. Passing the sessionID of a subagent that is still running joins its current run. Set agent=\"explore\" for exploration or review that must not change anything; the child then cannot run shell or edit files.\n\n\
-             When to use: an isolated research or exploration burst whose intermediate steps would flood this context (read a broad area, then summarize), or an independent subtask that needs the full toolkit but not this conversation's history.\n\
+             Several subagent calls in one turn run in parallel, up to a server-wide limit of active subagents. Passing the sessionID of a subagent that is still running joins its current run. Set agent=\"explore\" for exploration or review that must not change anything; the child then cannot run shell or edit files. Set agent=\"designer\" for product, interaction or visual design direction and review (read-only, no implementation code).\n\n\
+             When to use: an isolated research or exploration burst whose intermediate steps would flood this context (read a broad area, then summarize), an independent subtask that needs the full toolkit but not this conversation's history, or a design-direction review that needs an independent design lens.\n\
              When NOT to use: a question a single read or grep answers (do it directly), work that needs the parent's context, or several rounds of back-and-forth — the child gets one prompt and answers once.",
         object_param(
             vec![
@@ -1968,6 +1968,7 @@ mod tests {
     #[test]
     fn requested_agent_keeps_valid_subagent_ids() {
         assert_eq!(agent_id(json!({ "agent": "general" })), "general");
+        assert_eq!(agent_id(json!({ "agent": "designer" })), "designer");
         assert_eq!(agent_id(json!({ "agent": "rust-expert" })), "rust-expert");
         assert_eq!(agent_id(json!({ "agent": " review " })), "review");
     }

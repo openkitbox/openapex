@@ -20,7 +20,8 @@ ox 使用自己的数据库和配置，默认都位于 `~/.ox`；它不读取或
   支持 push、poll 与经过 HMAC 校验的 webhook 事件投递。
 - **Magic context**：上下文折叠、项目记忆、检索和会话历史覆盖层。
 - **内置 agent**：默认 primary agent `apex`，以及 `general`、`explore`、`review`、
-  `rust-expert` 子 agent。
+  `rust-expert`、`designer` 子 agent。`designer` 提供产品、交互、视觉与图形设计的
+  方向和评审，只读、不写代码，不是前端框架或 CSS 样式专家。
 - **编辑器集成**：通过 stdio 提供 ACP v1，复用 ox 的会话、transcript 和工具执行路径。
 - **安全控制**：逐工具的 allow/ask/deny 策略；无效配置重载会保留当前运行版本。
 
@@ -314,6 +315,7 @@ MCP Events 实现 MCP Events beta 扩展。服务器必须声明该扩展，ox �
 | `explore` | Subagent | 只读代码库和网页探索，可使用上下文检索；没有 shell、结构化写入工具、子 agent 或 MCP 工具；也是 agent 无法读取时的 fail-closed 回退。 |
 | `review` | Subagent | 评审不是自己完成的工作；使用读取/检索工具和为 git、验证保留的 `shell`，不含结构化写入工具。 |
 | `rust-expert` | Subagent | 使用 Rust 专用评审提示层和同一套评审工具，进行严格 Rust 代码审查。 |
+| `designer` | Subagent | 产品、交互、视觉与图形设计的方向和评审；只使用文件、上下文与网页的只读工具，不写代码，也不是前端框架或 CSS 样式专家。 |
 
 评审 agent 的 `shell` 用于查看 diff 和运行验证，不是沙箱边界；真正需要隔离的代码
 仍应放在沙箱中执行。primary agent 使用其持久化的会话模型，子会话继承父会话模型。

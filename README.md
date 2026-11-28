@@ -32,8 +32,10 @@ the Bun implementation's files.
 - **Magic context:** durable project memories, searchable notes, transcript
   compartments, context folding and background consolidation through the
   `ctx_*` tools.
-- **Built-in agents:** `apex`, `general`, `explore`, `review` and `rust-expert`,
-  with explicit tool boundaries.
+- **Built-in agents:** `apex`, `general`, `explore`, `review`, `rust-expert` and
+  `designer`, with explicit tool boundaries. `designer` is a read-only subagent
+  for product, interaction, visual and graphic design direction and review —
+  not a frontend framework or CSS styling specialist.
 - **Editor integration:** ACP session creation, replay, listing, cancellation
   and tool updates, with unsupported setup rejected fail-closed.
 - **Safety controls:** per-tool allow/ask/deny policies and invalid-config reloads
@@ -386,6 +388,7 @@ events.
 | `explore` | Subagent | Read-only codebase and web exploration with context search; no shell, structured writers, subagents or MCP tools. |
 | `review` | Subagent | Reviews work it did not perform using read/search tools plus shell for verification. Structured writers, context writers, subagents and MCP tools are absent. |
 | `rust-expert` | Subagent | Applies a strict Rust review lens with the same review toolset as `review`. |
+| `designer` | Subagent | Read-only product, interaction, visual and graphic design direction and review using file, context and web reading tools; writes no code and is not a frontend framework or CSS styling specialist. |
 
 The review toolset is read-constrained, not sandboxed: shell can execute build
 scripts or tests from the tree under review. A hard read-only boundary requires
