@@ -1022,19 +1022,28 @@ const RECENT_TOOL_OUTPUT_MAX_CHARS: usize = 1_250;
 /// Why a background fold was triggered. Recovery follows a failed blocking
 /// compaction: unlike pressure, it must land a checkpoint even when the usage
 /// gate reads low and no compaction row is running (the failed row is already
-/// settled by the time recovery spawns).
+/// settled by the time recovery spawns). Budget follows a local context-window
+/// overflow: like pressure it yields to a running compaction, but it must fold
+/// even when the provider's usage reading is low.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FoldTrigger {
+pub(crate) enum FoldTrigger {
     Pressure,
     Recovery,
+    Budget,
 }
+
+/// Triggers that yield to a running compaction row. Recovery is the only
+/// bypass: its failed row is already settled by the time the fold spawns.
+const RUNNING_GATED_TRIGGERS: [FoldTrigger; 2] = [FoldTrigger::Pressure, FoldTrigger::Budget];
 
 /// Whether the busy period's end should fold the tail, as a pure decision
 /// over the gates (plan D1/D3/D6). Gate order is the contract: a running
 /// row wins first (someone else is compacting — D3), then mctx coverage
 /// (the historian already folded everything past the checkpoint — D6),
-/// then the usage threshold (D1). Recovery skips the running and usage
-/// gates but keeps coverage, so it never re-summarizes folded history.
+/// then the usage threshold (D1). Pressure and Budget share the running and
+/// coverage gates; only Pressure has a usage threshold. Recovery skips the
+/// running and usage gates but keeps coverage, so it never re-summarizes
+/// folded history.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FoldDecision {
     Fold,
@@ -1051,7 +1060,7 @@ fn fold_decision(
     running: bool,
     usage_pct: Option<f64>,
 ) -> FoldDecision {
-    if trigger == FoldTrigger::Pressure && running {
+    if RUNNING_GATED_TRIGGERS.contains(&trigger) && running {
         return FoldDecision::SkipInFlight;
     }
     // The floor is the transcript ordinal the mctx head stands in for; when
@@ -1063,6 +1072,7 @@ fn fold_decision(
     }
     // `usage_pct` is a percentage of the window (0-100, `usage_percentage`);
     // the threshold is a share (0.60), so the comparison scales it by 100.
+    // Budget overflow is its own reason to fold: never gate it on usage.
     if trigger == FoldTrigger::Pressure
         && usage_pct.is_none_or(|pct| pct < FOLD_USAGE_THRESHOLD * 100.0)
     {
@@ -1450,7 +1460,11 @@ fn spawn_recovery_fold(ctx: &DrainCtx) {
     spawn_background_fold_for(ctx, FoldTrigger::Recovery);
 }
 
-fn spawn_background_fold_for(ctx: &DrainCtx, trigger: FoldTrigger) {
+/// Spawn a fold for one trigger. Pressure, Recovery and Budget all share the
+/// same detached execution, `fold_in_flight` single flight, quiet `idle`
+/// checkpoint and failure-silent logging; Budget (context-window overflow)
+/// differs only in its gate, never in how the checkpoint lands.
+pub(crate) fn spawn_background_fold_for(ctx: &DrainCtx, trigger: FoldTrigger) {
     // Single flight (plan D3): the flag closes the window between two folds
     // where neither's running row exists yet. Acquire-and-skip, never wait —
     // the next busy period's end re-runs the gate anyway.
@@ -1533,7 +1547,7 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
 
     let latest = latest_seq(&ctx.db, &ctx.session_id).await?;
     let checkpoint = last_checkpoint_seq(&ctx.db, &ctx.session_id).await?;
-    let running = trigger == FoldTrigger::Pressure
+    let running = RUNNING_GATED_TRIGGERS.contains(&trigger)
         && has_running_compaction(&ctx.db, &ctx.session_id).await?;
     // D1: the usage criterion reads the provider's own numbers — the newest
     // assistant turn past the checkpoint, measured exactly like the
@@ -1958,5 +1972,46 @@ mod reserve_tests {
         );
         assert_eq!(summary_prompt_for_rows(&rows), UPDATE_PROMPT);
         assert_eq!(summary_prompt_for_rows(&[]), SUMMARY_PROMPT);
+    }
+}
+
+#[cfg(test)]
+mod fold_decision_tests {
+    use super::*;
+
+    #[test]
+    fn budget_folds_at_low_usage() {
+        assert_eq!(
+            fold_decision(FoldTrigger::Budget, false, 0, 10, false, Some(1.0)),
+            FoldDecision::Fold,
+            "a budget overflow must fold even when measured usage is low"
+        );
+    }
+
+    #[test]
+    fn budget_skips_while_a_compaction_is_running() {
+        assert_eq!(
+            fold_decision(FoldTrigger::Budget, false, 0, 10, true, Some(90.0)),
+            FoldDecision::SkipInFlight,
+            "a running compaction row must win over the budget trigger"
+        );
+    }
+
+    #[test]
+    fn budget_skips_when_mctx_covers_the_tail() {
+        assert_eq!(
+            fold_decision(FoldTrigger::Budget, true, 10, 10, false, Some(90.0)),
+            FoldDecision::SkipCovered,
+            "an mctx floor at the latest row already covers the transcript"
+        );
+    }
+
+    #[test]
+    fn pressure_still_skips_at_low_usage() {
+        assert_eq!(
+            fold_decision(FoldTrigger::Pressure, false, 0, 10, false, Some(1.0)),
+            FoldDecision::SkipUnderThreshold,
+            "pressure must keep its 60% usage gate"
+        );
     }
 }

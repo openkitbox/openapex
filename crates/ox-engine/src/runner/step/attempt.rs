@@ -10,6 +10,7 @@ use ox_schema::id;
 use ox_schema::support::{FinishReason, ModelRef, SessionError, TokenUsage};
 
 use super::super::drain::DrainCtx;
+use super::super::output_budget::ToolView;
 use super::super::retry::{self, RetryKind};
 use super::error::{
     invalid_output_error, pairing_rejection_ids, to_session_error, tool_call_digest,
@@ -41,7 +42,8 @@ pub(crate) enum StepOutcome {
         calls: Vec<u64>,
     },
     /// The provider rejected the request as context overflow before any
-    /// output; the drain compacts and retries the step once.
+    /// output; the drain starts one quiet fold and retries the step with a
+    /// relief tool-output view.
     Overflow { error: SessionError },
     /// The cancellation token fired. The assistant row is settled
     /// (`step.failed` / `aborted`) when the step had started.
@@ -59,6 +61,9 @@ pub(crate) struct StepParams<'a> {
     /// The turn's last step: tools stay in the request (cache prefix) but
     /// are disabled, and any call the model still makes is rejected.
     pub final_step: bool,
+    /// Tool-result view for this step's outbound request; the drain switches
+    /// to relief once an overflow has triggered its one fold.
+    pub tool_view: ToolView,
 }
 
 /// Per-attempt result of consuming the stream.
@@ -223,9 +228,9 @@ pub(crate) async fn run(
                         );
                     }
                 }
-                // Context overflow → the drain compacts and retries the step
-                // once (upstream Outcome.Compacted); connect errors never
-                // carry published output.
+                // Context overflow → the drain starts one silent background
+                // fold and retries with a bounded tool view; a second overflow
+                // fails the turn, and connect errors never carry output.
                 if super::super::provider_error::is_overflow_error(&error) {
                     return Ok(StepOutcome::Overflow {
                         error: to_session_error(&error),

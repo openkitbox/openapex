@@ -21,10 +21,12 @@
 //!   steps until a step finishes without tool calls (`needsContinuation`).
 //!   Between steps, steer items that arrived mid-turn are delivered (a
 //!   compaction control at the steer head owns that boundary and runs
-//!   first). A 400 context-overflow before any output compacts (reason
-//!   `auto`) and retries the step once; a mid-stream interrupted stream
-//!   settles its partial row and continues via a synthetic prompt
-//!   (upstream `Outcome.Continue`).
+//!   first). A 400 context-overflow before any output starts one quiet
+//!   background fold and retries the step with a relief tool-output view;
+//!   a second overflow fails the turn without another fold or a visible
+//!   compaction event. Manual `/compact` still runs its visible compaction.
+//!   A mid-stream interrupted stream settles its partial row and continues
+//!   via a synthetic prompt (upstream `Outcome.Continue`).
 //! - Quiet inbox → the drain completes and the actor publishes the terminal.
 
 use std::sync::Arc;
@@ -49,6 +51,7 @@ use ox_tools::execute;
 use super::ToolRegistry;
 use super::compaction;
 use super::loop_guard::{LoopGuard, Verdict};
+use super::output_budget::ToolView;
 use super::resolve_selection;
 use super::step::usage::CacheLedger;
 use super::unknown_error;
@@ -447,11 +450,30 @@ enum TurnOutcome {
     Failed(SessionError),
 }
 
+/// One overflow per turn gets a quiet fold; a second one fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverflowRecovery {
+    FoldAndRetry,
+    Fail,
+}
+
+/// Pure decision from the turn-local fold budget: no DB, no events.
+#[must_use]
+fn overflow_recovery(fold_tried: bool) -> OverflowRecovery {
+    if fold_tried {
+        OverflowRecovery::Fail
+    } else {
+        OverflowRecovery::FoldAndRetry
+    }
+}
+
 /// One turn: consecutive steps sharing one model snapshot (upstream `drain`
 /// step loop). A step that finished with tool calls
 /// continues into the next step after its tools settled; a step rejected as
-/// context overflow compacts once (reason `auto`) and retries; a
-/// length-truncated step continues via the tool-call boundary when the
+/// context overflow starts one quiet background fold and retries with an
+/// aggregate tool-output relief view; a second overflow fails the turn
+/// explicitly instead of folding again. A length-truncated step continues
+/// via the tool-call boundary when the
 /// truncated response carried tool calls (`needsContinuation`), else via a
 /// synthetic user prompt, giving up after three consecutive truncations
 /// (upstream `Outcome.OutputLimit`).
@@ -498,7 +520,8 @@ async fn run_turn(
     // The snapshot is taken from the refreshed generation, the same one the
     // agent selection above came from, so the two cannot cross revisions.
     let model = super::model_roles::turn_model(&local.model_catalog, requested, session_model);
-    let mut compacted = false;
+    let mut fold_tried = false;
+    let mut tool_view = ToolView::Full;
     // Per-turn state: loop iterations started, the repeated-call detector,
     // and whether it asked for the next step to be the final one.
     let mut steps: u32 = 0;
@@ -517,6 +540,7 @@ async fn run_turn(
             agent: &agent,
             model: &model,
             final_step,
+            tool_view,
         };
         match super::step::run(ctx, token, &mut params).await? {
             super::step::StepOutcome::Completed {
@@ -600,36 +624,26 @@ async fn run_turn(
                     })
                     .await?;
             }
-            super::step::StepOutcome::Overflow { error } => {
-                if compacted {
-                    // Upstream llm.ts: `recoverOverflow` is one-shot, so a
-                    // retry that still overflows raises StepFailedError — a
-                    // fresh failed assistant row forwarding the provider
-                    // error, then execution.failed as the terminal.
-                    super::step::fail_step(ctx, &params, error.clone(), None, false).await?;
-                    return Ok(TurnOutcome::Failed(error));
-                }
-                compacted = true;
-                // Upstream Outcome.Compacted: compact, then retry the step
-                // against the post-compaction context. A failed compaction
-                // settles its row and fails the turn with the original
-                // overflow error (llm.ts:221 — compaction failures carry
-                // only compaction.failed + execution.failed, no step.failed).
-                if let Err(compact_error) =
-                    compaction::compact(ctx, token, CompactionReason::Auto, None, Some(&model))
-                        .await
-                {
-                    // An interrupt cancelled the compaction: report that, not
-                    // the overflow that triggered it.
-                    if token.is_cancelled() {
-                        return Ok(TurnOutcome::Interrupted);
+            super::step::StepOutcome::Overflow { mut error } => {
+                match overflow_recovery(fold_tried) {
+                    OverflowRecovery::FoldAndRetry => {
+                        fold_tried = true;
+                        tool_view = ToolView::Relief;
+                        // Detached and quiet: the turn does not wait for the
+                        // fold, and no compaction events reach the client.
+                        // The gate runs again inside the fold.
+                        compaction::spawn_background_fold_for(ctx, compaction::FoldTrigger::Budget);
                     }
-                    tracing::warn!(
-                        session = %ctx.session_id,
-                        error = %compact_error.message,
-                        "overflow compaction failed"
-                    );
-                    return Ok(TurnOutcome::Failed(error));
+                    OverflowRecovery::Fail => {
+                        // Relief did not fit either: fail closed instead of
+                        // folding twice or falling back to visible compaction.
+                        error.message = format!(
+                            "context overflow persists after one quiet background fold and the relief tool-output view; refusing another fold: {}",
+                            error.message
+                        );
+                        super::step::fail_step(ctx, &params, error.clone(), None, false).await?;
+                        return Ok(TurnOutcome::Failed(error));
+                    }
                 }
             }
             super::step::StepOutcome::Interrupted => return Ok(TurnOutcome::Interrupted),
@@ -1168,6 +1182,29 @@ mod tests {
                 ObservedValue::Present(SourceValue::CodeMode { .. })
             ),
             "Code Mode source present when execute is available"
+        );
+    }
+}
+
+#[cfg(test)]
+mod overflow_recovery_tests {
+    use super::{OverflowRecovery, overflow_recovery};
+
+    #[test]
+    fn first_overflow_folds_and_retries() {
+        assert_eq!(
+            overflow_recovery(false),
+            OverflowRecovery::FoldAndRetry,
+            "the first overflow starts one quiet fold and retries with relief"
+        );
+    }
+
+    #[test]
+    fn second_overflow_fails_without_another_fold() {
+        assert_eq!(
+            overflow_recovery(true),
+            OverflowRecovery::Fail,
+            "a second overflow must fail instead of spawning another fold"
         );
     }
 }
