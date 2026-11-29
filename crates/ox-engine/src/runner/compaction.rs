@@ -1443,11 +1443,12 @@ enum CheckpointPlan {
 /// (the step boundary's refresh in step.rs, and the actor's `Complete` at a
 /// busy period's end); a failed compaction uses [`spawn_recovery_fold`].
 /// Nothing here may assume a turn just ended.
-/// Detached on purpose — a fold is a full hidden completion, and the caller
-/// is not the one that must wait for it; the next turn's transcript simply
-/// starts at whatever checkpoint the fold published. Every failure logs and
-/// is swallowed: the overflow path stays as the blocking backstop, so a dead
-/// fold must never take a turn with it.
+/// Detached on purpose: pressure and recovery callers are not the ones that
+/// must wait for the checkpoint — the next turn's transcript starts at
+/// whatever the fold published. Budget overflow instead waits through
+/// [`fold_for_budget`]. Every failure logs and is swallowed: the overflow
+/// path stays as the blocking backstop, so a dead fold must never take a
+/// turn with it.
 pub(crate) fn spawn_background_fold(ctx: &DrainCtx) {
     spawn_background_fold_for(ctx, FoldTrigger::Pressure);
 }
@@ -1460,59 +1461,116 @@ fn spawn_recovery_fold(ctx: &DrainCtx) {
     spawn_background_fold_for(ctx, FoldTrigger::Recovery);
 }
 
-/// Spawn a fold for one trigger. Pressure, Recovery and Budget all share the
-/// same detached execution, `fold_in_flight` single flight, quiet `idle`
-/// checkpoint and failure-silent logging; Budget (context-window overflow)
-/// differs only in its gate, never in how the checkpoint lands.
+/// Spawn a detached fold for Pressure or Recovery. Budget shares the same
+/// slot and quiet execution through [`fold_for_budget`], which waits for
+/// the checkpoint before the overflow retry.
 pub(crate) fn spawn_background_fold_for(ctx: &DrainCtx, trigger: FoldTrigger) {
-    // Single flight (plan D3): the flag closes the window between two folds
-    // where neither's running row exists yet. Acquire-and-skip, never wait —
-    // the next busy period's end re-runs the gate anyway.
-    if ctx
-        .fold_in_flight
-        .compare_exchange(
-            false,
-            true,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        )
-        .is_err()
-    {
+    if !try_acquire_fold_slot(&ctx.fold_in_flight) {
         tracing::debug!(session = %ctx.session_id, "background fold already in flight");
         return;
     }
     let tasks = ctx.tasks.clone();
     let flag = std::sync::Arc::clone(&ctx.fold_in_flight);
+    let done = std::sync::Arc::clone(&ctx.fold_done);
     let ctx = ctx.clone();
     if let Err(error) = tasks.spawn_auxiliary(async move {
-        // Cleared on every exit path — including a panic unwind, so a dead
-        // fold can never wedge the gate shut.
-        let _guard = FlagGuard(&ctx.fold_in_flight);
-        match run_background_fold(&ctx, trigger).await {
-            Ok(Some(stats)) => tracing::info!(
-                session = %ctx.session_id,
-                source = ?stats.source,
-                rows_before = stats.rows_before,
-                duration_ms = stats.duration_ms,
-                "fold published"
-            ),
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(session = %ctx.session_id, error = %error, "background fold failed")
-            }
-        }
+        // Released on every exit path — including a panic unwind — so a dead
+        // fold can never wedge the gate shut or strand a waiting retry.
+        let _guard = FoldGuard {
+            flag: &ctx.fold_in_flight,
+            done: &ctx.fold_done,
+        };
+        log_background_fold(&ctx, run_background_fold(&ctx, trigger).await);
     }) {
+        // The task never ran, so its guard never existed: release and wake
+        // waiters here rather than leaving the slot claimed forever.
         flag.store(false, std::sync::atomic::Ordering::Release);
+        done.notify_waiters();
         tracing::debug!(%error, "fold registration closed");
     }
 }
 
-/// Releases the in-flight slot when the fold task ends, unwinding included.
-struct FlagGuard<'a>(&'a std::sync::atomic::AtomicBool);
+/// Try to claim the session's one fold slot. The flag is the only authority;
+/// the guard's notification is just a wake-up, never stored state.
+fn try_acquire_fold_slot(flag: &std::sync::atomic::AtomicBool) -> bool {
+    flag.compare_exchange(
+        false,
+        true,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    )
+    .is_ok()
+}
 
-impl Drop for FlagGuard<'_> {
+/// Claim the fold slot, waiting for the in-flight fold to release it. The
+/// notification is armed *before* rechecking the flag, so a release between
+/// the check and the wait cannot be lost. Cancellation returns `None` with
+/// the slot still owned by the running fold.
+async fn acquire_fold_slot<'a>(
+    flag: &'a std::sync::atomic::AtomicBool,
+    done: &'a tokio::sync::Notify,
+    token: &CancellationToken,
+) -> Option<FoldGuard<'a>> {
+    loop {
+        let mut notified = std::pin::pin!(done.notified());
+        notified.as_mut().enable();
+        if try_acquire_fold_slot(flag) {
+            return Some(FoldGuard { flag, done });
+        }
+        tokio::select! {
+            () = notified.as_mut() => {}
+            () = token.cancelled() => return None,
+        }
+    }
+}
+
+/// A budget overflow folds silently but waits for the checkpoint to land
+/// before the retry. An already-running fold is waited out rather than
+/// duplicated; cancellation ends the wait and drops this fold future, which
+/// is never forced to publish a checkpoint.
+pub(crate) async fn fold_for_budget(ctx: &DrainCtx, token: &CancellationToken) {
+    let Some(guard) = acquire_fold_slot(&ctx.fold_in_flight, &ctx.fold_done, token).await else {
+        return;
+    };
+    tokio::select! {
+        result = run_background_fold(ctx, FoldTrigger::Budget) => log_background_fold(ctx, result),
+        () = token.cancelled() => {
+            tracing::debug!(session = %ctx.session_id, "budget fold cancelled");
+        }
+    }
+    // The guard releases the slot (and wakes any other waiter) on the way out.
+    drop(guard);
+}
+
+/// The fold's only failure surface is the log: no `compaction.failed` event,
+/// and no error propagated into the turn it serves.
+fn log_background_fold(ctx: &DrainCtx, result: Result<Option<FoldStats>>) {
+    match result {
+        Ok(Some(stats)) => tracing::info!(
+            session = %ctx.session_id,
+            source = ?stats.source,
+            rows_before = stats.rows_before,
+            duration_ms = stats.duration_ms,
+            "fold published"
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(session = %ctx.session_id, error = %error, "background fold failed")
+        }
+    }
+}
+
+/// Releases the in-flight slot when the fold ends, unwinding included, and
+/// wakes a retry waiting on the same slot.
+struct FoldGuard<'a> {
+    flag: &'a std::sync::atomic::AtomicBool,
+    done: &'a tokio::sync::Notify,
+}
+
+impl Drop for FoldGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
+        self.flag.store(false, std::sync::atomic::Ordering::Release);
+        self.done.notify_waiters();
     }
 }
 
@@ -2013,5 +2071,143 @@ mod fold_decision_tests {
             FoldDecision::SkipUnderThreshold,
             "pressure must keep its 60% usage gate"
         );
+    }
+}
+
+#[cfg(test)]
+mod fold_slot_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
+
+    use super::super::new_session_handle;
+    use super::{acquire_fold_slot, try_acquire_fold_slot};
+
+    #[tokio::test]
+    async fn waiter_takes_slot_after_in_flight_fold_releases() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(tokio::sync::Notify::new());
+        let token = CancellationToken::new();
+        let holder = acquire_fold_slot(&flag, &done, &token)
+            .await
+            .expect("the first fold owns the free slot");
+        assert!(
+            !try_acquire_fold_slot(&flag),
+            "a second fold must wait while the first is in flight"
+        );
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (acquired_tx, mut acquired_rx) = oneshot::channel();
+        let waiter_flag = Arc::clone(&flag);
+        let waiter_done = Arc::clone(&done);
+        let waiter = tokio::spawn(async move {
+            started_tx.send(()).expect("parent awaits waiter start");
+            let guard = acquire_fold_slot(&waiter_flag, &waiter_done, &token)
+                .await
+                .expect("waiter must take the slot once the fold exits");
+            let observed = waiter_flag.load(Ordering::Acquire);
+            drop(guard);
+            acquired_tx
+                .send(observed)
+                .expect("parent awaits acquisition");
+        });
+        started_rx.await.expect("waiter started");
+        assert!(
+            matches!(
+                acquired_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "the waiter must not take the slot while a fold is in flight"
+        );
+
+        drop(holder);
+        let observed = tokio::time::timeout(Duration::from_secs(5), acquired_rx)
+            .await
+            .expect("the released slot must wake the waiter promptly")
+            .expect("waiter reported acquisition");
+        assert!(
+            observed,
+            "the waiter must observe the slot as held while acquiring"
+        );
+        waiter.await.expect("waiter task finished");
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_does_not_take_slot() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(tokio::sync::Notify::new());
+        let holder_token = CancellationToken::new();
+        let holder = acquire_fold_slot(&flag, &done, &holder_token)
+            .await
+            .expect("the first fold owns the free slot");
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let waiter_flag = Arc::clone(&flag);
+        let waiter_done = Arc::clone(&done);
+        let waiter_token = holder_token.clone();
+        let waiter = tokio::spawn(async move {
+            started_tx.send(()).expect("parent awaits waiter start");
+            let acquired = acquire_fold_slot(&waiter_flag, &waiter_done, &waiter_token)
+                .await
+                .is_some();
+            result_tx.send(acquired).expect("parent awaits waiter exit");
+        });
+        started_rx.await.expect("waiter started");
+        holder_token.cancel();
+        let acquired = tokio::time::timeout(Duration::from_secs(5), result_rx)
+            .await
+            .expect("cancellation must settle the waiter promptly")
+            .expect("waiter reported its outcome");
+        assert!(!acquired, "a cancelled waiter must not acquire the slot");
+        assert!(
+            flag.load(Ordering::Acquire),
+            "cancellation must not clear the in-flight fold's flag"
+        );
+        drop(holder);
+        waiter.await.expect("waiter task finished");
+    }
+
+    #[tokio::test]
+    async fn session_handle_clones_share_one_fold_completion_signal() {
+        let handle = new_session_handle();
+        let later = handle.clone();
+        assert!(
+            Arc::ptr_eq(&handle.fold_done, &later.fold_done),
+            "two busy periods of one session must wait on the same notification"
+        );
+        assert!(
+            Arc::ptr_eq(&handle.fold_in_flight, &later.fold_in_flight),
+            "the completion signal must accompany the shared in-flight flag"
+        );
+
+        let token = CancellationToken::new();
+        let holder = acquire_fold_slot(&later.fold_in_flight, &later.fold_done, &token)
+            .await
+            .expect("the earlier period's fold owns the slot");
+        let (started_tx, started_rx) = oneshot::channel();
+        let (acquired_tx, acquired_rx) = oneshot::channel();
+        let waiter_flag = Arc::clone(&handle.fold_in_flight);
+        let waiter_done = Arc::clone(&handle.fold_done);
+        let waiter = tokio::spawn(async move {
+            started_tx.send(()).expect("parent awaits waiter start");
+            let guard = acquire_fold_slot(&waiter_flag, &waiter_done, &token)
+                .await
+                .expect("the later period must be woken by the earlier fold");
+            drop(guard);
+            acquired_tx.send(()).expect("parent awaits acquisition");
+        });
+        started_rx.await.expect("waiter started");
+        // The holder releases through the OTHER handle's cloned signal; the
+        // waiter is listening through this handle's clone of the same Notify.
+        drop(holder);
+        tokio::time::timeout(Duration::from_secs(5), acquired_rx)
+            .await
+            .expect("the shared signal must wake a waiter across busy periods")
+            .expect("waiter reported acquisition");
+        waiter.await.expect("waiter task finished");
     }
 }

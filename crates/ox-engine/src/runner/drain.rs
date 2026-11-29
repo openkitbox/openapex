@@ -22,9 +22,10 @@
 //!   Between steps, steer items that arrived mid-turn are delivered (a
 //!   compaction control at the steer head owns that boundary and runs
 //!   first). A 400 context-overflow before any output starts one quiet
-//!   background fold and retries the step with a relief tool-output view;
-//!   a second overflow fails the turn without another fold or a visible
-//!   compaction event. Manual `/compact` still runs its visible compaction.
+//!   background fold, waits for its checkpoint to land, and then retries the
+//!   step with a relief tool-output view; a second overflow fails the turn
+//!   without another fold or a visible compaction event. Manual `/compact`
+//!   still runs its visible compaction.
 //!   A mid-stream interrupted stream settles its partial row and continues
 //!   via a synthetic prompt (upstream `Outcome.Continue`).
 //! - Quiet inbox → the drain completes and the actor publishes the terminal.
@@ -146,6 +147,10 @@ pub(crate) struct DrainCtx {
     /// drain entry knows a running compaction row is alive, and so a manual
     /// compaction never runs beside a fold.
     pub fold_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// Woken when the fold holding [`Self::fold_in_flight`] exits, so a
+    /// budget overflow can wait for that checkpoint instead of racing it.
+    /// The flag stays authoritative; this only carries the wake-up.
+    pub fold_done: Arc<tokio::sync::Notify>,
     pub(super) tasks: super::tasks::Tasks,
 }
 
@@ -450,7 +455,8 @@ enum TurnOutcome {
     Failed(SessionError),
 }
 
-/// One overflow per turn gets a quiet fold; a second one fails closed.
+/// One overflow per turn gets a quiet fold that is awaited before the retry;
+/// a second one fails closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverflowRecovery {
     FoldAndRetry,
@@ -470,10 +476,10 @@ fn overflow_recovery(fold_tried: bool) -> OverflowRecovery {
 /// One turn: consecutive steps sharing one model snapshot (upstream `drain`
 /// step loop). A step that finished with tool calls
 /// continues into the next step after its tools settled; a step rejected as
-/// context overflow starts one quiet background fold and retries with an
-/// aggregate tool-output relief view; a second overflow fails the turn
-/// explicitly instead of folding again. A length-truncated step continues
-/// via the tool-call boundary when the
+/// context overflow starts one quiet background fold, waits for it to land,
+/// and retries with an aggregate tool-output relief view; a second overflow
+/// fails the turn explicitly instead of folding again. A length-truncated
+/// step continues via the tool-call boundary when the
 /// truncated response carried tool calls (`needsContinuation`), else via a
 /// synthetic user prompt, giving up after three consecutive truncations
 /// (upstream `Outcome.OutputLimit`).
@@ -629,10 +635,11 @@ async fn run_turn(
                     OverflowRecovery::FoldAndRetry => {
                         fold_tried = true;
                         tool_view = ToolView::Relief;
-                        // Detached and quiet: the turn does not wait for the
-                        // fold, and no compaction events reach the client.
+                        // Quiet but awaited: no compaction events reach the
+                        // client, and the retry only starts once the fold
+                        // has released its slot (or cancellation ends it).
                         // The gate runs again inside the fold.
-                        compaction::spawn_background_fold_for(ctx, compaction::FoldTrigger::Budget);
+                        compaction::fold_for_budget(ctx, token).await;
                     }
                     OverflowRecovery::Fail => {
                         // Relief did not fit either: fail closed instead of
