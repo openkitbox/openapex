@@ -4,7 +4,7 @@ use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
 use ox_llm::chat_completions::ChatError;
-use ox_llm::chat_completions::wire::ChatRequest;
+use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest};
 use ox_schema::event::SessionEventData;
 use ox_schema::id;
 use ox_schema::support::{FinishReason, ModelRef, SessionError, TokenUsage};
@@ -25,6 +25,11 @@ pub(super) const TOOLS_INTERRUPTED: &str = "Tool execution interrupted";
 /// continuation prompt published after an interrupted stream so the model
 /// resumes where it left off.
 const CONTINUE_AFTER_INCOMPLETE_STREAM: &str = "The previous response was interrupted. Continue from where you left off without repeating completed content.";
+
+/// A second consecutive no-output failure changes the wire body once, so a
+/// provider stuck on one request body gets a chance to recover within the
+/// existing retry budget.
+const NO_OUTPUT_REBUILD_AFTER: usize = 2;
 
 /// Terminal states of one step, consumed by the drain loop.
 #[derive(Debug)]
@@ -153,6 +158,23 @@ impl AttemptFailure {
     }
 }
 
+/// Whether this no-output failure should append one user turn to the request
+/// before it is reused by the next attempt.
+fn should_perturb_request(
+    failure: &AttemptFailure,
+    published: bool,
+    attempt: usize,
+    perturbed: bool,
+) -> bool {
+    if published || perturbed || attempt < NO_OUTPUT_REBUILD_AFTER {
+        return false;
+    }
+    match failure {
+        AttemptFailure::EmptyStream | AttemptFailure::Transport(ChatError::EarlyClose) => true,
+        AttemptFailure::IncompleteStream | AttemptFailure::Transport(_) => false,
+    }
+}
+
 /// Run one step end-to-end (context assembly → stream → durable settlement).
 pub(crate) async fn run(
     ctx: &DrainCtx,
@@ -169,11 +191,13 @@ pub(crate) async fn run(
     // The request of the previous attempt, kept when that attempt produced no
     // output so the retry does not re-read the transcript.
     let mut prepared: Option<ChatRequest> = None;
+    let mut perturbed = false;
     loop {
         attempt += 1;
-        // A retry whose previous attempt produced no output sends the same
-        // request: only a continuation (published failure) rebuilds context.
-        let request = match prepared.take() {
+        // A no-output retry normally reuses the request; from the second such
+        // failure one in-memory user turn is appended so a deterministic
+        // empty stream is not replayed verbatim. Published failures continue.
+        let mut request = match prepared.take() {
             Some(request) => request,
             None => match build_request(ctx, params).await {
                 Ok(request) => request,
@@ -320,6 +344,12 @@ pub(crate) async fn run(
                         started = false;
                         dispatch = id::now_millis();
                     } else {
+                        if should_perturb_request(&failure, published, attempt, perturbed) {
+                            request
+                                .messages
+                                .push(ChatMessage::user(CONTINUE_AFTER_INCOMPLETE_STREAM));
+                            perturbed = true;
+                        }
                         prepared = Some(request);
                     }
                     continue;
@@ -454,4 +484,37 @@ pub(super) async fn note_output(
         *started = true;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_perturb_request_pins_the_no_output_boundary() {
+        let empty = AttemptFailure::EmptyStream;
+        assert!(should_perturb_request(&empty, false, 2, false));
+        assert!(should_perturb_request(&empty, false, 3, false));
+        assert!(should_perturb_request(
+            &AttemptFailure::Transport(ChatError::EarlyClose),
+            false,
+            2,
+            false
+        ));
+        assert!(!should_perturb_request(&empty, false, 1, false));
+        assert!(!should_perturb_request(&empty, true, 2, false));
+        assert!(!should_perturb_request(&empty, false, 2, true));
+        let http_500 = AttemptFailure::Transport(ChatError::Http {
+            status: 500,
+            body: String::new(),
+            retry_after: None,
+        });
+        assert!(!should_perturb_request(&http_500, false, 2, false));
+        assert!(!should_perturb_request(
+            &AttemptFailure::IncompleteStream,
+            false,
+            2,
+            false
+        ));
+    }
 }
