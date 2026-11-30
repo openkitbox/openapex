@@ -592,6 +592,25 @@ fn resolve_part<'a>(message: &'a mut Value, part_path: &str) -> Option<Addressed
     })
 }
 
+/// True when `part_path` addresses a tool part whose result came from
+/// `ctx_reduce`. Such results must not be droppable: every `ctx_reduce` call
+/// mints a new tagged result, so stamping it feeds the next call forever.
+fn is_ctx_reduce_result(data: &Value, part_path: &str) -> bool {
+    let Some(id) = part_path.strip_prefix("tool:") else {
+        return false;
+    };
+    data.get("content")
+        .and_then(Value::as_array)
+        .and_then(|parts| {
+            parts
+                .iter()
+                .find(|part| part.get("id").and_then(Value::as_str) == Some(id))
+        })
+        .and_then(|part| part.get("name"))
+        .and_then(Value::as_str)
+        == Some("ctx_reduce")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueOutcome {
     /// The mark is (now) queued.
@@ -601,6 +620,9 @@ pub enum QueueOutcome {
     AlreadyApplied,
     /// No such tag for this session.
     UnknownTag,
+    /// Rejected: the tag addresses a `ctx_reduce` result. Stamping it would
+    /// feed the next `ctx_reduce` call with a fresh tag and close the loop.
+    SelfStamp,
 }
 
 /// Queue a drop mark for `tag` (ctx_reduce). Marks are QUEUED: nothing is
@@ -608,7 +630,8 @@ pub enum QueueOutcome {
 /// rebuilds the cached prefix.
 ///
 /// `false` (the collapsed [`QueueOutcome`]) means nothing was queued: the
-/// tag is unknown for the session, or it was already applied. Re-queueing a
+/// tag is unknown for the session, was already applied, or addresses a
+/// `ctx_reduce` result (which would close the self-stamp loop). Re-queueing a
 /// still-queued tag is idempotent: the reason is overwritten (the last
 /// stated reason wins) and the original `created_at` is kept.
 pub async fn queue_drop(db: &Db, session_id: &str, tag: u64, reason: &str) -> Result<bool> {
@@ -628,13 +651,41 @@ pub async fn queue_drop_outcome(
         let conn = db.acquire().await?;
         let known = {
             let mut stmt = conn
-                .prepare("SELECT tag FROM mc_tag WHERE session_id = ?1 AND tag = ?2")
+                .prepare(
+                    "SELECT message_id, part_path FROM mc_tag
+                     WHERE session_id = ?1 AND tag = ?2",
+                )
                 .await?;
-            optional(&mut stmt, (session_id, tag_id)).await?
+            match optional(&mut stmt, (session_id, tag_id)).await? {
+                Some(row) => Some((row.get::<String>(0)?, row.get::<String>(1)?)),
+                None => None,
+            }
         };
-        let Some(_) = known else {
+        let Some((message_id, part_path)) = known else {
             return Ok(QueueOutcome::UnknownTag);
         };
+        if part_path.starts_with("tool:") {
+            let data: Option<String> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT data FROM session_message
+                         WHERE id = ?1 AND session_id = ?2",
+                    )
+                    .await?;
+                match optional(&mut stmt, (message_id.as_str(), session_id)).await? {
+                    Some(row) => row.get(0)?,
+                    None => None,
+                }
+            };
+            let Some(data) = data else {
+                anyhow::bail!("session message for tag {tag} is missing");
+            };
+            let value: Value = serde_json::from_str(&data)
+                .with_context(|| format!("parse session_message data for tag {tag}"))?;
+            if is_ctx_reduce_result(&value, &part_path) {
+                return Ok(QueueOutcome::SelfStamp);
+            }
+        }
         let state: Option<String> = {
             let mut stmt = conn
                 .prepare("SELECT state FROM mc_drop WHERE session_id = ?1 AND tag = ?2")
@@ -832,4 +883,92 @@ fn resolve_part_path(data: &Value, part_path: &str) -> Option<String> {
     let index: usize = rest.strip_suffix(']')?.parse().ok()?;
     let part = data.get("content")?.get(index)?;
     part_content(part)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn seed_tool_result(db: &Db, tool_name: &str) -> (String, u64) {
+        let session = "ses_test".to_owned();
+        let message = "msg_test".to_owned();
+        let call_id = "call_test".to_owned();
+        let conn = db.acquire().await.unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+             VALUES (?1, 'p', 's', '/tmp', 'v', 1, 1)",
+            (session.as_str(),),
+        )
+        .await
+        .unwrap();
+        let data = format!(
+            r#"{{"content":[{{"type":"tool","id":"{call_id}","name":"{tool_name}","state":{{"status":"completed","content":[]}}}}]}}"#
+        );
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES (?1, ?2, 'assistant', 1, 1, 1, ?3)",
+            (message.as_str(), session.as_str(), data.as_str()),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mc_tag (session_id, tag, message_id, part_path, digest)
+             VALUES (?1, 7, ?2, ?3, 'd')",
+            (
+                session.as_str(),
+                message.as_str(),
+                format!("tool:{call_id}").as_str(),
+            ),
+        )
+        .await
+        .unwrap();
+        (session, 7)
+    }
+
+    async fn drop_count(db: &Db, session: &str) -> i64 {
+        let conn = db.acquire().await.unwrap();
+        let mut stmt = conn
+            .prepare("SELECT COUNT(*) FROM mc_drop WHERE session_id = ?1")
+            .await
+            .unwrap();
+        stmt.query_row([session])
+            .await
+            .unwrap()
+            .get::<i64>(0)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ctx_reduce_result_cannot_be_queued_for_drop() {
+        let db = Db::open_in_memory().await.unwrap();
+        let (session, tag) = seed_tool_result(&db, "ctx_reduce").await;
+        let outcome = queue_drop_outcome(&db, &session, tag, "ctx_reduce")
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            QueueOutcome::SelfStamp,
+            "a ctx_reduce result must not be droppable (self-stamp loop)"
+        );
+        assert_eq!(
+            drop_count(&db, &session).await,
+            0,
+            "a refused stamp must not write a drop row"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_tool_result_can_be_queued_for_drop() {
+        let db = Db::open_in_memory().await.unwrap();
+        let (session, tag) = seed_tool_result(&db, "todowrite").await;
+        let outcome = queue_drop_outcome(&db, &session, tag, "ctx_reduce")
+            .await
+            .unwrap();
+        assert_eq!(outcome, QueueOutcome::Queued);
+        assert_eq!(
+            drop_count(&db, &session).await,
+            1,
+            "non-ctx_reduce tool results stay droppable"
+        );
+    }
 }

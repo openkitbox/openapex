@@ -219,7 +219,7 @@ impl Tool for CtxReduceTool {
              needs; build/test output after you acted on it; repeated or redundant dumps; \
              status output that only confirmed what you expected. Keep: user messages, \
              your own conversation text, unresolved errors, raw evidence you have not \
-             extracted yet, outputs whose exact wording may still matter. Never \
+             extracted yet, outputs whose exact wording may still matter. Stamps on ctx_reduce results are refused — those are cleaned up automatically. Never \
              blanket-stamp a range like \"1-50\" — many small targeted stamps beat one \
              sweep.",
             object_param(
@@ -258,6 +258,7 @@ async fn run_reduce(db: &Db, ctx: &ToolContext, input: &Value) -> ToolOutput {
     let mut queued = Vec::new();
     let mut applied = Vec::new();
     let mut unknown = Vec::new();
+    let mut refused = Vec::new();
     let mut failed = Vec::new();
     for tag in tags {
         let outcome = match queue_drop_outcome(db, &ctx.session_id, tag, DROP_REASON).await {
@@ -272,6 +273,7 @@ async fn run_reduce(db: &Db, ctx: &ToolContext, input: &Value) -> ToolOutput {
             QueueOutcome::Queued => queued.push(tag),
             QueueOutcome::AlreadyApplied => applied.push(tag),
             QueueOutcome::UnknownTag => unknown.push(tag),
+            QueueOutcome::SelfStamp => refused.push(tag),
         }
     }
     let mut lines = Vec::new();
@@ -288,6 +290,15 @@ async fn run_reduce(db: &Db, ctx: &ToolContext, input: &Value) -> ToolOutput {
     }
     if !unknown.is_empty() {
         lines.push(format!("Unknown tag: {}.", tag_list(&unknown)));
+    }
+    if !refused.is_empty() {
+        lines.push(match refused.len() {
+            1 => "1 was a ctx_reduce call; leave those alone, they are cleaned up automatically."
+                .to_owned(),
+            n => format!(
+                "{n} were ctx_reduce calls; leave those alone, they are cleaned up automatically."
+            ),
+        });
     }
     for (tag, error) in failed {
         lines.push(format!("§{tag}§ failed: {error}"));
