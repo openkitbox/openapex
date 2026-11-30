@@ -228,6 +228,9 @@ pub const HISTORIAN_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// instead of blocking the session until restart.
 pub const HISTORIAN_LEASE: Duration = Duration::from_secs(2 * 5 * 60 + 60);
 
+/// Longest failure string persisted to `mc_historian_run.error` (bytes).
+const MAX_FAILURE_DETAIL_BYTES: usize = 500;
+
 /// [`collect_text`] under [`HISTORIAN_COMPLETION_TIMEOUT`]. The
 /// timeout is an error like any transport failure: the run settles `failed`
 /// and the caller decides whether to retry.
@@ -400,17 +403,18 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
         let text = match collect_text_bounded(ctx.chat, &request, &model.provider_id).await {
             Ok(text) => text,
             Err(error) => {
+                let detail = failure_detail(&error);
                 // Nothing came back: one step down the chain, as one more
                 // attempt of this run, while the attempt budget allows it.
                 let Some(next) = chain.next_after(model).filter(|_| attempt < last_attempt) else {
-                    settle_failed(ctx.db, &run_id, &error).await;
+                    settle_failed_detail(ctx.db, &run_id, &detail).await;
                     return Err(error);
                 };
                 tracing::warn!(
                     session = %plan.session_id,
                     failed_model = %format!("{}/{}", model.provider_id, model.id),
                     fallback_model = %format!("{}/{}", next.provider_id, next.id),
-                    error = %error,
+                    error = %detail,
                     "historian completion failed before output; retrying on the fallback model"
                 );
                 model = next;
@@ -850,9 +854,43 @@ fn importance_of(importance: Option<i64>) -> f64 {
 /// Settle a row `failed` without masking the error that caused it: a failed
 /// settle only warns, so the caller still sees the original cause.
 async fn settle_failed(db: &ox_db::Db, run_id: &str, error: &anyhow::Error) {
-    if let Err(settle) =
-        settle_run(db, run_id, RunState::Failed, Some(&error.to_string()), None).await
+    let detail = failure_detail(error);
+    settle_failed_detail(db, run_id, &detail).await;
+}
+
+/// The exact string both persisted and logged for one failed run. A provider
+/// failure's outer context is generic ("hidden completion request failed"), so
+/// the `ChatError` in its chain carries the useful category and status; other
+/// errors keep their top-level message.
+fn failure_detail(error: &anyhow::Error) -> String {
+    let rendered = match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ox_llm::error::ChatError>())
     {
+        Some(chat_error) => chat_error.to_string(),
+        None => error.to_string(),
+    };
+    let redacted = crate::mctx::redact::redact_secrets(&rendered);
+    truncate_utf8(&redacted, MAX_FAILURE_DETAIL_BYTES)
+}
+
+/// Cut at a UTF-8 boundary so every caller gets one valid, bounded string.
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// Persist a failure detail and log the same bytes, so the DB row and the log
+/// agree on what happened.
+async fn settle_failed_detail(db: &ox_db::Db, run_id: &str, detail: &str) {
+    tracing::warn!(run = %run_id, error = %detail, "historian run settled failed");
+    if let Err(settle) = settle_run(db, run_id, RunState::Failed, Some(detail), None).await {
         tracing::warn!(run = %run_id, error = %settle, "failed to settle historian run as failed");
     }
 }

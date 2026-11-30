@@ -19,7 +19,7 @@
 use std::borrow::Cow;
 
 use ox_core::text;
-use ox_llm::chat_completions::wire::ChatMessage;
+use ox_llm::chat_completions::wire::{ChatMessage, UserContent};
 
 /// Task-1 data: p99 = 21.5 KiB, only 0.49% of prod outputs exceed 32 KiB.
 pub(crate) const TOOL_OUTPUT_CAP_BYTES: usize = 32 * 1024;
@@ -92,6 +92,39 @@ pub(crate) fn bound_aggregate_tool_outputs(messages: &mut [ChatMessage]) {
             continue;
         }
         *content = AGGREGATE_MARKER.to_owned();
+    }
+}
+
+/// Bound the *total* bytes of background-shell completion notices in one
+/// outbound request. They are plain user turns whose text starts with
+/// `<shell id="...">`; the same walk and budget as tool results apply, so a
+/// long shell loop cannot refill the context that Relief just freed. An
+/// elided notice keeps its first line (the shell id and command) and replaces
+/// only the body with the marker; the full text stays in the durable row.
+pub(crate) fn bound_aggregate_shell_notices(messages: &mut [ChatMessage]) {
+    let mut counted = 0_usize;
+    let mut newest = true;
+    for message in messages.iter_mut().rev() {
+        let ChatMessage::User {
+            content: UserContent::Text(text),
+        } = message
+        else {
+            continue;
+        };
+        if !text.starts_with("<shell id=") {
+            continue;
+        }
+        let header = text
+            .split_once('\n')
+            .map_or(text.as_str(), |(line, _)| line);
+        let is_newest = newest;
+        newest = false;
+        counted += text.len();
+        if is_newest || counted <= TOOL_OUTPUT_TOTAL_BUDGET_BYTES || text.contains(AGGREGATE_MARKER)
+        {
+            continue;
+        }
+        *text = format!("{header}\n{AGGREGATE_MARKER}");
     }
 }
 

@@ -1480,7 +1480,7 @@ pub(crate) fn spawn_background_fold_for(ctx: &DrainCtx, trigger: FoldTrigger) {
             flag: &ctx.fold_in_flight,
             done: &ctx.fold_done,
         };
-        log_background_fold(&ctx, run_background_fold(&ctx, trigger).await);
+        let _ = log_background_fold(&ctx, run_background_fold(&ctx, trigger).await);
     }) {
         // The task never ran, so its guard never existed: release and wake
         // waiters here rather than leaving the slot claimed forever.
@@ -1524,38 +1524,54 @@ async fn acquire_fold_slot<'a>(
     }
 }
 
+/// What one awaited budget fold actually did. The overflow path reports this
+/// instead of assuming a checkpoint landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BudgetFold {
+    Published,
+    Skipped,
+    Failed,
+    Cancelled,
+}
+
 /// A budget overflow folds silently but waits for the checkpoint to land
 /// before the retry. An already-running fold is waited out rather than
 /// duplicated; cancellation ends the wait and drops this fold future, which
 /// is never forced to publish a checkpoint.
-pub(crate) async fn fold_for_budget(ctx: &DrainCtx, token: &CancellationToken) {
+pub(crate) async fn fold_for_budget(ctx: &DrainCtx, token: &CancellationToken) -> BudgetFold {
     let Some(guard) = acquire_fold_slot(&ctx.fold_in_flight, &ctx.fold_done, token).await else {
-        return;
+        return BudgetFold::Cancelled;
     };
-    tokio::select! {
+    let outcome = tokio::select! {
         result = run_background_fold(ctx, FoldTrigger::Budget) => log_background_fold(ctx, result),
         () = token.cancelled() => {
             tracing::debug!(session = %ctx.session_id, "budget fold cancelled");
+            BudgetFold::Cancelled
         }
-    }
+    };
     // The guard releases the slot (and wakes any other waiter) on the way out.
     drop(guard);
+    outcome
 }
 
-/// The fold's only failure surface is the log: no `compaction.failed` event,
-/// and no error propagated into the turn it serves.
-fn log_background_fold(ctx: &DrainCtx, result: Result<Option<FoldStats>>) {
+/// The fold's only failure surfaces are the log and a coarse `BudgetFold`
+/// status: no `compaction.failed` event and no detailed error in the turn.
+fn log_background_fold(ctx: &DrainCtx, result: Result<Option<FoldStats>>) -> BudgetFold {
     match result {
-        Ok(Some(stats)) => tracing::info!(
-            session = %ctx.session_id,
-            source = ?stats.source,
-            rows_before = stats.rows_before,
-            duration_ms = stats.duration_ms,
-            "fold published"
-        ),
-        Ok(None) => {}
+        Ok(Some(stats)) => {
+            tracing::info!(
+                session = %ctx.session_id,
+                source = ?stats.source,
+                rows_before = stats.rows_before,
+                duration_ms = stats.duration_ms,
+                "fold published"
+            );
+            BudgetFold::Published
+        }
+        Ok(None) => BudgetFold::Skipped,
         Err(error) => {
-            tracing::warn!(session = %ctx.session_id, error = %error, "background fold failed")
+            tracing::warn!(session = %ctx.session_id, error = %error, "background fold failed");
+            BudgetFold::Failed
         }
     }
 }

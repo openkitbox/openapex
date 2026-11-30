@@ -573,7 +573,32 @@ pub(crate) fn build_chat_messages(
                 };
                 out.push(ChatMessage::User { content });
             }
-            Message::Synthetic { text, .. } | Message::Skill { text, .. } => {
+            Message::Synthetic { text, metadata, .. } => {
+                // A synthetic row with no text is display-only (a background
+                // notice: its `description` is what the transcript shows), so
+                // it must not become an empty user turn for the model.
+                if text.is_empty() {
+                    continue;
+                }
+                // A shell completion notice is tool output carried as a user
+                // row: bound this request's view like any other tool output.
+                // The stored row (and `ctx_search source=transcript`) keeps the
+                // full text; other synthetic / skill rows stay verbatim.
+                let is_shell = metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("source"))
+                    .and_then(|source| source.as_str())
+                    == Some("shell");
+                let content: Cow<'_, str> = if is_shell {
+                    bound_tool_output(text)
+                } else {
+                    Cow::Borrowed(text.as_str())
+                };
+                out.push(ChatMessage::User {
+                    content: content.into_owned().into(),
+                })
+            }
+            Message::Skill { text, .. } => {
                 // A synthetic row with no text is display-only (a background
                 // notice: its `description` is what the transcript shows), so
                 // it must not become an empty user turn for the model.

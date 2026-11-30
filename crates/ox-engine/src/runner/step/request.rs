@@ -16,7 +16,9 @@ use ox_schema::message::Message;
 
 use super::super::drain::DrainCtx;
 use super::super::instructions;
-use super::super::output_budget::{ToolView, bound_aggregate_tool_outputs};
+use super::super::output_budget::{
+    ToolView, bound_aggregate_shell_notices, bound_aggregate_tool_outputs,
+};
 use super::attempt::StepParams;
 use super::context::{
     assistant_tokens, build_chat_messages, mctx_head, responses_compacted, responses_replay_state,
@@ -230,11 +232,13 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
         },
     );
     // Relief applies only after an overflow: replace old completed tool
-    // results in this request's view (durable rows stay untouched) so the
-    // retry fits while the quiet fold lands. Full mode leaves every byte as
-    // rendered, keeping the live request cache-stable.
+    // results and background-shell notices in this request's view (durable
+    // rows stay untouched) so the retry fits while the quiet fold lands.
+    // Full mode leaves every byte as rendered, keeping the live request
+    // cache-stable.
     if params.tool_view == ToolView::Relief {
         bound_aggregate_tool_outputs(&mut chat_messages);
+        bound_aggregate_shell_notices(&mut chat_messages);
     }
     let mut request = ChatRequest::new(
         // The router resolves the bare model id; the providerID/modelID

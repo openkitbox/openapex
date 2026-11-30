@@ -460,17 +460,36 @@ enum TurnOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverflowRecovery {
     FoldAndRetry,
-    Fail,
+    Fail(compaction::BudgetFold),
 }
 
 /// Pure decision from the turn-local fold budget: no DB, no events.
 #[must_use]
-fn overflow_recovery(fold_tried: bool) -> OverflowRecovery {
-    if fold_tried {
-        OverflowRecovery::Fail
-    } else {
-        OverflowRecovery::FoldAndRetry
+fn overflow_recovery(fold_outcome: Option<compaction::BudgetFold>) -> OverflowRecovery {
+    match fold_outcome {
+        Some(outcome) => OverflowRecovery::Fail(outcome),
+        None => OverflowRecovery::FoldAndRetry,
     }
+}
+
+/// The second overflow's detail: never claim a checkpoint the fold did not
+/// publish, and point the user at a fresh session or a manual compact when
+/// the fold skipped, failed or was cancelled.
+#[must_use]
+fn overflow_failure_message(outcome: compaction::BudgetFold, error: &str) -> String {
+    let status = match outcome {
+        compaction::BudgetFold::Published => {
+            return format!(
+                "context overflow persists after one quiet background fold and the relief tool-output view; refusing another fold: {error}"
+            );
+        }
+        compaction::BudgetFold::Skipped => "skipped",
+        compaction::BudgetFold::Failed => "failed",
+        compaction::BudgetFold::Cancelled => "cancelled",
+    };
+    format!(
+        "context overflow persists after quiet fold {status} and the relief tool-output view; refusing another fold. Start a new session or run /compact manually: {error}"
+    )
 }
 
 /// One turn: consecutive steps sharing one model snapshot (upstream `drain`
@@ -526,7 +545,7 @@ async fn run_turn(
     // The snapshot is taken from the refreshed generation, the same one the
     // agent selection above came from, so the two cannot cross revisions.
     let model = super::model_roles::turn_model(&local.model_catalog, requested, session_model);
-    let mut fold_tried = false;
+    let mut fold_outcome: Option<compaction::BudgetFold> = None;
     let mut tool_view = ToolView::Full;
     // Per-turn state: loop iterations started, the repeated-call detector,
     // and whether it asked for the next step to be the final one.
@@ -631,23 +650,19 @@ async fn run_turn(
                     .await?;
             }
             super::step::StepOutcome::Overflow { mut error } => {
-                match overflow_recovery(fold_tried) {
+                match overflow_recovery(fold_outcome) {
                     OverflowRecovery::FoldAndRetry => {
-                        fold_tried = true;
                         tool_view = ToolView::Relief;
                         // Quiet but awaited: no compaction events reach the
                         // client, and the retry only starts once the fold
                         // has released its slot (or cancellation ends it).
                         // The gate runs again inside the fold.
-                        compaction::fold_for_budget(ctx, token).await;
+                        fold_outcome = Some(compaction::fold_for_budget(ctx, token).await);
                     }
-                    OverflowRecovery::Fail => {
+                    OverflowRecovery::Fail(outcome) => {
                         // Relief did not fit either: fail closed instead of
                         // folding twice or falling back to visible compaction.
-                        error.message = format!(
-                            "context overflow persists after one quiet background fold and the relief tool-output view; refusing another fold: {}",
-                            error.message
-                        );
+                        error.message = overflow_failure_message(outcome, &error.message);
                         super::step::fail_step(ctx, &params, error.clone(), None, false).await?;
                         return Ok(TurnOutcome::Failed(error));
                     }
@@ -1196,11 +1211,12 @@ mod tests {
 #[cfg(test)]
 mod overflow_recovery_tests {
     use super::{OverflowRecovery, overflow_recovery};
+    use crate::runner::compaction::BudgetFold;
 
     #[test]
     fn first_overflow_folds_and_retries() {
         assert_eq!(
-            overflow_recovery(false),
+            overflow_recovery(None),
             OverflowRecovery::FoldAndRetry,
             "the first overflow starts one quiet fold and retries with relief"
         );
@@ -1209,8 +1225,8 @@ mod overflow_recovery_tests {
     #[test]
     fn second_overflow_fails_without_another_fold() {
         assert_eq!(
-            overflow_recovery(true),
-            OverflowRecovery::Fail,
+            overflow_recovery(Some(BudgetFold::Published)),
+            OverflowRecovery::Fail(BudgetFold::Published),
             "a second overflow must fail instead of spawning another fold"
         );
     }
