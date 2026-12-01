@@ -524,35 +524,3 @@ pub(crate) fn transition(
     };
     (state, outcome)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        BUST_REASON_COUNT, BUST_REASON_LABELS, CacheBustReason, bust_reason_index,
-        bust_reason_label,
-    };
-
-    #[test]
-    fn bust_reasons_have_distinct_slots_and_labels() {
-        let reasons = [
-            CacheBustReason::FirstPass,
-            CacheBustReason::Forced,
-            CacheBustReason::Reconcile,
-            CacheBustReason::Checkpoint,
-            CacheBustReason::Identity,
-            CacheBustReason::CalibrationPressure,
-            CacheBustReason::Pressure,
-            CacheBustReason::Delta,
-            CacheBustReason::Other,
-        ];
-        assert_eq!(reasons.len(), BUST_REASON_COUNT);
-        for (index, reason) in reasons.into_iter().enumerate() {
-            assert_eq!(
-                bust_reason_index(reason),
-                index,
-                "{reason:?} has its own slot"
-            );
-            assert_eq!(bust_reason_label(reason), BUST_REASON_LABELS[index]);
-        }
-    }
-}

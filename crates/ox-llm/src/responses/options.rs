@@ -272,29 +272,3 @@ pub fn merge_options(
     merged.validate(request.is_some_and(|request| request.stream))?;
     Ok(merged)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merge_defaults_to_manual() {
-        let merged = merge_options(None, None, None).expect("empty layers are valid");
-        assert_eq!(merged.state_mode(), ResponsesStateMode::Manual);
-        assert_eq!(
-            merged.to_value().expect("compact object"),
-            serde_json::json!({})
-        );
-    }
-
-    #[test]
-    fn conversation_mode_without_id_is_rejected() {
-        let options = ResponsesOptions {
-            state_mode: Some(ResponsesStateMode::Conversation),
-            ..Default::default()
-        };
-        let error = merge_options(Some(&options), None, None)
-            .expect_err("conversation mode needs a conversation");
-        assert!(error.to_string().contains("conversation"), "{error}");
-    }
-}

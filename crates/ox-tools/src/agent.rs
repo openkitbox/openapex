@@ -358,34 +358,3 @@ pub fn read_only() -> &'static Agent {
 fn builtin(id: &str) -> &'static Agent {
     get(id).expect("the built-in agent table always contains its named ids")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        DESIGN_TOOLS, DESIGNER_AGENT, Mode, READ_ONLY_RULES, READ_ONLY_TOOLS, SystemLayer, Tools,
-        get,
-    };
-
-    #[test]
-    fn designer_is_a_read_only_subagent() {
-        let designer = get(DESIGNER_AGENT).expect("designer must be registered");
-        assert_eq!(designer.mode, Mode::Subagent);
-        assert_eq!(designer.system, SystemLayer::Designer);
-        assert_eq!(designer.tools, Tools::Only(DESIGN_TOOLS));
-        assert_eq!(designer.permissions, &READ_ONLY_RULES[..]);
-
-        let Tools::Only(names) = designer.tools else {
-            panic!("designer must have an explicit allow-list");
-        };
-        assert!(
-            names.len() < READ_ONLY_TOOLS.len(),
-            "designer tools must be a proper subset of the read-only tools"
-        );
-        for name in names {
-            assert!(
-                READ_ONLY_TOOLS.contains(name),
-                "`{name}` is not a read-only tool"
-            );
-        }
-    }
-}

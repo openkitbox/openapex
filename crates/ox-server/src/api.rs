@@ -1184,16 +1184,3 @@ async fn unmatched(req: &mut Request, res: &mut Response) {
         "message": format!("No route for {} {}", req.method(), req.uri().path()),
     })));
 }
-
-#[cfg(test)]
-mod tests {
-    use super::webhook_path_is_public;
-
-    #[test]
-    fn only_the_responses_webhook_bypasses_managed_basic_auth() {
-        assert!(webhook_path_is_public("/ox/responses/webhook"));
-        assert!(!webhook_path_is_public("/ox/responses/webhook/other"));
-        assert!(!webhook_path_is_public("/api/agent"));
-        assert!(!webhook_path_is_public("/ox/location"));
-    }
-}

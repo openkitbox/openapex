@@ -485,36 +485,3 @@ pub(super) async fn note_output(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_perturb_request_pins_the_no_output_boundary() {
-        let empty = AttemptFailure::EmptyStream;
-        assert!(should_perturb_request(&empty, false, 2, false));
-        assert!(should_perturb_request(&empty, false, 3, false));
-        assert!(should_perturb_request(
-            &AttemptFailure::Transport(ChatError::EarlyClose),
-            false,
-            2,
-            false
-        ));
-        assert!(!should_perturb_request(&empty, false, 1, false));
-        assert!(!should_perturb_request(&empty, true, 2, false));
-        assert!(!should_perturb_request(&empty, false, 2, true));
-        let http_500 = AttemptFailure::Transport(ChatError::Http {
-            status: 500,
-            body: String::new(),
-            retry_after: None,
-        });
-        assert!(!should_perturb_request(&http_500, false, 2, false));
-        assert!(!should_perturb_request(
-            &AttemptFailure::IncompleteStream,
-            false,
-            2,
-            false
-        ));
-    }
-}

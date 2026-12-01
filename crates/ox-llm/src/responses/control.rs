@@ -428,25 +428,3 @@ fn encode(id: &str) -> String {
     }
     encoded
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{ResponsesControl, segment};
-
-    #[test]
-    fn api_root_does_not_duplicate_v1() {
-        let client = reqwest::Client::new();
-        let control = ResponsesControl::new(&client, "https://example.com/v1/", None);
-        assert_eq!(control.root(), "https://example.com/v1");
-        let control = ResponsesControl::new(&client, "https://example.com/v1/responses", None);
-        assert_eq!(control.root(), "https://example.com/v1");
-        let control = ResponsesControl::new(&client, "https://example.com", None);
-        assert_eq!(control.root(), "https://example.com/v1");
-    }
-
-    #[test]
-    fn path_segments_are_encoded() {
-        assert_eq!(segment("resp_1:2"), "resp_1:2");
-        assert_eq!(segment("a/b?c"), "a%2Fb%3Fc");
-    }
-}

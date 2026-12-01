@@ -97,7 +97,13 @@ pub(crate) async fn shell(req: &mut Request, depot: &mut Depot, res: &mut Respon
             if let Err(publish) = enqueue(&app.bus, &session_id, payload).await {
                 tracing::warn!(error = %publish, "shell start-failure synthetic not recorded");
             }
-            unknown_error(res, &anyhow::Error::from(error));
+            tracing::error!(%error, "shell command failed to start");
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(json!({
+                "_tag": "ServiceUnavailableError",
+                "service": "shell",
+                "message": "Shell command failed to start.",
+            })));
             return;
         }
     };

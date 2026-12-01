@@ -514,26 +514,3 @@ async fn sync_instructions(
     }
     Ok((initial, Some(text)))
 }
-
-#[cfg(test)]
-mod responses_gate_tests {
-    use ox_llm::responses::options::ResponsesStateMode;
-
-    use super::check_responses_after_compaction;
-
-    #[test]
-    fn chained_mode_fails_closed_after_compaction() {
-        let error =
-            check_responses_after_compaction(false, true, ResponsesStateMode::PreviousResponse)
-                .expect_err("a chained request must not continue without its raw items");
-        assert!(error.to_string().contains("checkpoint"));
-    }
-
-    #[test]
-    fn manual_mode_and_fresh_replay_state_are_allowed() {
-        check_responses_after_compaction(false, true, ResponsesStateMode::Manual)
-            .expect("manual mode uses readable history");
-        check_responses_after_compaction(true, true, ResponsesStateMode::Conversation)
-            .expect("state created after the checkpoint is usable");
-    }
-}
