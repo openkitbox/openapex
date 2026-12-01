@@ -32,9 +32,10 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Tools withheld from Code Mode scripts: `execute` (no recursion), host/agent
 /// controls that own their own lifecycle (`shell`, `subagent`, automations),
-/// and `question` (a form a script cannot settle). The prompt catalog and the
-/// runtime authorization both consult this one list.
-const CODEMODE_DENIED_TOOLS: [&str; 4] = ["execute", "shell", "subagent", "question"];
+/// `question` (a form a script cannot settle), and `todowrite` (the TUI reads
+/// completed top-level calls). The prompt catalog and runtime authorization
+/// both consult this one list.
+const CODEMODE_DENIED_TOOLS: [&str; 5] = ["execute", "shell", "subagent", "question", "todowrite"];
 
 const INTERRUPTED: &str = "Tool execution interrupted";
 
