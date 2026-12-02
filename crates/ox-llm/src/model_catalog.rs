@@ -915,6 +915,8 @@ struct ModelRow {
     #[serde(default, rename = "type")]
     model_type: Option<String>,
     #[serde(default)]
+    tool_call: serde_json::Value,
+    #[serde(default)]
     owned_by: Option<String>,
     /// Some endpoints report all three; others report one.
     #[serde(default)]
@@ -976,7 +978,10 @@ impl ModelRow {
                 .owned_by
                 .unwrap_or_else(|| fallback_provider.to_owned()),
             name: self.name,
-            model_type: self.model_type,
+            model_type: match self.model_type.as_deref() {
+                Some("model") if self.tool_call.as_bool() == Some(true) => Some("chat".to_owned()),
+                _ => self.model_type,
+            },
             context: self
                 .context_length
                 .or(self.context_window)
@@ -990,5 +995,27 @@ impl ModelRow {
             reasoning: self.reasoning || !supported_reasoning_levels.is_empty(),
             supported_reasoning_levels,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_model_requires_an_explicit_tool_call_capability() {
+        let body = r#"{"data":[
+            {"id":"a","type":"model","tool_call":true},
+            {"id":"b","type":"embedding","tool_call":true},
+            {"id":"c","type":"model","tool_call":false},
+            {"id":"d","type":"model","tool_call":"unknown"},
+            {"id":"e","type":"model"}
+        ]}"#;
+        let types: Vec<_> = parse_list(body)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.into_entry("example").model_type.unwrap())
+            .collect();
+        assert_eq!(types, ["chat", "embedding", "model", "model", "model"]);
     }
 }

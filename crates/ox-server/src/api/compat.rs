@@ -18,13 +18,17 @@ use serde_json::{Map, json};
 /// `x-opencode-directory` header; `None` lets the caller fall back to the
 /// server's own directory.
 pub(crate) fn request_directory(req: &Request) -> Option<String> {
-    if let Some(directory) = req.query::<String>("location[directory]") {
+    if let Some(directory) = req
+        .query::<String>("location[directory]")
+        .filter(|directory| !directory.is_empty())
+    {
         return Some(directory);
     }
     req.headers()
         .get("x-opencode-directory")
         .and_then(|value| value.to_str().ok())
         .map(percent_decode)
+        .filter(|directory| !directory.is_empty())
 }
 
 /// The request's project directory, canonicalized when it exists on disk,
