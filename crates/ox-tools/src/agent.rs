@@ -39,11 +39,15 @@ pub enum Mode {
 }
 
 /// Which static system layer a built-in agent receives.
+///
+/// Every user-facing layer includes the four hard engineering rules. The
+/// dedicated layers add only their role contract, not the implementation
+/// workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemLayer {
     /// Harness, tool guidance, engineering standards, and mode workflow.
     Default,
-    /// The read-only file-search specialist's self-contained layer.
+    /// The read-only file-search contract, also used by the fail-closed fallback.
     Explore,
     /// The read-only reviewer's contract and engineering lens.
     Review,

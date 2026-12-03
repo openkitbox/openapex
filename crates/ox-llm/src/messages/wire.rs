@@ -13,10 +13,11 @@
 //! - **system** is a top-level string. Head `system` messages are joined into
 //!   it in order; a system message that appears *after* the conversation began
 //!   (ox inserts an instruction update before the current prompt) becomes a
-//!   `user` turn, because Messages only accepts one system prompt and dropping
-//!   the text would silently lose an instruction. This is what the reference
-//!   harnesses do, and DeepSeek additionally documents in-history system
-//!   messages as a fresh system prompt.
+//!   `user` turn. This preserves the update text without elevating it above
+//!   the leading system prompt: on DeepSeek models with `in-history` updates,
+//!   [later system instructions take precedence when they conflict].
+//!
+//!   [later system instructions take precedence when they conflict]: https://api-docs.deepseek.com/guides/anthropic_api#mid-conversation-system-messages
 //! - **tool results** are `tool_result` blocks inside a `user` turn, and every
 //!   result answering one assistant turn must ride that same turn: consecutive
 //!   `tool` messages are merged into one user message.
@@ -48,8 +49,7 @@ pub enum MessagesDialect {
     /// DeepSeek's Anthropic-compatible endpoint
     /// (`https://api.deepseek.com/anthropic`): `thinking` is always sent
     /// (`enabled`/`disabled`), effort is one of `off|low|high|max` in
-    /// `output_config`, unsigned reasoning is replayable, and a mid-flow
-    /// `system` turn is read as the latest complete system prompt.
+    /// `output_config`, and unsigned reasoning is replayable.
     DeepSeek,
 }
 
@@ -105,14 +105,6 @@ impl MessagesPolicy {
     /// an unsigned `thinking` block, so there the text is dropped instead.
     #[must_use]
     pub fn replays_unsigned_thinking(&self) -> bool {
-        matches!(self.dialect, MessagesDialect::DeepSeek)
-    }
-
-    /// Whether a mid-conversation `system` message may stay a `system` turn
-    /// (DeepSeek reads the latest one as the complete prompt) or must become a
-    /// user turn (the native API takes one system prompt, at the top).
-    #[must_use]
-    pub fn keeps_system_in_history(&self) -> bool {
         matches!(self.dialect, MessagesDialect::DeepSeek)
     }
 
@@ -382,17 +374,8 @@ pub fn build_request(
                     system.push(content.clone());
                 } else {
                     flush_results(&mut messages, &mut pending_results);
-                    // DeepSeek reads the latest `system` turn as the complete
-                    // system prompt wherever it sits, so it stays a system
-                    // turn; the native API takes one system prompt at the top,
-                    // so there it becomes a user turn rather than vanishing.
-                    let role = if policy.keeps_system_in_history() {
-                        "system"
-                    } else {
-                        "user"
-                    };
                     messages.push(WireMessage {
-                        role,
+                        role: "user",
                         content: vec![WireBlock::Text {
                             text: content.clone(),
                         }],
@@ -566,7 +549,7 @@ pub fn build_request(
         });
     }
 
-    // `system` is the *join* of every `System` message in the list, so a
+    // `system` is the *join* of the leading `System` messages, so a
     // request carrying one more or one fewer of them opens differently even
     // when the message bodies agree — and a prompt cache keys on exactly that,
     // so a divergence here costs the whole prefix. Logged as counts and hashes
