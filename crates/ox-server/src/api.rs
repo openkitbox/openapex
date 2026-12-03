@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use salvo::http::StatusCode;
+use salvo::http::{Method, StatusCode};
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -94,6 +94,33 @@ impl AppState {
     #[must_use]
     pub fn is_closing(&self) -> bool {
         self.runtime.is_closing()
+    }
+}
+
+#[handler]
+async fn desktop_cors(req: &mut Request, res: &mut Response, ctrl: &mut FlowCtrl) {
+    const ORIGIN: &str = "oc://renderer";
+    let _ = res.add_header("Vary", "Origin", false);
+    if req.headers().get("origin").and_then(|v| v.to_str().ok()) != Some(ORIGIN) {
+        return;
+    }
+    let _ = res.add_header("Access-Control-Allow-Origin", ORIGIN, true);
+    let _ = res.add_header("Access-Control-Allow-Credentials", "true", true);
+    if req.method() == Method::OPTIONS
+        && req.headers().contains_key("access-control-request-method")
+    {
+        let _ = res.add_header(
+            "Access-Control-Allow-Methods",
+            "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+            true,
+        );
+        let _ = res.add_header(
+            "Access-Control-Allow-Headers",
+            "authorization, content-type, x-opencode-capabilities, x-opencode-directory",
+            true,
+        );
+        res.status_code(StatusCode::NO_CONTENT);
+        ctrl.skip_rest();
     }
 }
 
@@ -997,6 +1024,7 @@ fn agent_info(agent: &'static ox_tools::agent::Agent) -> AgentInfo {
 #[must_use]
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .hoop(desktop_cors)
         .hoop(affix_state::inject(state))
         .hoop(reject_when_closing)
         .hoop(authenticate_service)
@@ -1183,4 +1211,60 @@ async fn unmatched(req: &mut Request, res: &mut Response) {
         "_tag": "NotFoundError",
         "message": format!("No route for {} {}", req.method(), req.uri().path()),
     })));
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+    use salvo::test::TestClient;
+
+    #[test]
+    fn empty_location_uses_the_next_directory_source() {
+        let mut request = TestClient::get("http://localhost/api/location")
+            .query("location[directory]", "")
+            .build();
+        assert_eq!(compat::request_directory(&request), None);
+
+        request
+            .add_header("x-opencode-directory", "example%20project", true)
+            .unwrap();
+        assert_eq!(
+            compat::request_directory(&request).as_deref(),
+            Some("example project")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_desktop_origin_receives_preflight_permission() {
+        let service = Service::new(Router::new().hoop(desktop_cors).goal(unmatched));
+        for origin in ["oc://renderer", "https://example.invalid"] {
+            let response = TestClient::options("http://localhost/")
+                .add_header("origin", origin, true)
+                .add_header("access-control-request-method", "GET", true)
+                .add_header(
+                    "access-control-request-headers",
+                    "x-opencode-capabilities",
+                    true,
+                )
+                .send(&service)
+                .await;
+            if origin == "oc://renderer" {
+                assert_eq!(response.status_code, Some(StatusCode::NO_CONTENT));
+                assert_eq!(response.headers()["access-control-allow-origin"], origin);
+                assert!(
+                    response.headers()["access-control-allow-headers"]
+                        .to_str()
+                        .unwrap()
+                        .split(", ")
+                        .any(|name| name == "x-opencode-capabilities")
+                );
+            } else {
+                assert!(
+                    !response
+                        .headers()
+                        .contains_key("access-control-allow-origin")
+                );
+            }
+        }
+    }
 }
