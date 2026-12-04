@@ -53,6 +53,7 @@ use anyhow::{Context as _, Result};
 use serde_json::Value;
 
 use ox_core::copied_tags::strip_copied_tag_notation;
+use ox_db::turso::Connection;
 use ox_db::{Db, optional};
 use ox_schema::id::now_millis;
 
@@ -103,8 +104,8 @@ fn drop_state_of(raw: Option<String>) -> Option<DropState> {
 }
 
 /// The §N§ tagger. Stateless: the tag counter and the identity mapping are
-/// derived from the durable `mc_tag` table on every `assign` (restart-safe;
-/// ox's one-actor-per-session model makes the max-derivation race-free).
+/// derived from the durable `mc_tag` table in the same transaction that writes
+/// the assignment, so overlapping callers cannot mint the same number.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Tagger;
 
@@ -124,33 +125,40 @@ impl Tagger {
         session_id: &str,
         messages: &[Value],
     ) -> Result<Vec<TaggedItem>> {
-        let (out, writes) = self.plan(db, session_id, messages).await?;
-        let conn = db.acquire().await?;
+        let items = tag_digests(messages);
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = db.begin().await.context("begin tag assignment")?;
+        let (out, writes) = plan(&tx, session_id, &items).await?;
         for write in writes {
             match write.kind {
                 TagWriteKind::Refresh => {
-                    conn.execute(
+                    tx.execute(
                         "UPDATE mc_tag SET digest = ?3 WHERE session_id = ?1 AND tag = ?2",
-                        (session_id, write.tag as i64, write.digest.as_str()),
+                        (session_id, write.tag as i64, write.digest),
                     )
-                    .await?;
+                    .await
+                    .context("refresh tag digest")?;
                 }
                 TagWriteKind::Insert => {
-                    conn.execute(
+                    tx.execute(
                         "INSERT INTO mc_tag (session_id, tag, message_id, part_path, digest)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                         (
                             session_id,
                             write.tag as i64,
-                            write.message_id.as_str(),
-                            write.part_path.as_str(),
-                            write.digest.as_str(),
+                            write.message_id,
+                            write.part_path,
+                            write.digest,
                         ),
                     )
-                    .await?;
+                    .await
+                    .context("insert tag")?;
                 }
             }
         }
+        tx.commit().await.context("commit tag assignment")?;
         Ok(out)
     }
 
@@ -161,67 +169,57 @@ impl Tagger {
         session_id: &str,
         messages: &[Value],
     ) -> Result<Vec<TaggedItem>> {
-        self.plan(db, session_id, messages)
-            .await
-            .map(|(tags, _)| tags)
-    }
-
-    async fn plan(
-        &self,
-        db: &Db,
-        session_id: &str,
-        messages: &[Value],
-    ) -> Result<(Vec<TaggedItem>, Vec<TagWrite>)> {
-        // Extract only the taggable items before entering the async body —
-        // cloning the whole decoded history per pass is wasted work on long
-        // sessions.
-        let items: Vec<(String, Vec<(String, String)>)> = messages
-            .iter()
-            .filter_map(|message| {
-                let id = message.get("id").and_then(Value::as_str)?.to_owned();
-                let taggables = taggable_items(message);
-                (!taggables.is_empty()).then_some((id, taggables))
-            })
-            .collect();
-        let result: Result<(Vec<TaggedItem>, Vec<TagWrite>)> = async {
-            let conn = db.acquire().await?;
-            // Existing identity mapping for the session, keyed by
-            // (message_id, part_path) → (tag, digest).
-            let mut existing: HashMap<(String, String), (u64, String)> = HashMap::new();
-            {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT tag, message_id, part_path, digest
-                         FROM mc_tag WHERE session_id = ?1",
-                    )
-                    .await?;
-                let mut rows = stmt.query([session_id]).await?;
-                while let Some(row) = rows.next().await? {
-                    // Tags are small monotonic counters; the i64
-                    // narrowing matches the SQLite column type.
-                    let (tag, message_id, part_path, digest) = (
-                        row.get::<i64>(0)?,
-                        row.get::<String>(1)?,
-                        row.get::<String>(2)?,
-                        row.get::<String>(3)?,
-                    );
-                    existing.insert((message_id, part_path), (tag as u64, digest));
-                }
-            }
-            // Durable counter: one past the session's highest tag.
-            let mut next: u64 = {
-                let mut stmt = conn
-                    .prepare("SELECT COALESCE(MAX(tag), 0) FROM mc_tag WHERE session_id = ?1")
-                    .await?;
-                stmt.query_row([session_id]).await?.get::<i64>(0)? as u64
-            };
-            next += 1;
-
-            Ok(plan_tags(&items, &existing, next))
+        let items = tag_digests(messages);
+        if items.is_empty() {
+            return Ok(Vec::new());
         }
-        .await;
-        result.with_context(|| format!("assign mctx tags for session {session_id}"))
+        let conn = db.acquire().await?;
+        let (tags, _) = plan(&conn, session_id, &items).await?;
+        Ok(tags)
     }
+}
+
+struct MessageDigests<'a> {
+    id: &'a str,
+    parts: Vec<(String, String)>,
+}
+
+// Hash transcript content before taking a connection or the shared writer lock.
+fn tag_digests(messages: &[Value]) -> Vec<MessageDigests<'_>> {
+    messages
+        .iter()
+        .filter_map(|message| {
+            let id = message.get("id").and_then(Value::as_str)?;
+            let mut parts = taggable_items(message);
+            for (_, content) in &mut parts {
+                *content = digest_hex(content);
+            }
+            (!parts.is_empty()).then_some(MessageDigests { id, parts })
+        })
+        .collect()
+}
+
+async fn plan<'a>(
+    conn: &Connection,
+    session_id: &str,
+    items: &'a [MessageDigests<'_>],
+) -> Result<(Vec<TaggedItem>, Vec<TagWrite<'a>>)> {
+    let mut stmt = conn
+        .prepare("SELECT tag, message_id, part_path, digest FROM mc_tag WHERE session_id = ?1")
+        .await
+        .context("prepare tag read")?;
+    let mut rows = stmt.query([session_id]).await.context("query tags")?;
+    let mut existing = HashMap::new();
+    let mut max_tag = 0_i64;
+    while let Some(row) = rows.next().await.context("read tag row")? {
+        let tag = row.get::<i64>(0)?;
+        let message_id: String = row.get(1)?;
+        let part_path: String = row.get(2)?;
+        let digest: String = row.get(3)?;
+        max_tag = max_tag.max(tag);
+        existing.insert((message_id, part_path), (tag as u64, digest));
+    }
+    Ok(plan_tags(items, &existing, max_tag as u64 + 1))
 }
 
 enum TagWriteKind {
@@ -229,25 +227,24 @@ enum TagWriteKind {
     Insert,
 }
 
-struct TagWrite {
+struct TagWrite<'a> {
     kind: TagWriteKind,
     tag: u64,
-    message_id: String,
-    part_path: String,
-    digest: String,
+    message_id: &'a str,
+    part_path: &'a str,
+    digest: &'a str,
 }
 
-fn plan_tags(
-    items: &[(String, Vec<(String, String)>)],
+fn plan_tags<'a>(
+    items: &'a [MessageDigests<'_>],
     existing: &HashMap<(String, String), (u64, String)>,
     mut next: u64,
-) -> (Vec<TaggedItem>, Vec<TagWrite>) {
+) -> (Vec<TaggedItem>, Vec<TagWrite<'a>>) {
     let mut tags = Vec::new();
     let mut writes = Vec::new();
-    for (message_id, parts) in items {
-        for (part_path, content) in parts {
-            let digest = digest_hex(content);
-            let key = (message_id.clone(), part_path.clone());
+    for item in items {
+        for (part_path, digest) in &item.parts {
+            let key = (item.id.to_owned(), part_path.clone());
             let stored = existing.get(&key);
             let tag = match stored {
                 Some((tag, _)) => *tag,
@@ -257,7 +254,7 @@ fn plan_tags(
                     tag
                 }
             };
-            if stored.is_none_or(|(_, old)| *old != digest) {
+            if stored.is_none_or(|(_, old)| old != digest) {
                 writes.push(TagWrite {
                     kind: if stored.is_some() {
                         TagWriteKind::Refresh
@@ -265,15 +262,15 @@ fn plan_tags(
                         TagWriteKind::Insert
                     },
                     tag,
-                    message_id: message_id.clone(),
-                    part_path: part_path.clone(),
+                    message_id: item.id,
+                    part_path,
                     digest,
                 });
             }
             tags.push(TaggedItem {
                 tag,
-                message_id: message_id.clone(),
-                part_path: part_path.clone(),
+                message_id: key.0,
+                part_path: key.1,
             });
         }
     }

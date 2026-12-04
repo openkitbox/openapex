@@ -227,7 +227,10 @@ async fn apply_request_overlay(
     let tags = crate::mctx::tagger::Tagger
         .assign(db, session_id, rows)
         .await
-        .context("assign §N§ tags")?;
+        .context("assign §N§ tags")
+        .inspect_err(|error| {
+            tracing::warn!(session = %session_id, error = %format_args!("{error:#}"), "tag assignment failed");
+        })?;
     let drops = crate::mctx::tagger::drops(db, session_id)
         .await
         .context("load drops")?;
