@@ -86,6 +86,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+libc.workspace = true
 # The façade re-exports every crate so `ox::…` stays one import path for
 # tests and the binary; the binary itself needs only a few of these.
 ox-acp.workspace = true
@@ -106,6 +107,7 @@ tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "time"
 rustfs-mimalloc.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 ox-db.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing.workspace = true

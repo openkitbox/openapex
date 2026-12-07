@@ -698,7 +698,7 @@ pub fn user_home() -> PathBuf {
 /// directory cannot be determined.
 #[must_use]
 pub fn ox_home() -> PathBuf {
-    user_home().join(".ox")
+    ox_schema::paths::ox_home()
 }
 
 /// Legacy root-level settings removed from the configuration schema. Serde

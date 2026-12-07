@@ -276,6 +276,25 @@ routing.
 | Server | `ox [flags]` or `ox serve [--stdout\|--no-stdout] [--log-file PATH] [--service] [--exit-when-idle]` | Runs the HTTP/SSE API and session engine. One server per home takes the instance lock and binds the private Unix socket. `--exit-when-idle` exits once no client holds a lease. |
 | ACP agent | `ox acp [--server URL] [--log-file PATH] [--no-stdout]` | Speaks ACP v1 over stdio. Without `--server`, tries the local Unix socket, then the configured TCP address, then starts a server in-process. With `--server`, only that endpoint is used. Logs go to stderr or `--log-file`. |
 
+### Dedicated development data directory
+
+`ox serve --home /absolute/dev-dir` selects a separate ordinary configuration
+root: `ox.toml`, `ox.db`, hourly `ox.log` files and `run/{ox.sock,ox-rpc.sock,ox.lock}`.
+The database path and TCP listen address are forced to the selected root's
+`ox.db` and `127.0.0.1:0`, respectively, overriding config and environment values
+for those two settings. Other environment overrides still apply.
+The parent directory must exist. OX creates a private directory or reuses an
+owned mode-0700 directory with its versioned `.ox-development-home` marker.
+Unmarked directories, default-root overlaps, and existing symlink or file
+hard-link aliases are rejected. `--service`, `--log-file` and ACP mode cannot
+be combined with `--home`.
+
+This is ordinary path separation, **not a security sandbox**. Do not copy
+production data or credentials into it. External references, environment,
+tools and concurrent filesystem changes are not isolated by this option.
+Running-instance isolation and the cause of `session.list` failures have not
+been verified by the path tests.
+
 ## ACP integration
 
 Point an ACP-capable editor (Zed, JetBrains, …) at `ox acp` as its agent command.

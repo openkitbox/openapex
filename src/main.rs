@@ -50,6 +50,7 @@ struct LogOutputs {
     log_file: Option<PathBuf>,
     exit_when_idle: bool,
     service: bool,
+    home: Option<PathBuf>,
 }
 
 impl Default for LogOutputs {
@@ -59,6 +60,7 @@ impl Default for LogOutputs {
             log_file: None,
             exit_when_idle: false,
             service: false,
+            home: None,
         }
     }
 }
@@ -114,12 +116,23 @@ where
                 }
                 outputs.log_file = Some(PathBuf::from(path.as_ref()));
             }
+            "--home" => {
+                let path = args.next().context("--home needs a data directory")?;
+                anyhow::ensure!(outputs.home.is_none(), "duplicate --home");
+                let path = PathBuf::from(path.as_ref());
+                anyhow::ensure!(path.is_absolute(), "--home requires an absolute path");
+                outputs.home = Some(path);
+            }
             "--exit-when-idle" => outputs.exit_when_idle = true,
             "--service" => outputs.service = true,
             "--stdout" => set_stdout_flag(&mut outputs, &mut stdout_flag, true)?,
             "--no-stdout" => set_stdout_flag(&mut outputs, &mut stdout_flag, false)?,
             other => anyhow::bail!("unknown argument `{other}`"),
         }
+    }
+    if outputs.home.is_some() {
+        anyhow::ensure!(!outputs.service, "--home cannot be used with --service");
+        anyhow::ensure!(outputs.log_file.is_none(), "--home uses its own log file");
     }
     Ok(outputs)
 }
@@ -172,6 +185,79 @@ fn set_stdout_flag(
     }
     outputs.stdout = enabled;
     Ok(())
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    #[test]
+    fn configured_home_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default = ox_schema::paths::default_ox_home();
+        assert_eq!(ox::config::Config::default_path(), default.join("ox.toml"));
+        let root = prepare_home_with_default(&tmp.path().join("dev"), &tmp.path().join("default")).unwrap();
+        ox_schema::paths::set_ox_home(root.clone()).unwrap();
+        assert_eq!(ox::config::Config::default_path(), root.join("ox.toml"));
+        assert_eq!(ox::config::Config::default().db_path, root.join("ox.db"));
+        assert_eq!(ox_schema::paths::server_log_path(), root.join("ox.log"));
+        let opts = serve_options(&LogOutputs::default());
+        assert_eq!(opts.socket_path, root.join("run/ox.sock"));
+        assert_eq!(opts.rpc_socket_path, root.join("run/ox-rpc.sock"));
+        assert_eq!(opts.lock_path, root.join("run/ox.lock"));
+        assert_eq!(ox_schema::paths::default_ox_home(), default);
+    }
+
+    #[test]
+    fn private_home_reuse() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let default = tmp.path().join("production");
+        let path = tmp.path().join("dev");
+        let prepared = prepare_home_with_default(&path, &default).unwrap();
+        std::fs::write(prepared.join("data"), b"preserved").unwrap();
+        assert_eq!(prepare_home_with_default(&path, &default).unwrap(), prepared);
+        assert_eq!(std::fs::read(prepared.join("data")).unwrap(), b"preserved");
+        assert!(prepare_home_with_default(&path, &path).is_err());
+        assert!(prepare_home_with_default(&path, &path.join("production")).is_err());
+        let alias = tmp.path().join("alias");
+        symlink(&prepared, &alias).unwrap();
+        assert!(prepare_home_with_default(&alias, &default).is_err());
+        symlink(&default, prepared.join("linked")).unwrap();
+        assert!(prepare_home_with_default(&path, &default).is_err());
+        std::fs::remove_file(prepared.join("linked")).unwrap();
+        std::fs::set_permissions(&prepared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_home_with_default(&path, &default).is_err());
+    }
+
+    #[test]
+    fn rejects_unmarked_and_invalid_marker() {
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let default = tmp.path().join("production");
+        let path = tmp.path().join("dev");
+        std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        assert!(prepare_home_with_default(&path, &default).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        prepare_home_with_default(&path, &default).unwrap();
+        let marker = path.join(HOME_MARKER);
+        std::fs::write(&marker, b"wrong").unwrap();
+        assert!(prepare_home_with_default(&path, &default).is_err());
+        std::fs::remove_file(&marker).unwrap();
+        symlink(tmp.path().join("missing"), &marker).unwrap();
+        assert!(prepare_home_with_default(&path, &default).is_err());
+    }
+
+    #[test]
+    fn home_arguments() {
+        for args in [vec!["--home", "/tmp/ox-dev"], vec!["serve", "--home", "/tmp/ox-dev"]] {
+            let Command::Serve(opts) = parse_command(args).unwrap() else { panic!("expected serve") };
+            assert_eq!(opts.home, Some(PathBuf::from("/tmp/ox-dev")));
+        }
+        for args in [vec!["--home"], vec!["--home", "relative"], vec!["--home", "/tmp/dev", "--service"], vec!["acp", "--home", "/tmp/dev"], vec!["--home", "/tmp/dev", "--log-file", "/tmp/log"]] {
+            assert!(parse_command(args).is_err());
+        }
+    }
 }
 
 fn split_log_path(path: &Path) -> (PathBuf, String) {
@@ -234,11 +320,76 @@ fn serve_options(outputs: &LogOutputs) -> ox::ServeOptions {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Mode split happens before tracing init: `acp` uses stdout as the NDJSON
-    // wire (logs go to stderr), and `serve` logs to stdout and/or a file.
-    match parse_command(std::env::args().skip(1))? {
+fn main() -> Result<()> {
+    let mut command = parse_command(std::env::args().skip(1))?;
+    if let Command::Serve(outputs) = &mut command {
+        if let Some(path) = &outputs.home {
+            let path = prepare_home(path)?;
+            ox_schema::paths::set_ox_home(path.clone())
+                .map_err(|_| anyhow::anyhow!("OX data directory already initialized"))?;
+            outputs.log_file = Some(path.join("ox.log"));
+        }
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run_command(command))
+}
+
+// A dedicated development data root, not a security sandbox.
+fn prepare_home(path: &Path) -> Result<PathBuf> {
+    prepare_home_with_default(path, &ox_schema::paths::default_ox_home())
+}
+
+const HOME_MARKER: &str = ".ox-development-home";
+const HOME_MARKER_CONTENT: &[u8] = b"ox-development-home-v1\n";
+
+fn prepare_home_with_default(path: &Path, default: &Path) -> Result<PathBuf> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    anyhow::ensure!(path.is_absolute() && !path.components().any(|c| c == std::path::Component::ParentDir), "--home needs an absolute directory without '..'");
+    let parent = path.parent().context("--home needs a parent directory")?.canonicalize()?;
+    let path = parent.join(path.file_name().context("--home needs a directory name")?);
+    let canonical_default = match default.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default.parent().context("default OX parent missing")?.canonicalize()?.join(default.file_name().context("default OX name missing")?),
+        Err(e) => return Err(e.into()),
+    };
+    for production in [default, canonical_default.as_path()] {
+        anyhow::ensure!(!path.starts_with(production) && !production.starts_with(&path), "--home must be separate from the default OX directory");
+    }
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let fresh = match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e.into()),
+    };
+    let meta = std::fs::symlink_metadata(&path)?;
+    anyhow::ensure!(meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700, "--home must be a private owned directory, not a symlink");
+    let marker = path.join(HOME_MARKER);
+    if fresh {
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&marker)?.write_all(HOME_MARKER_CONTENT)?;
+    } else {
+        let meta = std::fs::symlink_metadata(&marker).context("--home is not initialized by OX")?;
+        anyhow::ensure!(meta.is_file() && meta.uid() == uid && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1, "invalid --home marker");
+        let mut bytes = Vec::new();
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&marker)?.take((HOME_MARKER_CONTENT.len() + 1) as u64).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes == HOME_MARKER_CONTENT, "invalid --home marker contents");
+        // Refuse existing link aliases throughout the dedicated tree. This is
+        // a startup check, not protection against concurrent modifications.
+        let mut dirs = vec![path.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let meta = std::fs::symlink_metadata(entry.path())?;
+                anyhow::ensure!(meta.uid() == uid && !meta.file_type().is_symlink() && (meta.is_dir() || meta.nlink() == 1), "unsafe entry in --home: {}", entry.path().display());
+                if meta.is_dir() { dirs.push(entry.path()); }
+            }
+        }
+    }
+    Ok(path)
+}
+
+async fn run_command(command: Command) -> Result<()> {
+    match command {
         Command::Acp(explicit_base, outputs) => {
             if let Some(base) = &explicit_base {
                 ox::acp::validate_base(base)?;
@@ -249,7 +400,11 @@ async fn main() -> Result<()> {
         }
         Command::Serve(outputs) => {
             init_tracing(&outputs, false)?;
-            let config = load_config()?;
+            let mut config = load_config()?;
+            if outputs.home.is_some() {
+                config.db_path = ox_schema::paths::ox_home().join("ox.db");
+                config.listen = "127.0.0.1:0".to_owned();
+            }
             if outputs.service {
                 let (service, paths) = load_service()?;
                 let idle = outputs

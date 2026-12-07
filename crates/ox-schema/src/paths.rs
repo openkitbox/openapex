@@ -7,9 +7,20 @@
 //! A unix socket path must fit `sun_path`: on macOS the whole path has to be
 //! shorter than 104 bytes. That is not checked at runtime here.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::OnceLock};
 
-fn ox_home() -> PathBuf {
+static OX_HOME: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set the data root once, before starting the runtime.
+pub fn set_ox_home(path: PathBuf) -> Result<(), PathBuf> {
+    OX_HOME.set(path)
+}
+
+pub fn ox_home() -> PathBuf {
+    OX_HOME.get().cloned().unwrap_or_else(default_ox_home)
+}
+
+pub fn default_ox_home() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".ox")

@@ -218,6 +218,18 @@ provider 接入。
 | 服务端 | `ox [flags]` 或 `ox serve [--stdout\|--no-stdout] [--log-file PATH] [--service] [--exit-when-idle]` | 运行 HTTP/SSE API 和会话引擎。每个 home 只允许一个服务端：它获取实例锁并绑定私有 unix socket。`--exit-when-idle` 让服务端在没有客户端持有 lease 后退出。 |
 | ACP agent | `ox acp [--server URL] [--log-file PATH] [--no-stdout]` | 通过 stdio 使用 ACP v1。不指定 `--server` 时，先尝试本地 unix socket，再尝试配置的 TCP 地址，最后在进程内启动服务端；指定后只连接该地址。日志走 stderr 或 `--log-file`。 |
 
+### 专用开发数据目录
+
+`ox serve --home /absolute/dev-dir` 将普通配置 `ox.toml`、数据库 `ox.db`、
+按小时滚动的 `ox.log` 和 `run/{ox.sock,ox-rpc.sock,ox.lock}` 放在指定根目录。
+数据库路径及 TCP 监听地址强制为该目录的 `ox.db` 和 `127.0.0.1:0`，覆盖配置及对应环境变量；其他环境覆盖仍生效。
+父目录须存在；OX 创建私有目录，或复用当前用户拥有、权限为 0700 且带版本标记 `.ox-development-home` 的目录。
+拒绝未标记目录、与默认根重叠的目录及已有树中的符号链接和非目录硬链接。
+不可与 `--service`、`--log-file` 或 ACP 模式同时使用。
+
+这只是普通路径分离，**不是安全沙箱**。不要复制生产数据或凭据；外部引用、环境、工具和并发文件系统修改不受此选项隔离。
+路径测试未实测运行中实例隔离，也未确定 `session.list` 失败的根因。
+
 ## ACP 集成
 
 把支持 ACP 的编辑器（Zed、JetBrains 等）的 agent 命令指向 `ox acp`。工作目录由
