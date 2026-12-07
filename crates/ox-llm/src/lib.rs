@@ -17,6 +17,7 @@ pub mod credentials;
 pub mod error;
 pub mod messages;
 pub mod model_catalog;
+pub mod plain_text;
 pub mod responses;
 pub mod sse;
 
