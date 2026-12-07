@@ -68,6 +68,7 @@ pub(crate) static METHODS: &[MethodSpec] = &[
         "hello",
         "plan 3.1; directory validated before any other call",
     ),
+    synthetic("development.text", "explicit development configuration only"),
     // --- /ox (api.rs:1005-1013) ---------------------------------------------
     hidden("POST", "/ox/location", "not exposed (api.rs:1007)"),
     hidden("GET", "/ox/directories", "not exposed (api.rs:1008)"),

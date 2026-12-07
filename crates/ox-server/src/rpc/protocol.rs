@@ -17,6 +17,7 @@ pub(crate) const CANCEL_METHOD: &str = "request.cancel";
 /// Client-callable methods; server-only notifications are not included.
 pub(crate) const METHODS: &[&str] = &[
     "hello",
+    "development.text",
     "session.create",
     "session.list",
     "session.get",

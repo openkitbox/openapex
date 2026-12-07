@@ -267,6 +267,7 @@ struct RequestContext {
     service: Arc<Service>,
     state: AppState,
     directory: DirectoryCache,
+    text: Option<Arc<ox_llm::plain_text_service::DevelopmentTextService>>,
 }
 
 impl RequestContext {
@@ -277,6 +278,20 @@ impl RequestContext {
     ) -> Result<Value, RpcError> {
         let empty = Map::new();
         let params = params.unwrap_or(&empty);
+        if name == "development.text" {
+            use ox_llm::plain_text_service::{TextRequest, TextServiceError};
+            let service = self.text.as_ref().ok_or_else(|| RpcError::new(ErrorCode::MethodNotFound))?;
+            let request: TextRequest = serde_json::from_value(Value::Object(params.clone())).map_err(|_| RpcError::new(ErrorCode::InvalidParams))?;
+            let response = service.generate(request).await.map_err(|error| RpcError {
+                code: match error {
+                    TextServiceError::InvalidInput => ErrorCode::InvalidParams,
+                    TextServiceError::Busy => ErrorCode::Conflict,
+                    _ => ErrorCode::InternalError,
+                },
+                data: Some(json!({"reason": error.to_string()})),
+            })?;
+            return serde_json::to_value(response).map_err(|_| RpcError::new(ErrorCode::InternalError));
+        }
         let prepared = bridge::prepare(name, params)?;
         let directory = self
             .directory
@@ -345,7 +360,7 @@ impl Connection {
         let methods: Vec<&str> = METHODS
             .iter()
             .copied()
-            .filter(|method| *method != CANCEL_METHOD)
+            .filter(|method| *method != CANCEL_METHOD && (*method != "development.text" || self.context.text.is_some()))
             .collect();
         Ok(json!({
             "protocol": PROTOCOL,
@@ -635,12 +650,14 @@ pub(crate) async fn serve_connection(
     service: Arc<Service>,
     state: AppState,
     shutdown: CancellationToken,
+    text: Option<Arc<ox_llm::plain_text_service::DevelopmentTextService>>,
 ) {
     let directory: DirectoryCache = Arc::new(Mutex::new(None));
     let context = RequestContext {
         service,
         state,
         directory,
+        text,
     };
     let (writer_tx, writer_rx) = mpsc::channel::<String>(WRITER_QUEUE);
     let writer_stop = CancellationToken::new();

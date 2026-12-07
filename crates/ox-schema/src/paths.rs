@@ -16,6 +16,10 @@ pub fn set_ox_home(path: PathBuf) -> Result<(), PathBuf> {
     OX_HOME.set(path)
 }
 
+pub fn has_explicit_home() -> bool {
+    OX_HOME.get().is_some()
+}
+
 pub fn ox_home() -> PathBuf {
     OX_HOME.get().cloned().unwrap_or_else(default_ox_home)
 }
