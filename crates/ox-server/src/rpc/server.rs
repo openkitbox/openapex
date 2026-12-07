@@ -706,8 +706,8 @@ pub(crate) async fn serve_connection(
         .is_err()
     {
         writer_stop.cancel();
+        let _ = writer_task.await;
     }
-    let _ = writer_task.await;
 }
 
 /// Returns `false` when the connection must close.
