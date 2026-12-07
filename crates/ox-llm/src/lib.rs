@@ -18,6 +18,7 @@ pub mod error;
 pub mod messages;
 pub mod model_catalog;
 pub mod plain_text;
+pub mod plain_text_service;
 pub mod responses;
 pub mod sse;
 

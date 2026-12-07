@@ -56,6 +56,7 @@ impl PlainTextClient {
             return Err(PlainTextError::NoModel);
         }
         let http = crate::http_client()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()
@@ -84,17 +85,28 @@ impl PlainTextClient {
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
-        let response = request
+        let mut response = request
             .send()
             .await
             .map_err(|_| PlainTextError::Transport)?;
         if !response.status().is_success() {
             return Err(PlainTextError::Transport);
         }
-        let value: Value = response
-            .json()
+        // Bound the decoded provider envelope before parsing it.
+        const MAX_ENVELOPE: usize = 256 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|_| PlainTextError::InvalidResponse)?;
+            .map_err(|_| PlainTextError::Transport)?
+        {
+            if chunk.len() > MAX_ENVELOPE - body.len() {
+                return Err(PlainTextError::InvalidResponse);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let value: Value =
+            serde_json::from_slice(&body).map_err(|_| PlainTextError::InvalidResponse)?;
         decode_text(&value)
     }
 }
