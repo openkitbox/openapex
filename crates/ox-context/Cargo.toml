@@ -1,0 +1,7 @@
+[package]
+name = "ox-context"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

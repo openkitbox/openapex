@@ -3,6 +3,7 @@ members = [
   "crates/ox-acp",
   "crates/ox-automation",
   "crates/ox-codemode",
+  "crates/ox-context",
   "crates/ox-core",
   "crates/ox-db",
   "crates/ox-engine",
@@ -50,6 +51,7 @@ rquickjs = { package = "quickjs-jit", version = "0.14", default-features = false
 rustfs-mimalloc = { version = "0.8", features = ["no_thp"] }
 ox-acp = { path = "crates/ox-acp" }
 ox-automation = { path = "crates/ox-automation" }
+ox-context = { path = "crates/ox-context" }
 ox-core = { path = "crates/ox-core" }
 ox-db = { path = "crates/ox-db" }
 ox-engine = { path = "crates/ox-engine" }

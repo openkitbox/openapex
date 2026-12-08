@@ -919,21 +919,11 @@ impl Config {
 // [magic_context] section
 // ---------------------------------------------------------------------------
 
-/// Bounds of the fold trigger, in percent of the model window. They belong
-/// with the config value they constrain: `budget` derives every band from it.
-pub const MIN_EXECUTE_PCT: f64 = 20.0;
-pub const MAX_EXECUTE_PCT: f64 = 90.0;
-
-/// Bounds of the fold's low-water target, in percent of the model window. The
-/// lower floor prevents a zero target; the derived budget additionally caps the
-/// effective target below the proactive floor, so a high configured target
-/// cannot re-arm folding at every step boundary.
-pub const MIN_FOLD_TARGET_PCT: f64 = 5.0;
-pub const MAX_FOLD_TARGET_PCT: f64 = 80.0;
-
-/// Bounds of the `m[0]` history share.
-pub const MIN_HISTORY_SHARE: f64 = 0.05;
-pub const MAX_HISTORY_SHARE: f64 = 0.5;
+pub use ox_context::budget::{
+    MAX_EXECUTE_PCT, MAX_FOLD_TARGET_PCT, MAX_HISTORY_SHARE, MIN_EXECUTE_PCT, MIN_FOLD_TARGET_PCT,
+    MIN_HISTORY_SHARE, default_execute_threshold_percentage, default_fold_target_percentage,
+    default_history_budget_percentage,
+};
 
 /// The `[magic_context]` section of `ox.toml`. Every field tolerates a
 /// missing key; the section itself is optional and defaults to enabled.
@@ -1123,17 +1113,14 @@ impl MctxConfig {
     }
 }
 
-#[must_use]
-pub fn default_execute_threshold_percentage() -> f64 {
-    55.0
-}
-#[must_use]
-pub fn default_fold_target_percentage() -> f64 {
-    28.0
-}
-#[must_use]
-pub fn default_history_budget_percentage() -> f64 {
-    0.15
+impl From<&MctxConfig> for ox_context::budget::BudgetConfig {
+    fn from(config: &MctxConfig) -> Self {
+        Self {
+            execute_threshold_percentage: config.execute_threshold_percentage,
+            fold_target_percentage: config.fold_target_percentage,
+            history_budget_percentage: config.history_budget_percentage,
+        }
+    }
 }
 fn default_external_content_tools() -> Vec<String> {
     vec!["webfetch".to_owned()]

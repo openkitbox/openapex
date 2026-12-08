@@ -9,6 +9,7 @@ base64.workspace = true
 dashmap.workspace = true
 git2.workspace = true
 jiff.workspace = true
+ox-context.workspace = true
 ox-core.workspace = true
 ox-db.workspace = true
 ox-llm.workspace = true
