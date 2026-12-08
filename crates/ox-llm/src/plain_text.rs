@@ -14,10 +14,41 @@ pub enum PlainTextError {
     UnsupportedProtocol,
     #[error("empty text input")]
     EmptyInput,
+    #[error("text provider client or request configuration failed")]
+    RequestConfiguration,
+    #[error("text provider connection failed (TCP, DNS or TLS)")]
+    Connection,
+    #[error("text provider request timed out")]
+    Timeout,
     #[error("text provider request failed")]
     Transport,
+    #[error("text provider returned HTTP {0}")]
+    HttpStatus(u16),
+    #[error("text provider response body read failed")]
+    BodyRead,
+    #[error("text provider response envelope exceeds limit")]
+    EnvelopeTooLarge,
+    #[error("text provider response is not valid JSON")]
+    InvalidJson,
     #[error("invalid or non-text provider response")]
     InvalidResponse,
+}
+
+impl PlainTextError {
+    // Never retain reqwest errors: their URL and source chain may contain secrets.
+    fn classify(error: reqwest::Error, body: bool) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else if error.is_builder() {
+            Self::RequestConfiguration
+        } else if error.is_connect() {
+            Self::Connection
+        } else if body {
+            Self::BodyRead
+        } else {
+            Self::Transport
+        }
+    }
 }
 
 /// Bound to a trusted configuration snapshot; callers supply only user text.
@@ -60,7 +91,7 @@ impl PlainTextClient {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()
-            .map_err(|_| PlainTextError::Transport)?;
+            .map_err(|_| PlainTextError::RequestConfiguration)?;
         Ok(Self {
             http,
             endpoint: format!(
@@ -88,9 +119,9 @@ impl PlainTextClient {
         let mut response = request
             .send()
             .await
-            .map_err(|_| PlainTextError::Transport)?;
+            .map_err(|error| PlainTextError::classify(error, false))?;
         if !response.status().is_success() {
-            return Err(PlainTextError::Transport);
+            return Err(PlainTextError::HttpStatus(response.status().as_u16()));
         }
         // Bound the decoded provider envelope before parsing it.
         const MAX_ENVELOPE: usize = 256 * 1024;
@@ -98,15 +129,15 @@ impl PlainTextClient {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| PlainTextError::Transport)?
+            .map_err(|error| PlainTextError::classify(error, true))?
         {
             if chunk.len() > MAX_ENVELOPE - body.len() {
-                return Err(PlainTextError::InvalidResponse);
+                return Err(PlainTextError::EnvelopeTooLarge);
             }
             body.extend_from_slice(&chunk);
         }
         let value: Value =
-            serde_json::from_slice(&body).map_err(|_| PlainTextError::InvalidResponse)?;
+            serde_json::from_slice(&body).map_err(|_| PlainTextError::InvalidJson)?;
         decode_text(&value)
     }
 }

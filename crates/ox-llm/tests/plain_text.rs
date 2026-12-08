@@ -10,6 +10,10 @@ use std::{
 };
 
 async fn exchange(reply: Value) -> Result<String, PlainTextError> {
+    exchange_raw(200, reply.to_string()).await
+}
+
+async fn exchange_raw(status: u16, reply: String) -> Result<String, PlainTextError> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -51,8 +55,7 @@ async fn exchange(reply: Value) -> Result<String, PlainTextError> {
             body,
             json!({"model":"text-model","messages":[{"role":"user","content":"你好"}],"stream":false})
         );
-        let reply = reply.to_string();
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply).unwrap();
+        write!(socket, "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply).unwrap();
     });
     let config: LlmConfig = serde_json::from_value(json!({
         "default_model":"test/text-model",
@@ -77,6 +80,33 @@ async fn ordinary_text_over_http() {
 async fn rejects_tool_output_even_with_text() {
     let result = exchange(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"text","tool_calls":[{"id":"call"}]}}]})).await;
     assert!(matches!(result, Err(PlainTextError::InvalidResponse)));
+}
+
+#[tokio::test]
+async fn classifies_status_without_provider_body() {
+    for status in [302, 401, 403, 429, 500] {
+        let error = exchange_raw(status, "synthetic-secret".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PlainTextError::HttpStatus(code) if code == status));
+        assert_eq!(
+            error.to_string(),
+            format!("text provider returned HTTP {status}")
+        );
+        assert!(!format!("{error:?}").contains("synthetic-secret"));
+    }
+}
+
+#[tokio::test]
+async fn distinguishes_json_and_structure() {
+    assert!(matches!(
+        exchange_raw(200, "not json".into()).await,
+        Err(PlainTextError::InvalidJson)
+    ));
+    assert!(matches!(
+        exchange(json!({"error":"synthetic-secret"})).await,
+        Err(PlainTextError::InvalidResponse)
+    ));
 }
 
 #[test]
