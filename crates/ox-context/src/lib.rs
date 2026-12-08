@@ -1,12 +1,73 @@
-//! Pure text token estimates and context budget arithmetic.
+//! Pure text token estimates, context budget arithmetic and memory text policy.
 
 pub mod budget;
+pub mod memory;
+pub mod redact;
 pub mod tokens;
 
 #[cfg(test)]
 mod tests {
     use super::budget::{Budget, BudgetConfig};
     use super::tokens::{counter_fn, heuristic, heuristic_bytes};
+    use super::{memory, redact};
+    use std::borrow::Cow;
+
+    #[test]
+    fn memory_category_sets_are_closed_and_ordered() {
+        assert_eq!(
+            memory::CATEGORIES,
+            [
+                "PROJECT_RULES",
+                "ARCHITECTURE",
+                "CONSTRAINTS",
+                "CONFIG_VALUES",
+                "NAMING"
+            ]
+        );
+        assert_eq!(memory::USER_PROFILE, "USER_PROFILE");
+        assert_eq!(memory::USER_CATEGORIES, ["USER_PROFILE"]);
+        for category in memory::CATEGORIES
+            .into_iter()
+            .chain(memory::USER_CATEGORIES)
+        {
+            assert!(memory::is_known_category(category));
+        }
+        for category in ["", "UNKNOWN", "user_profile", " NAMING"] {
+            assert!(!memory::is_known_category(category));
+        }
+    }
+
+    #[test]
+    fn redacts_synthetic_credentials_in_text() {
+        let cases = [
+            ("Bearer exampleplaceholdertoken", "Bearer [REDACTED_SECRET]"),
+            ("密钥sk-example-placeholder-123456", "密钥[REDACTED_SECRET]"),
+            ("AKIA0000000000000000", "[REDACTED_SECRET]"),
+            ("ghp_exampleplaceholder123456", "[REDACTED_SECRET]"),
+            ("xoxb-example-placeholder", "[REDACTED_SECRET]"),
+            (
+                "密码password = 'example-placeholder'",
+                "密码password = '[REDACTED_SECRET]'",
+            ),
+        ];
+        for (input, expected) in cases {
+            let redacted = redact::redact_secrets(input);
+            assert!(matches!(redacted, Cow::Owned(_)));
+            assert_eq!(redacted, expected);
+            assert!(matches!(
+                redact::redact_secrets(&redacted),
+                Cow::Borrowed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn redaction_preserves_ordinary_text_without_copying() {
+        let input = "你好，token: 4096, task-runner-memory-redaction-plan";
+        let redacted = redact::redact_secrets(input);
+        assert_eq!(redacted, input);
+        assert!(matches!(redacted, Cow::Borrowed(_)));
+    }
 
     #[test]
     fn estimates_utf8_bytes_rounded_up() {

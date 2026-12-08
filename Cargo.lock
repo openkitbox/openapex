@@ -2868,6 +2868,9 @@ dependencies = [
 [[package]]
 name = "ox-context"
 version = "0.1.3"
+dependencies = [
+ "regex",
+]
 
 [[package]]
 name = "ox-core"

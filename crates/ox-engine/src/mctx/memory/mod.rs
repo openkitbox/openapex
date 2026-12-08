@@ -82,35 +82,17 @@
 //!   [`crate::mctx::redact::redact_secrets`]; rows stored earlier are not
 //!   backfilled.
 
-/// The closed project category set, in pinboard render order.
-pub(crate) const CATEGORIES: [&str; 5] = [
-    "PROJECT_RULES",
-    "ARCHITECTURE",
-    "CONSTRAINTS",
-    "CONFIG_VALUES",
-    "NAMING",
-];
+pub(crate) use ox_context::memory::{CATEGORIES, USER_CATEGORIES, USER_PROFILE, is_known_category};
 
 /// The owner key of memories about the user (see the module docs). Not a path
 /// — `@` cannot open a canonical directory — so it can never collide with a
 /// project.
 pub const USER_SCOPE: &str = "@user";
-/// The one user-owned category: universal observations about how the user
-/// works, independent of any project (the historian's `<user_observations>`).
-pub(crate) const USER_PROFILE: &str = "USER_PROFILE";
-/// The user-owned category set.
-pub(crate) const USER_CATEGORIES: [&str; 1] = [USER_PROFILE];
 
 /// Whether `owner` is the user namespace rather than a project directory.
 #[must_use]
 pub(crate) fn is_user_scope(owner: &str) -> bool {
     owner == USER_SCOPE
-}
-
-/// Whether `category` is one a memory may carry, in either owner.
-#[must_use]
-pub(crate) fn is_known_category(category: &str) -> bool {
-    CATEGORIES.contains(&category) || USER_CATEGORIES.contains(&category)
 }
 
 /// The owner a memory of `category` written from `project` belongs to: the
