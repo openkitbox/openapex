@@ -14,6 +14,7 @@ use super::super::drain::DrainCtx;
 use super::super::permissions::{Decision, tool_output_text};
 use super::attempt::StepParams;
 use super::stream::ToolAccum;
+
 /// Execution output belongs to the tool; this error only describes a failed
 /// durable settlement (or a task panic), never a reason to repeat execution.
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +31,9 @@ pub(super) struct ToolSettlementError {
 pub(super) struct ToolTasks {
     pub(super) cancellation: CancellationToken,
     handles: Vec<(String, JoinHandle<Result<(), ToolSettlementError>>)>,
+    /// Tool calls this step refused because the model sent no arguments for a
+    /// tool that declares parameters. The drain counts them across steps.
+    pub(super) empty_inputs: u32,
 }
 
 impl ToolTasks {
@@ -37,6 +41,7 @@ impl ToolTasks {
         Self {
             cancellation: parent.child_token(),
             handles: Vec::new(),
+            empty_inputs: 0,
         }
     }
 
@@ -105,6 +110,36 @@ fn tools_disabled_error() -> SessionError {
 /// Upstream `INPUT_EXCERPT_LIMIT` (publish-llm-event.ts).
 const INPUT_EXCERPT_LIMIT: usize = 2048;
 
+/// Whether `tool` advertises any input property at all.
+///
+/// Read from the tool's own definition — the same schema the model was shown —
+/// rather than from a `required` list: a tool such as `shell` declares fields
+/// whose requirement depends on a discriminator, so `required` is empty while
+/// an argument-free call is still meaningless. Only a tool with no properties
+/// whatsoever legitimately takes `{}`.
+fn declares_parameters(tool: &dyn super::super::Tool) -> bool {
+    tool.definition()
+        .function
+        .parameters
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| !properties.is_empty())
+}
+
+/// The model-facing failure for a call that carried no arguments for a tool
+/// that declares parameters. Recoverable: the model can reissue the call.
+fn empty_input_error(tool: &str) -> SessionError {
+    SessionError {
+        kind: "tool.input-empty".to_owned(),
+        message: format!(
+            "The tool call for `{tool}` carried no arguments, so it was not executed. Reissue \
+             the call with its arguments."
+        ),
+        status: None,
+        response: None,
+    }
+}
+
 /// Upstream `INPUT_FAILURES` (publish-llm-event.ts): the model-facing
 /// failure for a tool call that never executed.
 fn input_failure(arguments: &str, length_finish: bool) -> SessionError {
@@ -154,6 +189,12 @@ fn input_failure_message(message: &str, arguments: &str) -> String {
 /// input, publish `tool.called` with the parsed arguments, and spawn the
 /// execution. Malformed arguments fail the call instead (upstream
 /// `INPUT_FAILURES.malformed`). Idempotent via `ToolAccum::called`.
+///
+/// A call that carried no argument bytes at all for a tool that declares
+/// parameters is refused before the permission gate and before execution: the
+/// model produced nothing to run, and asking the user to approve an empty call
+/// would neither help nor be answerable. The refusal is counted in
+/// [`ToolTasks::empty_inputs`] so the turn can stop instead of retrying blindly.
 pub(super) async fn settle_tool_calls(
     ctx: &DrainCtx,
     params: &StepParams<'_>,
@@ -174,7 +215,34 @@ pub(super) async fn settle_tool_calls(
                 text: acc.arguments.clone(),
             })
             .await?;
+        let tool = ctx.tools.get(&acc.name);
         let trimmed = acc.arguments.trim();
+        if trimmed.is_empty()
+            && !params.final_step
+            && tool.as_deref().is_some_and(declares_parameters)
+        {
+            tasks.empty_inputs += 1;
+            tracing::warn!(
+                session = %ctx.session_id,
+                tool = %acc.name,
+                provider = %params.model.provider_id,
+                model = %params.model.id,
+                "tool call carried no arguments for a tool that declares parameters"
+            );
+            ctx.bus
+                .publish(SessionEventData::ToolFailed {
+                    session_id: ctx.session_id.clone(),
+                    assistant_message_id: params.assistant_message_id.clone(),
+                    id: acc.id.clone(),
+                    error: empty_input_error(&acc.name),
+                    content: None,
+                    metadata: None,
+                    executed: false,
+                    result_state: None,
+                })
+                .await?;
+            continue;
+        }
         // `Record` = a JSON object; scalars/arrays/null fail the parse and
         // the call (upstream `INPUT_FAILURES.malformed`).
         let input_record: Record = if trimmed.is_empty() {
@@ -233,7 +301,7 @@ pub(super) async fn settle_tool_calls(
                 .await?;
             continue;
         }
-        match ctx.tools.get(&acc.name) {
+        match tool {
             Some(tool) => tasks.handles.push((
                 acc.id.clone(),
                 spawn_tool_task(

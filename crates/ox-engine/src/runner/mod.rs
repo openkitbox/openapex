@@ -30,6 +30,7 @@ pub use step::usage::SessionCache;
 
 pub mod compaction;
 pub mod drain;
+mod empty_input;
 mod fold_input;
 pub(crate) mod generate;
 mod historian_trigger;

@@ -370,6 +370,7 @@ async fn consume_owned(
     let length_finish = mapped_finish == FinishReason::Length;
     settle_tool_calls(ctx, params, &mut tool_acc, tool_tasks, length_finish).await?;
     let needs_continuation = tool_acc.values().any(|acc| acc.called);
+    let empty_inputs = tool_tasks.empty_inputs;
     let calls: Vec<u64> = tool_acc
         .values()
         .filter(|acc| acc.called)
@@ -428,6 +429,7 @@ async fn consume_owned(
         finish: mapped_finish,
         needs_continuation,
         calls,
+        empty_inputs,
     }))
 }
 

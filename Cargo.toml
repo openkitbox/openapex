@@ -39,11 +39,6 @@ ignore = "0.4"
 notify = "9.0"
 jiff = "1.0"
 libc = "0.2"
-oxc_allocator = "0.161"
-oxc_ast = "0.161"
-oxc_ast_visit = "0.161"
-oxc_parser = "0.161"
-oxc_semantic = "0.161"
 rquickjs = { package = "quickjs-jit", version = "0.14", default-features = false, features = ["std", "bindgen"] }
 # ox declares the global allocator itself (src/main.rs), so turso's default
 # "mimalloc" feature — which would install its own — stays disabled. The

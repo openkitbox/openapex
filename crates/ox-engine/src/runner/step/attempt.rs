@@ -45,6 +45,9 @@ pub(crate) enum StepOutcome {
         /// Fingerprints of the tool calls this step settled, in stream
         /// index order (input for the repeated-call detector).
         calls: Vec<u64>,
+        /// Calls refused because the model sent no arguments for a tool that
+        /// declares parameters. The drain stops the turn after two such steps.
+        empty_inputs: u32,
     },
     /// The provider rejected the request as context overflow before any
     /// output; the drain starts one quiet fold and retries the step with a

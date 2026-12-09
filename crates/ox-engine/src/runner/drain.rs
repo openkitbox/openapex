@@ -51,6 +51,7 @@ use ox_tools::execute;
 
 use super::ToolRegistry;
 use super::compaction;
+use super::empty_input::{EmptyInputGuard, EmptyInputVerdict};
 use super::loop_guard::{LoopGuard, Verdict};
 use super::output_budget::ToolView;
 use super::resolve_selection;
@@ -552,6 +553,8 @@ async fn run_turn(
     let mut steps: u32 = 0;
     let mut guard = LoopGuard::new();
     let mut wrap_up = false;
+    // A turn-local breaker for steps whose tool calls carried no arguments.
+    let mut empty_input_breaker = EmptyInputGuard::new();
     loop {
         if token.is_cancelled() {
             return Ok(TurnOutcome::Interrupted);
@@ -572,7 +575,22 @@ async fn run_turn(
                 finish,
                 needs_continuation,
                 calls,
+                empty_inputs,
             } => {
+                if empty_input_breaker.observe(empty_inputs) == EmptyInputVerdict::Stop {
+                    // The model is not producing tool arguments at all. Another
+                    // step would ask for approval on another empty call, so the
+                    // turn stops with an error that names the cause instead.
+                    tracing::warn!(
+                        session = %ctx.session_id,
+                        provider = %params.model.provider_id,
+                        model = %params.model.id,
+                        "stopping the turn: consecutive steps produced argument-free tool calls"
+                    );
+                    return Ok(TurnOutcome::Failed(empty_input_turn_error(
+                        &params.model.id,
+                    )));
+                }
                 if final_step {
                     // The final step is the last of the turn whatever it
                     // finished with: its tool calls were rejected, and a
@@ -684,6 +702,20 @@ fn is_final_step(steps_done: u32, max_steps: u32, wrap_up: bool) -> bool {
 /// Reminder injected when the detector first sees a call repeated.
 fn repeat_reminder_text() -> &'static str {
     "<system-reminder>\nYou have issued the same tool call with identical arguments several times in this turn. Repeating it is unlikely to change the result. Try a different approach, or report what is blocking you.\n</system-reminder>"
+}
+
+/// The turn-level failure after consecutive steps carried no tool arguments.
+fn empty_input_turn_error(model: &str) -> SessionError {
+    SessionError {
+        kind: "tool.input-empty".to_owned(),
+        message: format!(
+            "The model `{model}` stopped producing tool arguments: consecutive steps issued tool \
+             calls with no arguments. The turn was stopped instead of retrying. Switch models to \
+             continue."
+        ),
+        status: None,
+        response: None,
+    }
 }
 
 /// Upstream `CONTINUE_AFTER_OUTPUT_LIMIT` (llm.ts).
