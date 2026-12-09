@@ -33,10 +33,14 @@ use tokio_util::sync::CancellationToken;
 use crate::chat_completions::stream::StreamEvent;
 use crate::error::ChatError;
 
-/// Maximum bytes in one SSE line.
-pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024;
-/// Maximum bytes accumulated for one SSE event.
-pub(crate) const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes accumulated for one SSE event. Aligned with upstream
+/// opencode's client-side SSE event bound (`maxSseEventBytes`).
+pub(crate) const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum bytes in one SSE line. Providers may send a whole tool-call
+/// argument block as a single `data:` line, so the line bound must cover a
+/// maximal single-line event (plus its field prefix); the event bound above
+/// remains the actual payload ceiling.
+pub(crate) const MAX_LINE_BYTES: usize = MAX_EVENT_BYTES + 16;
 
 /// The payload name every Messages stream *may* carry in an `event:` field.
 /// Kept here because both decoders rely on the payload's own `type`.
@@ -354,4 +358,31 @@ pub(crate) fn streaming_http_client(
         builder = builder.read_timeout(stall);
     }
     builder.build().map_err(ChatError::Transport)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_single_line_event_is_framed() {
+        let payload = "x".repeat(200_000);
+        let wire = format!("data: {payload}\n\n");
+        let mut framer = SseFramer::new();
+        let mut out = Vec::new();
+        framer
+            .push(wire.as_bytes(), &mut out)
+            .expect("200 KiB single line must frame");
+        assert_eq!(out, vec![payload]);
+    }
+
+    #[test]
+    fn oversized_event_still_fails() {
+        let payload = "x".repeat(MAX_EVENT_BYTES + 1024);
+        let wire = format!("data: {payload}\n\n");
+        let mut framer = SseFramer::new();
+        let mut out = Vec::new();
+        let result = framer.push(wire.as_bytes(), &mut out);
+        assert!(matches!(result, Err(ChatError::Sse(_))), "got {result:?}");
+    }
 }
