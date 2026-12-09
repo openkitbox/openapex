@@ -37,6 +37,7 @@ mod historian_trigger;
 pub(crate) mod instructions;
 mod loop_guard;
 pub(crate) mod model_roles;
+pub(crate) mod muse;
 mod output_budget;
 pub(crate) mod permissions;
 pub(crate) mod provider_error;

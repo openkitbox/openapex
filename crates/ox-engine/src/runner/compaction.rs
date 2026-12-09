@@ -40,6 +40,7 @@ use super::drain::DrainCtx;
 use super::fold_input;
 use super::historian_trigger::prompt_tokens;
 use super::instructions;
+use super::muse::RequestScope;
 use super::resolve_selection;
 use super::unknown_error;
 use crate::mctx::historian::{PrefixRequest, prefixed_request};
@@ -764,7 +765,7 @@ async fn prefixed_summary_request(
     m1: Option<&str>,
     rows: &[Message],
 ) -> anyhow::Result<ChatRequest> {
-    let system_static = ctx.system_static();
+    let system_static = ctx.system_static(model, RequestScope::Hidden);
     let instructions = summary_instructions(ctx).await?;
     let tools = ctx.tools.definitions_shared();
     let mut request = prefixed_request(PrefixRequest {
@@ -779,8 +780,11 @@ async fn prefixed_summary_request(
         reasoning_effort: model.variant.as_deref(),
     });
     fold_input::tighten_tool_outputs(&mut request.messages);
-    // The summary continues this session's live prefix through a hidden
-    // completion; identity keeps it on the same endpoint cache key.
+    // The summary continues this session's prefix through a hidden completion;
+    // identity keeps it on the same endpoint cache key. For a Muse model the
+    // static layer is the hidden-scope render (no enforcement paragraph), so
+    // that one model's fold pays a cache miss in exchange for a request whose
+    // instruction does not order a tool call the completion would reject.
     request.set_routing_session_id(&ctx.session_id);
     Ok(request)
 }
@@ -1629,7 +1633,7 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
     // is derived unconditionally; the floor stays mctx-only. Recovery skips
     // this read: a failed compaction is precisely the case where usage came
     // in too low to trigger on its own.
-    let system_static = ctx.system_static();
+    let system_static = ctx.system_static(&session_model, RequestScope::Hidden);
     let budget = ctx.budget_for(&session_model, system_static.len());
     let usage_pct = if trigger == FoldTrigger::Pressure {
         let tail = super::step::rows_after_with_seq(&ctx.db, &ctx.session_id, checkpoint).await?;

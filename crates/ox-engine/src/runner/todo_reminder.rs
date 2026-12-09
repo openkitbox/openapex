@@ -131,6 +131,24 @@ async fn history(db: &Db, session: &str) -> Result<History> {
     Ok(history)
 }
 
+/// Whether the session's newest todo list still holds `pending` /
+/// `in_progress` items — the same structural read the reminder policy uses,
+/// offered to callers that only need the fact (the Muse stall rule, which must
+/// not run the reminder).
+///
+/// It reports the newest list in the session, which may be left over from an
+/// earlier turn; it does not mean "work declared in this turn". Callers that
+/// need turn locality are safe only because the one caller bounds what it can
+/// spend on the answer (the Muse stall rule allows at most
+/// `muse::MAX_CONTINUATIONS` continuations per turn).
+pub(crate) async fn has_open_items(db: &Db, session: &str) -> Result<bool> {
+    Ok(history(db, session)
+        .await?
+        .list
+        .iter()
+        .any(|(_, status)| is_open(status)))
+}
+
 async fn pending_completion(db: &Db, session: &str) -> Result<bool> {
     let conn = db.acquire().await?;
     let mut stmt = conn
