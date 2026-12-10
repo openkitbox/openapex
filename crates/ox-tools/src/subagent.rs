@@ -85,13 +85,21 @@ const CANCELLED_SENTINEL: &str = "(subagent cancelled by user interrupt)";
 /// outcome carries in the completion envelope. A foreground call is itself the
 /// delivery of that outcome to the parent (its tool part holds the report), so
 /// the startup replay reads these back: [`PENDING_CHILDREN_SQL`] accepts
-/// exactly these three literals. A hand-off (`running`, `queued`) is not one of
+/// exactly these four literals. A hand-off (`running`, `queued`) is not one of
 /// them: the child is still working and the watcher still owes the notice.
 const STATUS_COMPLETED: &str = "completed";
 /// A foreground child whose turn failed; the parent holds the failure.
 const STATUS_ERROR: &str = "error";
 /// A foreground child cancelled by the user or with the parent's turn.
 const STATUS_CANCELLED: &str = "cancelled";
+/// A child whose unproductive-stop streak ran out: it stopped without\n/// satisfying its goal, so the parent must resume it once before trusting
+/// the report. Delivered as its own envelope state, never as completed.
+const STATUS_INCOMPLETE: &str = "incomplete";
+
+/// Instruction appended to an incomplete child's report: the parent's next
+/// move is one resume of the same session, not acceptance of the report.
+const INCOMPLETE_RESUME_HINT: &str = "Continue this same session with one more subagent call (pass its sessionID) before \
+     trusting this report; the child stopped without satisfying its goal.";
 
 /// Safety fuse for the ancestor walk: a `parent_id` chain that does not
 /// terminate within this many hops is corrupt (a cycle), so the walk fails
@@ -446,6 +454,12 @@ impl SubagentHandle {
             }
             ChildOutcome::Failed(error) => {
                 return Err(format!("Child session {child_id} failed: {error}"));
+            }
+            ChildOutcome::Incomplete => {
+                return Err(format!(
+                    "Child session {child_id} stopped without satisfying its goal; \
+                     resume the same session once before trusting its report"
+                ));
             }
         }
         final_text(&tail)
@@ -1218,7 +1232,11 @@ fn spawn_completion_watcher(
                     STATUS_CANCELLED => crate::jobs::JobStatus::Cancelled,
                     _ => crate::jobs::JobStatus::Error,
                 },
-                (state == STATUS_ERROR).then_some(text.as_str()),
+                // Error and incomplete both carry their reason into the job
+                // record: a streak-out child is not a success the parent can
+                // file away, and the hint is what the parent acts on.
+                (state == STATUS_ERROR || state == STATUS_INCOMPLETE)
+                    .then_some(text.as_str()),
             );
         }
         }
@@ -1245,6 +1263,14 @@ fn completion_state_text(tail: &[ox_schema::message::Message]) -> (&'static str,
         ),
         ChildOutcome::Failed(error) => (STATUS_ERROR, format!("Subagent failed: {error}")),
         ChildOutcome::Interrupted => (STATUS_CANCELLED, "Subagent cancelled".to_owned()),
+        ChildOutcome::Incomplete => {
+            let report = final_text(tail)
+                .unwrap_or_else(|| "Subagent stopped without a text response.".to_owned());
+            (
+                STATUS_INCOMPLETE,
+                format!("{report}\n{INCOMPLETE_RESUME_HINT}"),
+            )
+        }
     }
 }
 
@@ -1517,6 +1543,9 @@ const PENDING_CHILDREN_SQL: &str = "\
 
 /// The foreground delivery fact for one child. Its statuses are exactly
 /// [`STATUS_COMPLETED`], [`STATUS_ERROR`] and [`STATUS_CANCELLED`]: a
+/// [`STATUS_INCOMPLETE`] joins them — a streak-out foreground result is a
+/// delivered outcome the parent already holds, so the replay must not
+/// re-notify it as a background completion. A
 /// `running`/`queued` hand-off names the child too, but its watcher still owes
 /// the notice. `json_each` materializes the parent's transcript JSON, so this
 /// must stay out of the all-children query above.
@@ -1526,7 +1555,7 @@ const FOREGROUND_DELIVERY_SQL: &str = "\
        AND json_extract(part.value, '$.type') = 'tool' \
        AND json_extract(part.value, '$.state.metadata.sessionID') = ?2 \
        AND json_extract(part.value, '$.state.metadata.status') \
-           IN ('completed', 'error', 'cancelled') \
+           IN ('completed', 'error', 'cancelled', 'incomplete') \
      LIMIT 1";
 
 /// Read every child session's replay candidacy. Read-only, and quiet about
@@ -1820,6 +1849,10 @@ enum ChildOutcome {
     Failed(String),
     /// Child was interrupted (e.g. directly through the API).
     Interrupted,
+    /// Turn ended clean but its goal streak ran out without a verdict: the
+    /// final message is a stall report, not a result. The parent resumes the
+    /// same session once instead of trusting it.
+    Incomplete,
 }
 
 /// Read the settle state off the transcript's trailing `idle` row. A
@@ -1830,6 +1863,9 @@ fn child_outcome(messages: &[ox_schema::message::Message]) -> ChildOutcome {
         Message::Idle { outcome, error, .. } => Some((*outcome, error)),
         _ => None,
     }) {
+        // The exhaustion marker outranks a clean idle: the drain writes both
+        // on a streak-out turn, and the marker is the honest verdict.
+        _ if goal_exhausted(messages) => ChildOutcome::Incomplete,
         Some((IdleOutcome::Succeeded, _)) | None => ChildOutcome::Completed,
         Some((IdleOutcome::Interrupted, _)) => ChildOutcome::Interrupted,
         Some((IdleOutcome::Failed, error)) => ChildOutcome::Failed(
@@ -1839,6 +1875,24 @@ fn child_outcome(messages: &[ox_schema::message::Message]) -> ChildOutcome {
                 .unwrap_or_else(|| "unknown error".to_owned()),
         ),
     }
+}
+
+/// Whether the tail carries the drain's goal-exhaustion marker. The key is
+/// the engine's producer constant (`goal::GOAL_EXHAUSTED_MARKER`); ox-tools
+/// cannot import the engine, so the literal is duplicated here and pinned by
+/// an engine-side test that the two agree.
+fn goal_exhausted(messages: &[ox_schema::message::Message]) -> bool {
+    const GOAL_EXHAUSTED_MARKER: &str = "goal_exhausted";
+    messages.iter().any(|message| {
+        let ox_schema::message::Message::Synthetic { metadata, .. } = message else {
+            return false;
+        };
+        metadata
+            .as_ref()
+            .and_then(|record| record.get(GOAL_EXHAUSTED_MARKER))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    })
 }
 
 /// Whether `message` can carry a child's final reply: an assistant row
@@ -2402,5 +2456,43 @@ mod tests {
 
         assert!(error.contains("cancellation"), "{error}");
         assert_eq!(spawner.interrupts.load(Ordering::Relaxed), 1);
+    }
+
+    fn exhausted_tail(text: &str) -> Vec<Message> {
+        let mut tail = settled_review(text);
+        let mut metadata = ox_schema::support::Record::new();
+        metadata.insert("goal_exhausted".to_owned(), serde_json::Value::Bool(true));
+        tail.push(Message::Synthetic {
+            id: "msg_exhausted".to_owned(),
+            metadata: Some(metadata),
+            time: TimeCreated { created: 4 },
+            text: String::new(),
+            description: Some("Goal not met".to_owned()),
+        });
+        tail
+    }
+
+    #[test]
+    fn streak_out_child_is_incomplete_not_completed() {
+        let tail = exhausted_tail("Step 79 batch: working on it");
+        assert_eq!(
+            child_outcome(&tail),
+            ChildOutcome::Incomplete,
+            "a streak-out child's clean idle must not read as completion"
+        );
+        let (state, text) = completion_state_text(&tail);
+        assert_eq!(state, STATUS_INCOMPLETE);
+        assert!(
+            text.contains("Continue this same session"),
+            "the parent must be told to resume once: {text}"
+        );
+    }
+
+    #[test]
+    fn completed_child_stays_completed_without_the_marker() {
+        let tail = settled_review("APPROVED");
+        assert_eq!(child_outcome(&tail), ChildOutcome::Completed);
+        let (state, _) = completion_state_text(&tail);
+        assert_eq!(state, STATUS_COMPLETED);
     }
 }

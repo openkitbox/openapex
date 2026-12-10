@@ -2,23 +2,26 @@
 //!
 //! No database, events, tools, or I/O: the caller owns every observation and
 //! this module alone decides whether a check is due, the stop ends, or the
-//! turn's check budget was spent without a verdict.
+//! the consecutive-unproductive-stop streak was spent without a verdict.
 
 use ox_schema::support::FinishReason;
 
-/// Maximum goal checks of one turn. The turn's step budget also bounds the
-/// work; this cap keeps a condition the agent cannot meet from looping.
+/// Maximum *consecutive* unproductive goal rounds. The caller resets the
+/// streak to zero on any step that calls a tool, so the cap bounds a run of
+/// stops that produced no work, not the turn's total checks; the turn's step
+/// budget still bounds the overall work.
 pub(crate) const MAX_GOAL_ROUNDS: u32 = 8;
 
 /// Observations the goal gate needs, all gathered by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub(crate) finish: FinishReason,
-    pub(crate) subagent_session: bool,
     pub(crate) final_step: bool,
     pub(crate) cancelled: bool,
     pub(crate) next_step_is_final: bool,
-    pub(crate) rounds: u32,
+    /// Consecutive unproductive NOT_MET continuations since the last step
+    /// that called a tool (the caller owns the counter and its reset).
+    pub(crate) streak: u32,
 }
 
 /// What the drain must do with one natural stop.
@@ -34,20 +37,20 @@ pub(crate) enum StopDecision {
 
 /// Only a plain stop that still has a usable next step and budget is checked;
 /// other finish reasons and terminal conditions end without a call. An
-/// otherwise checkable stop past the cap hands the turn back instead of
-/// failing it. A subagent's own stop is not gated: the parent's goal covers
-/// the work it delegated.
+/// otherwise checkable stop past the streak cap hands the turn back instead
+/// of failing it. Subagent sessions are gated the same way: a child's own
+/// stop must be verified before its idle row can read as completion, or the
+/// parent is told work finished that never ran.
 #[must_use]
 pub(crate) fn stop_decision(facts: Facts) -> StopDecision {
     if facts.finish != FinishReason::Stop
-        || facts.subagent_session
         || facts.final_step
         || facts.cancelled
         || facts.next_step_is_final
     {
         return StopDecision::End;
     }
-    if facts.rounds >= MAX_GOAL_ROUNDS {
+    if facts.streak >= MAX_GOAL_ROUNDS {
         StopDecision::Exhausted
     } else {
         StopDecision::Check
@@ -63,11 +66,10 @@ mod tests {
     fn plain_stop() -> Facts {
         Facts {
             finish: FinishReason::Stop,
-            subagent_session: false,
             final_step: false,
             cancelled: false,
             next_step_is_final: false,
-            rounds: 0,
+            streak: 0,
         }
     }
 
@@ -104,14 +106,6 @@ mod tests {
     fn suppression_conditions_end() {
         assert_eq!(
             stop_decision(Facts {
-                subagent_session: true,
-                ..plain_stop()
-            }),
-            StopDecision::End,
-            "a subagent reports back; the parent's goal judges the work"
-        );
-        assert_eq!(
-            stop_decision(Facts {
                 final_step: true,
                 ..plain_stop()
             }),
@@ -137,10 +131,10 @@ mod tests {
     }
 
     #[test]
-    fn rounds_are_capped() {
+    fn streak_is_capped() {
         assert_eq!(
             stop_decision(Facts {
-                rounds: MAX_GOAL_ROUNDS - 1,
+                streak: MAX_GOAL_ROUNDS - 1,
                 ..plain_stop()
             }),
             StopDecision::Check,
@@ -148,20 +142,11 @@ mod tests {
         );
         assert_eq!(
             stop_decision(Facts {
-                rounds: MAX_GOAL_ROUNDS,
+                streak: MAX_GOAL_ROUNDS,
                 ..plain_stop()
             }),
             StopDecision::Exhausted,
             "a checkable stop past the cap hands back"
-        );
-        assert_eq!(
-            stop_decision(Facts {
-                rounds: MAX_GOAL_ROUNDS,
-                subagent_session: true,
-                ..plain_stop()
-            }),
-            StopDecision::End,
-            "a suppressed stop ends even when the cap is spent"
         );
     }
 }

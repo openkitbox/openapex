@@ -588,3 +588,263 @@ async fn comma_after_verdict_token_still_steers_back() -> anyhow::Result<()> {
     fix.finish().await;
     Ok(())
 }
+
+fn tool_call_answer(model: &str, name: &str, args: &str, text: &str) -> String {
+    // One tool-call chunk (finish tool_calls), then executed result chunk so
+    // the step settles with a real call: the streak must reset on this step.
+    let delta = format!(
+        "{{\"role\":\"assistant\",\"content\":\"{}\",\"tool_calls\":[{{\"id\":\"call_1\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}}",
+        json_escape(text),
+        json_escape(name),
+        json_escape(args),
+    );
+    let mut chunks = vec![sse_chunk(model, &delta, None)];
+    chunks.push(sse_chunk(model, "{}", Some("tool_calls")));
+    chunks.push(format!(
+        "data: {{\"id\":\"chatcmpl-review\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"ok\"}},\"finish_reason\":null}}]}}\n\n"
+    ));
+    chunks.push(sse_chunk(model, "{}", Some("stop")));
+    chunks.push(format!(
+        "data: {{\"id\":\"chatcmpl-review\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}}}}\n\n"
+    ));
+    chunks.push("data: [DONE]\n\n".to_owned());
+    chunks.concat()
+}
+
+/// A tool-calling step is progress: the unproductive streak resets on it, so
+/// stalls before and after real work do not add up to the cap. Sequence here:
+/// stall -> NOT_MET (streak 1) -> tool step (reset) -> stall -> NOT_MET
+/// (streak 1 again) -> stall -> MET ends. Without the reset the second
+/// NOT_MET would already be at streak 2 and the MET could not rescue the
+/// turn from an Exhausted hand-back on the next stall.
+/// The tool step settles with finish stop (the mock's trailing chunk), so it
+/// goes through the goal check too: the second entry only, then MET.
+#[tokio::test]
+async fn tool_step_resets_the_unproductive_streak() -> anyhow::Result<()> {
+    let mut parent = VecDeque::new();
+    parent.push_back(text_answer(MODEL_ID, "Still unfinished"));
+    parent.push_back(tool_call_answer(
+        MODEL_ID,
+        "read",
+        "{\"path\":\"goal.rs\"}",
+        "Reading the target file",
+    ));
+    parent.push_back(text_answer(MODEL_ID, "Still unfinished"));
+    parent.push_back(text_answer(MODEL_ID, "The change is now implemented"));
+    let mut checks = VecDeque::new();
+    checks.push_back(text_answer(MODEL_ID, not_met()));
+    checks.push_back(text_answer(MODEL_ID, not_met()));
+    checks.push_back(text_answer(MODEL_ID, met()));
+    let fix = Fixture::new(parent, checks).await;
+    let session_id = "ses_goal_reset";
+    let collector = Collector::start(&fix, session_id);
+    fix.prompt(session_id).await;
+    let frames = collector.wait(&fix, session_id).await;
+
+    assert!(failure(&frames).is_none(), "a reset streak must not fail");
+    assert_eq!(
+        rework_frames(&frames).len(),
+        2,
+        "one NOT_MET before and one after the tool step: {frames:?}"
+    );
+    assert!(
+        goal_notes(&frames, "Goal not met after").is_empty(),
+        "the streak never reached the cap: {frames:?}"
+    );
+    assert_eq!(
+        step_count(&frames),
+        3,
+        "stall, tool step, stall: the mock serves the last entry (implemented) \
+         only as the repeated tail for the tool step's own continuation, and \
+         the second NOT_MET steers into it, which the evaluator then METs: {frames:?}"
+    );
+
+    fix.finish().await;
+    Ok(())
+}
+
+fn subagent_call_answer(model: &str, prompt: &str) -> String {
+    // One `subagent` tool call with finish tool_calls, then a stop chunk so
+    // the parent turn continues to its next step after the call settles.
+    let args = json!({ "agent": "general", "prompt": prompt, "description": "delegate the work" })
+        .to_string();
+    let delta = format!(
+        "{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":0,\"id\":\"call_sub\",\"type\":\"function\",\"function\":{{\"name\":\"subagent\",\"arguments\":\"{}\"}}}}]}}",
+        json_escape(&args),
+    );
+    let mut chunks = vec![sse_chunk(model, &delta, None)];
+    chunks.push(sse_chunk(model, "{}", Some("tool_calls")));
+    chunks.push(sse_chunk(model, "{}", Some("stop")));
+    chunks.push(format!(
+        "data: {{\"id\":\"chatcmpl-review\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}}}}\n\n"
+    ));
+    chunks.push("data: [DONE]\n\n".to_owned());
+    chunks.concat()
+}
+
+/// Subagent children are gated like primary sessions: a stall in the child
+/// is steered back inside the child's own turn, and the parent's completion
+/// envelope only ever says completed for a verified stop.
+///
+/// Parent script: delegate, then acknowledge the running hand-off. Child
+/// answers: stall ("working on it") -> evaluator NOT_MET -> the child's next
+/// answer is the real report -> evaluator MET. The parent must receive
+/// exactly one completion envelope, state completed, carrying the report.
+#[tokio::test]
+async fn subagent_stall_is_checked_before_completion() -> anyhow::Result<()> {
+    let mut parent = VecDeque::new();
+    parent.push_back(subagent_call_answer(MODEL_ID, "do the delegated work"));
+    parent.push_back(text_answer(MODEL_ID, "Delegated; waiting for the child."));
+    let mut checks = VecDeque::new();
+    checks.push_back(text_answer(MODEL_ID, not_met()));
+    checks.push_back(text_answer(MODEL_ID, met()));
+    let fix = Fixture::new(parent, checks).await;
+    let session_id = "ses_goal_child";
+    let collector = Collector::start(&fix, session_id);
+    fix.prompt(session_id).await;
+    let frames = collector.wait(&fix, session_id).await;
+
+    assert!(
+        failure(&frames).is_none(),
+        "a gated child must not fail the parent: {frames:?}"
+    );
+    // The completion notice is an inbox item on the parent, not a synthetic
+    // event: read the row the watcher enqueued.
+    let child_id = child_session_id(&frames).expect("the delegate named its child");
+    let (state, text) = completion_notice(&fix, &child_id).await;
+    assert_eq!(
+        state, "completed",
+        "the verified stop reads completed: {text}"
+    );
+    assert!(
+        !text.contains("state=\"incomplete\""),
+        "a verified child is never incomplete: {text}"
+    );
+
+    fix.finish().await;
+    Ok(())
+}
+
+/// Eight consecutive stalls in a child exhaust the streak: the completion
+/// envelope must say incomplete (with a resume hint), never completed, so
+/// the parent does not file a stall report away as a finished result.
+#[tokio::test]
+async fn subagent_streak_exhaustion_reports_incomplete() -> anyhow::Result<()> {
+    let mut parent = VecDeque::new();
+    parent.push_back(subagent_call_answer(MODEL_ID, "do the delegated work"));
+    parent.push_back(text_answer(MODEL_ID, "Delegated; waiting for the child."));
+    let mut checks = VecDeque::new();
+    checks.push_back(text_answer(MODEL_ID, not_met()));
+    let fix = Fixture::new(parent, checks).await;
+    let session_id = "ses_goal_child_cap";
+    let collector = Collector::start(&fix, session_id);
+    fix.prompt(session_id).await;
+    let frames = collector.wait(&fix, session_id).await;
+
+    assert!(
+        failure(&frames).is_none(),
+        "exhaustion hands back, never fails"
+    );
+    let child_id = child_session_id(&frames).expect("the delegate named its child");
+    let (state, text) = completion_notice(&fix, &child_id).await;
+    assert_eq!(
+        state, "incomplete",
+        "a streak-out child reads incomplete, not completed: {text}"
+    );
+    assert!(
+        !text.contains("state=\"completed\""),
+        "the exhausted child must never claim completed: {text}"
+    );
+    assert!(
+        text.contains("Continue this same session"),
+        "the notice tells the parent to resume once: {text}"
+    );
+
+    fix.finish().await;
+    Ok(())
+}
+
+/// The child session id from the subagent tool's running hand-off metadata.
+fn child_session_id(frames: &[(String, Value)]) -> Option<String> {
+    frames.iter().find_map(|(kind, data)| {
+        (kind == "session.tool.success" && data["metadata"]["status"] == json!("running"))
+            .then(|| {
+                data["metadata"]["sessionID"]
+                    .as_str()
+                    .map(ToOwned::to_owned)
+            })
+            .flatten()
+    })
+}
+
+/// The completion notice the watcher enqueued for `child_id`, read back from
+/// the parent's inbox rows — the same rows the parent model promotes next.
+/// Returns the envelope state and the notice text.
+async fn completion_notice(fix: &Fixture, child_id: &str) -> (String, String) {
+    let conn = fix.state.db.acquire().await.expect("db connection");
+    // The notice rides the parent's inbox as a synthetic. Waiting for the
+    // parent's own execution to succeed is not enough: the watcher runs on
+    // its own task and may land after the parent's terminal frame, so poll
+    // the row with a bounded wait instead of assuming it is already there.
+    // The notice targets the parent session directly — read it by parent id
+    // resolved through the child's row (the same link the watcher uses),
+    // not by joining the inbox back to the child it merely names.
+    // The row may already have been promoted into the parent transcript by
+    // the time we look (the parent wakes on it), so fall back to the newest
+    // synthetic message on the parent, which carries the same payload.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut stmt = conn
+        .prepare(
+            "SELECT payload FROM session_inbox
+             WHERE session_id = (SELECT parent_id FROM session_v2 WHERE id = ?1)
+               AND json_extract(payload, '$.metadata.source') = 'subagent'
+               AND json_extract(payload, '$.metadata.childID') = ?2
+             ORDER BY enqueued_seq DESC LIMIT 1",
+        )
+        .await
+        .expect("notice statement");
+    let mut promoted = conn
+        .prepare(
+            "SELECT data FROM session_message
+             WHERE session_id = (SELECT parent_id FROM session_v2 WHERE id = ?1)
+               AND type = 'synthetic'
+               AND json_extract(data, '$.metadata.source') = 'subagent'
+               AND json_extract(data, '$.metadata.childID') = ?2
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .await
+        .expect("promoted notice statement");
+    loop {
+        if let Some(row) = ox_db::optional(&mut stmt, (child_id, child_id))
+            .await
+            .expect("notice query")
+        {
+            let payload: String = row.get(0).expect("payload column");
+            let value: Value = serde_json::from_str(&payload).expect("notice payload JSON");
+            let text = value["text"].as_str().expect("notice text").to_owned();
+            let state = value["metadata"]["state"]
+                .as_str()
+                .expect("notice state metadata")
+                .to_owned();
+            return (state, text);
+        }
+        if let Some(row) = ox_db::optional(&mut promoted, (child_id, child_id))
+            .await
+            .expect("promoted notice query")
+        {
+            let data: String = row.get(0).expect("data column");
+            let value: Value = serde_json::from_str(&data).expect("notice data JSON");
+            let text = value["text"].as_str().expect("notice text").to_owned();
+            let state = value["metadata"]["state"]
+                .as_str()
+                .expect("notice state metadata")
+                .to_owned();
+            return (state, text);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the watcher enqueued exactly one notice within the bounded wait"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

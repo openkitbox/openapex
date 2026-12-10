@@ -570,8 +570,11 @@ async fn run_turn(
     let mut wrap_up = false;
     // A turn-local breaker for steps whose tool calls carried no arguments.
     let mut empty_input_breaker = EmptyInputGuard::new();
-    // Goal checks spent by this turn; the completion gate caps it.
-    let mut goal_rounds: u32 = 0;
+    // Consecutive unproductive NOT_MET continuations since the last step that
+    // called a tool; the completion gate caps the streak. A tool-calling step
+    // resets it immediately — the agent made progress, so the streak starts
+    // over instead of spending against the turn's whole budget.
+    let mut unproductive_streak: u32 = 0;
     loop {
         if token.is_cancelled() {
             return Ok(TurnOutcome::Interrupted);
@@ -617,6 +620,10 @@ async fn run_turn(
                     return Ok(TurnOutcome::Ended);
                 }
                 if !calls.is_empty() {
+                    // A step that called a tool made progress: the
+                    // unproductive-stop streak starts over now, not at the
+                    // turn boundary.
+                    unproductive_streak = 0;
                     match guard.observe(&calls) {
                         Verdict::Ok => {}
                         Verdict::Warn => {
@@ -645,14 +652,12 @@ async fn run_turn(
                     // `is_final_step`.
                     let next_step_is_final =
                         is_final_step(steps, ctx.config.turn.max_steps, wrap_up);
-                    let subagent_session = ctx.agent.mode == Mode::Subagent;
                     match completion_gate::stop_decision(completion_gate::Facts {
                         finish,
-                        subagent_session,
                         final_step,
                         cancelled: token.is_cancelled(),
                         next_step_is_final,
-                        rounds: goal_rounds,
+                        streak: unproductive_streak,
                     }) {
                         completion_gate::StopDecision::Check => {
                             let outcome = goal::check(ctx, &session_model, token).await;
@@ -682,7 +687,7 @@ async fn run_turn(
                                     // steer that arrived while the check ran joins this
                                     // turn instead of waiting for the next one.
                                     deliver_pending_steers(ctx, token, &model).await?;
-                                    goal_rounds += 1;
+                                    unproductive_streak += 1;
                                     continue;
                                 }
                                 Ok(goal::GoalOutcome::Blocked(reason)) => {
@@ -714,8 +719,17 @@ async fn run_turn(
                             }
                         }
                         completion_gate::StopDecision::Exhausted => {
-                            publish_goal_note(ctx, crate::prompt::GOAL_EXHAUSTED.to_owned())
-                                .await?;
+                            // A subagent's exhausted streak must reach its
+                            // completion watcher: the marker rides the settle
+                            // tail so the parent's envelope reads incomplete,
+                            // not completed, and asks for one resume.
+                            let exhausted = statement_is_subagent(ctx);
+                            if exhausted {
+                                publish_goal_exhausted(ctx).await?;
+                            } else {
+                                publish_goal_note(ctx, crate::prompt::GOAL_EXHAUSTED.to_owned())
+                                    .await?;
+                            }
                             return Ok(TurnOutcome::Ended);
                         }
                         completion_gate::StopDecision::End => return Ok(TurnOutcome::Ended),
@@ -801,6 +815,31 @@ async fn publish_goal_note(ctx: &DrainCtx, description: String) -> Result<()> {
             text: String::new(),
             description: Some(description),
             metadata: None,
+        })
+        .await
+}
+
+/// Whether this turn belongs to a subagent session.
+fn statement_is_subagent(ctx: &DrainCtx) -> bool {
+    ctx.agent.mode == Mode::Subagent
+}
+
+/// Publish the exhaustion marker for a subagent session: the description the
+/// user sees, plus `goal_exhausted` metadata the settle tail carries to the
+/// completion watcher. Text stays empty for the same reason as
+/// [`publish_goal_note`]: no words enter the conversation.
+async fn publish_goal_exhausted(ctx: &DrainCtx) -> Result<()> {
+    let mut metadata = ox_schema::support::Record::new();
+    metadata.insert(
+        goal::GOAL_EXHAUSTED_MARKER.to_owned(),
+        serde_json::Value::Bool(true),
+    );
+    ctx.bus
+        .publish(SessionEventData::SessionSynthetic {
+            session_id: ctx.session_id.clone(),
+            text: String::new(),
+            description: Some(crate::prompt::GOAL_EXHAUSTED.to_owned()),
+            metadata: Some(metadata),
         })
         .await
 }

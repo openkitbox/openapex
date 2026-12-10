@@ -47,6 +47,13 @@ pub(crate) enum GoalOutcome {
     Unavailable(String),
 }
 
+/// Synthetic metadata key the drain stamps on the exhaustion note of a
+/// subagent session, so the settle tail can carry the verdict to the watcher
+/// that decides the completion envelope. A child whose streak ran out is not
+/// a completed child; without a durable marker its idle row reads identical
+/// to a verified stop.
+pub(crate) const GOAL_EXHAUSTED_MARKER: &str = "goal_exhausted";
+
 /// Check the turn's default goal: the newest user request, judged against the
 /// recent conversation by a separate model.
 pub(crate) async fn check(
@@ -404,6 +411,19 @@ mod tests {
         assert!(
             text.contains("Assistant (reasoning only, no visible answer):"),
             "a reasoning-only step must be visible to the evaluator as work with no claim: {text}"
+        );
+    }
+
+    /// The marker key is a wire contract between the drain (producer, this
+    /// crate) and the subagent watcher (consumer, ox-tools, which cannot
+    /// import the engine). Pin the literal here so a rename on either side
+    /// fails loudly instead of silently reporting streak-out children as
+    /// completed.
+    #[test]
+    fn exhausted_marker_key_is_the_wire_literal() {
+        assert_eq!(
+            GOAL_EXHAUSTED_MARKER, "goal_exhausted",
+            "the subagent watcher reads this exact metadata key"
         );
     }
 }

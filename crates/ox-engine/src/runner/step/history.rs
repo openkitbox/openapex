@@ -62,31 +62,36 @@ pub(crate) async fn recent_turns(
 }
 
 /// The two rows a settled subagent is judged by: its newest idle row and its
-/// newest final-reply assistant row (per [`ox_tools::subagent::is_final_reply`]).
-/// Either may be absent.
+/// newest final-reply assistant row (per [`ox_tools::subagent::is_final_reply`]),
+/// plus its newest synthetic row when that row carries a goal-exhaustion
+/// marker. Either reply/idle row may be absent.
 ///
 /// Rows stream newest first and every other row is dropped as soon as it is
-/// decoded, so the read holds at most two messages however long the child
+/// decoded, so the read holds at most three messages however long the child
 /// ran. Loading the whole child transcript here cost a full-transcript read
 /// per finished subagent, and children settling together held several
 /// transcripts at once. The answer equals scanning the full transcript from
-/// the end, which is what the settle path did before.
+/// the end, which is what the settle path did before. The synthetic row is
+/// kept only when it carries the goal-exhaustion marker; other synthetics
+/// (repeat reminders, output-limit steers) never reach the watcher.
 pub(crate) async fn settled_tail(db: &ox_db::Db, session_id: &str) -> Result<Vec<Message>> {
     let conn = db.acquire().await?;
     let mut stmt = conn
         .prepare(
             "SELECT id, type, data FROM session_message
-             WHERE session_id = ?1 AND type IN ('assistant', 'idle')
+             WHERE session_id = ?1 AND type IN ('assistant', 'idle', 'synthetic')
              ORDER BY seq DESC",
         )
         .await?;
     let mut rows = stmt.query([session_id]).await?;
     let mut idle: Option<Message> = None;
     let mut reply: Option<Message> = None;
+    let mut exhausted_note: Option<Message> = None;
     while let Some(row) = rows.next().await? {
         let kind: String = row.get(1)?;
         let wanted = match kind.as_str() {
             "idle" => idle.is_none(),
+            "synthetic" => exhausted_note.is_none(),
             _ => reply.is_none(),
         };
         if !wanted {
@@ -100,17 +105,39 @@ pub(crate) async fn settled_tail(db: &ox_db::Db, session_id: &str) -> Result<Vec
         let message = decode_row_owned(value)?;
         if matches!(message, Message::Idle { .. }) {
             idle = Some(message);
+        } else if matches!(message, Message::Synthetic { .. }) && ticket_is_exhausted_note(&message)
+        {
+            exhausted_note = Some(message);
         } else if ox_tools::subagent::is_final_reply(&message) {
             reply = Some(message);
         }
-        if idle.is_some() && reply.is_some() {
+        if idle.is_some() && reply.is_some() && exhausted_note.is_some() {
             break;
         }
     }
     // At most one of each kind, and both settle-path readers search by kind
     // (`child_outcome` the idle row, `final_text` the reply), so the order
     // of the two does not matter to either.
-    Ok(reply.into_iter().chain(idle).collect())
+    Ok(reply
+        .into_iter()
+        .chain(exhausted_note)
+        .chain(idle)
+        .collect())
+}
+
+/// Whether `message` is the synthetic exhaustion marker the drain stamps on
+/// a subagent turn whose unproductive streak ran out. The key is the engine's
+/// [`crate::runner::goal::GOAL_EXHAUSTED_MARKER`]; the wake contract must not
+/// drift from the producer, so the literal is read through that constant.
+fn ticket_is_exhausted_note(message: &Message) -> bool {
+    let Message::Synthetic { metadata, .. } = message else {
+        return false;
+    };
+    metadata
+        .as_ref()
+        .and_then(|record| record.get(crate::runner::goal::GOAL_EXHAUSTED_MARKER))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Load a session transcript above `floor`: rows with a greater ordinal. The

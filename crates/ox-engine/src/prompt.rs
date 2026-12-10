@@ -190,10 +190,12 @@ pub(crate) const GOAL_BLOCKED: &str = "Goal blocked; returning control to the us
 pub(crate) const GOAL_UNVERIFIED: &str =
     "Goal check unavailable; the stop was accepted without a goal verdict.";
 
-/// Description published when the turn spent its goal-check budget without
-/// meeting the condition. The turn ends normally rather than failing.
-pub(crate) const GOAL_EXHAUSTED: &str =
-    "Goal not met after the last continuation round; returning control to the user.";
+/// Description published when the turn's consecutive unproductive-stop
+/// streak ran out without meeting the condition. The turn ends normally
+/// rather than failing; a tool-calling step resets the streak, so this
+/// fires only after MAX_GOAL_ROUNDS back-to-back stalls.
+pub(crate) const GOAL_EXHAUSTED: &str = "Goal not met after the last continuation round; returning control to the user. \
+     The streak resets on any step that calls a tool.";
 
 /// Rust-only additions to the shared reviewer contract. `Review` and
 /// `RustExpert` render the same prefix, [`ENGINEERING_RULES`], and footer; this
