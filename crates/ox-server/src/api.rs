@@ -22,6 +22,8 @@ use ox_engine::runner::{Live, Runner, Services};
 use ox_llm::model_catalog::ModelCatalog;
 use ox_schema::id::now_millis;
 
+use crate::rpc::bridge::InProcessRequest;
+
 mod attachment;
 mod automation;
 pub mod compat;
@@ -156,7 +158,7 @@ async fn authenticate_service(
         return;
     }
     let password = state.service_password.as_deref();
-    if !service_authentication_required(req.local_addr(), password) {
+    if !service_authentication_required(req, password) {
         return;
     }
     let Some(password) = password else {
@@ -179,14 +181,17 @@ fn webhook_path_is_public(path: &str) -> bool {
     path == "/ox/responses/webhook"
 }
 
-/// Return whether managed service authentication applies to this transport.
-/// Unknown addresses fail closed; only an explicitly identified Unix socket
-/// bypasses Basic authentication.
-fn service_authentication_required(
-    address: &salvo::conn::SocketAddr,
-    password: Option<&str>,
-) -> bool {
-    password.is_some() && !address.is_unix()
+/// Return whether managed service authentication applies to this request.
+/// Unknown addresses fail closed; only requests that provably never left the
+/// host process bypass Basic authentication — an explicitly identified Unix
+/// socket, or the local RPC bridge continuing one after its peer-uid check.
+fn service_authentication_required(req: &Request, password: Option<&str>) -> bool {
+    password.is_some() && !local_transport(req)
+}
+
+/// Whether this request reached the router without crossing a network socket.
+fn local_transport(req: &Request) -> bool {
+    req.local_addr().is_unix() || req.extensions().get::<InProcessRequest>().is_some()
 }
 
 /// Return whether an Authorization header exactly matches the service credential.
@@ -1222,6 +1227,70 @@ async fn unmatched(req: &mut Request, res: &mut Response) {
         "_tag": "NotFoundError",
         "message": format!("No route for {} {}", req.method(), req.uri().path()),
     })));
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use salvo::conn::SocketAddr;
+
+    fn request(address: SocketAddr) -> Request {
+        let mut request = Request::new();
+        *request.local_addr_mut() = address;
+        request
+    }
+
+    #[test]
+    fn managed_service_authentication_applies_to_network_transports_only() {
+        let tcp: SocketAddr = "127.0.0.1:14090"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into();
+        assert!(service_authentication_required(
+            &request(tcp),
+            Some("secret")
+        ));
+        assert!(service_authentication_required(
+            &request(SocketAddr::Unknown),
+            Some("secret")
+        ));
+        assert!(!service_authentication_required(
+            &request(SocketAddr::Unknown),
+            None
+        ));
+    }
+
+    #[test]
+    fn in_process_bridge_requests_skip_managed_service_authentication() {
+        let mut request = request(SocketAddr::Unknown);
+        assert!(service_authentication_required(&request, Some("secret")));
+        request.extensions_mut().insert(InProcessRequest);
+        assert!(!service_authentication_required(&request, Some("secret")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn service_authentication_skips_explicit_unix_socket() {
+        let path = std::env::temp_dir().join(format!(
+            "ox-api-auth-{}-{}.sock",
+            std::process::id(),
+            now_millis()
+        ));
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind test Unix socket");
+        let unix: SocketAddr = listener
+            .local_addr()
+            .expect("read test Unix socket address")
+            .into();
+
+        assert!(unix.is_unix());
+        assert!(!service_authentication_required(
+            &request(unix),
+            Some("secret")
+        ));
+
+        drop(listener);
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]

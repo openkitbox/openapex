@@ -26,6 +26,14 @@ use super::protocol::{ErrorCode, RpcError, reject_unknown_params};
 
 const DIRECTORY_HEADER: HeaderName = HeaderName::from_static("x-opencode-directory");
 
+/// Request-extension marker for in-process dispatch. The bridge has no transport
+/// address to report (`SocketAddr::Unknown`), and the API's service-auth gate
+/// fails unknown addresses closed, so the bridge marks its own requests as
+/// local instead of fabricating an address. Only server-side code can write
+/// request extensions, so a network client cannot forge this marker.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InProcessRequest;
+
 /// A parsed HTTP request description. `uri` is supplied pre-parsed so a bad
 /// target fails at the boundary that built it, not inside the dispatcher.
 #[derive(Debug, Clone)]
@@ -59,6 +67,7 @@ pub(crate) async fn dispatch(
             .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         *req.body_mut() = ReqBody::from(body.to_vec());
     }
+    req.extensions_mut().insert(InProcessRequest);
     let handler = service.hyper_handler(
         SocketAddr::Unknown,
         SocketAddr::Unknown,
