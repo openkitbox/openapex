@@ -154,23 +154,29 @@ fn brief(condition: &str, conversation: &str) -> String {
     format!(
         "Condition:\n{condition}\n\nRecent conversation:\n{conversation}\n\n\
          Decide whether the condition is satisfied. Answer with one line: \
-         MET, NOT_MET, or BLOCKED, followed by a short reason."
+         one of MET, NOT_MET, or BLOCKED (spelled exactly, with the underscore), \
+         then one space and a short reason."
     )
 }
 
 /// Interpret only the first non-empty line: an exact verdict token, then an
-/// optional reason. A look-alike such as `MET?` is not a verdict.
+/// optional reason. The token ends at the first whitespace OR separator
+/// punctuation, because a compliant answer often joins the two without a space
+/// in CJK text (`BLOCKED；需要用户决定`) and the prompt itself lists the
+/// tokens with commas (`MET, NOT_MET, or BLOCKED, followed by …`). Every other
+/// look-alike stays unusable: `MET?` is a question, `METRICS` is another word.
 #[must_use]
 fn parse_verdict(text: &str) -> GoalOutcome {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let Some(first) = lines.next() else {
         return GoalOutcome::Unavailable("the evaluator returned no verdict".to_owned());
     };
-    let (token, reason) = match first.find(char::is_whitespace) {
-        Some(at) => (&first[..at], first[at..].trim()),
+    let (verdict, rest) = match first.find(|c: char| c.is_whitespace() || is_separator(c)) {
+        Some(at) => (&first[..at], &first[at..]),
         None => (first, ""),
     };
-    match token {
+    let reason = rest.trim_start_matches(|c: char| c.is_whitespace() || is_separator(c));
+    match verdict {
         "MET" => GoalOutcome::Met,
         "NOT_MET" => {
             let reason = cap(reason, 1_000);
@@ -182,6 +188,16 @@ fn parse_verdict(text: &str) -> GoalOutcome {
         }
         _ => GoalOutcome::Unavailable(format!("unusable goal verdict: {}", cap(first, 500))),
     }
+}
+
+/// Punctuation a model puts between a verdict token and its reason, including
+/// the full-width forms Chinese answers use. `?` and `!` are deliberately
+/// absent: `MET?` asks rather than reports.
+fn is_separator(c: char) -> bool {
+    matches!(
+        c,
+        ',' | ':' | ';' | '.' | '\u{ff0c}' | '\u{ff1a}' | '\u{ff1b}' | '\u{3002}'
+    )
 }
 
 fn non_empty(reason: &str, fallback: &str) -> String {
@@ -275,6 +291,35 @@ mod tests {
                 "text {text:?} must not be accepted as a verdict"
             );
         }
+    }
+
+    /// The evaluator prompt lists the tokens with commas ("MET, NOT_MET, or
+    /// BLOCKED, followed by …"), so a compliant model writes
+    /// `NOT_MET, reason`. Treating the comma as part of the token made a
+    /// correct, actionable verdict unusable — which failed open and accepted
+    /// a stop while work remained.
+    #[test]
+    fn token_separators_do_not_break_the_verdict() {
+        assert_eq!(
+            parse_verdict("NOT_MET, Rust quality review has not concluded"),
+            GoalOutcome::NotMet("Rust quality review has not concluded".to_owned()),
+            "a comma between token and reason is ordinary punctuation"
+        );
+        assert_eq!(
+            parse_verdict("NOT_MET: 双审与合并仅为代理声称，收尾工作仍待完成"),
+            GoalOutcome::NotMet("双审与合并仅为代理声称，收尾工作仍待完成".to_owned()),
+            "a colon (ASCII or full-width) is a separator too"
+        );
+        assert_eq!(
+            parse_verdict("MET."),
+            GoalOutcome::Met,
+            "a sentence-ending period must not hide the verdict"
+        );
+        assert_eq!(
+            parse_verdict("BLOCKED；需要用户决定迁移方案"),
+            GoalOutcome::Blocked("需要用户决定迁移方案".to_owned()),
+            "full-width separators appear in Chinese sessions"
+        );
     }
 
     #[test]

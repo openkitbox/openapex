@@ -542,3 +542,49 @@ async fn goal_rounds_exhaust_without_failing() -> anyhow::Result<()> {
     fix.finish().await;
     Ok(())
 }
+
+/// The production shape that failed open: the evaluator answered
+/// `NOT_MET, <reason>` — token and reason joined by a comma, exactly as the
+/// prompt's own token list is punctuated. That verdict must steer the turn
+/// back to work; discarding it as unusable accepts a stop while work remains.
+#[tokio::test]
+async fn comma_after_verdict_token_still_steers_back() -> anyhow::Result<()> {
+    let mut parent = VecDeque::new();
+    parent.push_back(text_answer(
+        MODEL_ID,
+        "规格已 APPROVED；现催质量复核最终结论。",
+    ));
+    let mut checks = VecDeque::new();
+    checks.push_back(text_answer(
+        MODEL_ID,
+        "NOT_MET, Rust quality review has not concluded and batch acceptance is still in progress.",
+    ));
+    checks.push_back(text_answer(MODEL_ID, met()));
+    let fix = Fixture::new(parent, checks).await;
+    let session_id = "ses_goal_comma";
+    let collector = Collector::start(&fix, session_id);
+    fix.prompt(session_id).await;
+    let frames = collector.wait(&fix, session_id).await;
+
+    assert!(
+        failure(&frames).is_none(),
+        "the check must never fail a turn"
+    );
+    assert_eq!(
+        rework_frames(&frames).len(),
+        1,
+        "a comma-separated NOT_MET is a usable verdict and steers back: {frames:?}"
+    );
+    assert_eq!(
+        step_count(&frames),
+        2,
+        "the opening stop plus one continuation: {frames:?}"
+    );
+    assert!(
+        goal_notes(&frames, "Goal check unavailable").is_empty(),
+        "the verdict must not be reported as unavailable: {frames:?}"
+    );
+
+    fix.finish().await;
+    Ok(())
+}

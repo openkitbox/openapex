@@ -169,7 +169,7 @@ pub(crate) const GOAL_EVALUATOR_SYSTEM: &str = concat!(
     "- NOT_MET when work remains and the agent can continue in the same session.\n",
     "- BLOCKED when progress needs a decision, credential, or file only the user can provide, or when the condition is impossible.\n",
     "- Do not ask for style improvements or extra scope; judge the condition as written.\n",
-    "- Answer with exactly one line: MET, NOT_MET, or BLOCKED, followed by a short reason. No other text.\n",
+    "- Answer with exactly one line: one of MET, NOT_MET, or BLOCKED — spelled exactly, with the underscore — then one space and a short reason. No other text.\n",
 );
 
 /// Synthetic steer sent back into the same turn when the goal is unmet. It asks
