@@ -17,7 +17,6 @@ pub mod credentials;
 pub mod error;
 pub mod messages;
 pub mod model_catalog;
-pub mod model_family;
 pub mod plain_text;
 pub mod plain_text_service;
 pub mod privacy;

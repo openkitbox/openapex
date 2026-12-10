@@ -40,7 +40,6 @@ use super::drain::DrainCtx;
 use super::fold_input;
 use super::historian_trigger::prompt_tokens;
 use super::instructions;
-use super::muse::RequestScope;
 use super::resolve_selection;
 use super::unknown_error;
 use crate::mctx::historian::{PrefixRequest, prefixed_request};
@@ -765,7 +764,7 @@ async fn prefixed_summary_request(
     m1: Option<&str>,
     rows: &[Message],
 ) -> anyhow::Result<ChatRequest> {
-    let system_static = ctx.system_static(model, RequestScope::Hidden);
+    let system_static = ctx.system_static();
     let instructions = summary_instructions(ctx).await?;
     let tools = ctx.tools.definitions_shared();
     let mut request = prefixed_request(PrefixRequest {
@@ -1633,7 +1632,7 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
     // is derived unconditionally; the floor stays mctx-only. Recovery skips
     // this read: a failed compaction is precisely the case where usage came
     // in too low to trigger on its own.
-    let system_static = ctx.system_static(&session_model, RequestScope::Hidden);
+    let system_static = ctx.system_static();
     let budget = ctx.budget_for(&session_model, system_static.len());
     let usage_pct = if trigger == FoldTrigger::Pressure {
         let tail = super::step::rows_after_with_seq(&ctx.db, &ctx.session_id, checkpoint).await?;

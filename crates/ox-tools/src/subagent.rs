@@ -359,6 +359,98 @@ impl SubagentHandle {
     fn spawner(&self) -> Option<&std::sync::Arc<dyn SubagentSpawner>> {
         self.spawner.get()
     }
+
+    /// Run one internal child to completion and return its whole final text.
+    ///
+    /// Unlike the `subagent` tool this call is synchronous and silent: it
+    /// publishes no tool progress and leaves no watcher behind, so a harness
+    /// decision can consume the verdict directly. The user tool's configured
+    /// nesting depth is deliberately not applied here: a child session's own
+    /// stop must be reviewable. Slot and execution admission still bound
+    /// concurrency, and the harness gate excludes reviewer sessions themselves.
+    pub async fn run_child(
+        &self,
+        parent_session_id: &str,
+        agent: &'static Agent,
+        description: &str,
+        prompt: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<String, String> {
+        let Some(spawner) = self.spawner().cloned() else {
+            return Err("Subagent runner not attached; no child was started".to_owned());
+        };
+        let _permit = try_slot(&self.slots, cancellation).map_err(slot_error_message)?;
+        let _admission = match spawner.try_admit() {
+            Ok(admission) if !self.stop.is_cancelled() && !cancellation.is_cancelled() => admission,
+            _ => {
+                return Err(
+                    "Subagent execution admission is closed; no child was started".to_owned(),
+                );
+            }
+        };
+        let parent = load_parent(&self.db, parent_session_id)
+            .await?
+            .ok_or_else(|| format!("Unknown parent session: {parent_session_id}"))?;
+        let child_id =
+            create_child(self, parent_session_id, description, parent, agent.id, None).await?;
+        let inbox_id = ox_schema::id::id("msg");
+        self.bus
+            .publish(SessionEventData::InboxEnqueued {
+                session_id: child_id.clone(),
+                inbox_id: inbox_id.clone(),
+                item: ox_schema::inbox::Item::User {
+                    payload: ox_schema::inbox::UserPayload {
+                        prompt: ox_schema::support::Prompt {
+                            text: format!("{SPAWN_PREFIX}{prompt}"),
+                            files: None,
+                            agents: None,
+                            skills: None,
+                        },
+                        metadata: None,
+                    },
+                    delivery: ox_schema::inbox::Delivery::Steer,
+                },
+            })
+            .await
+            .map_err(|error| format!("Unable to enqueue child prompt: {error}"))?;
+        spawner
+            .dispatch(&child_id, &inbox_id)
+            .await
+            .map_err(|error| format!("Unable to start child session: {error}"))?;
+        let stop = self.stop.clone();
+        tokio::select! {
+            () = spawner.wait_idle(&child_id) => {}
+            () = cancellation.cancelled() => {
+                spawner.interrupt(&child_id);
+                return Err(format!("Child session {child_id} interrupted by cancellation"));
+            }
+            () = stop.cancelled() => {
+                spawner.interrupt(&child_id);
+                return Err(format!("Subagent runner is closing; child {child_id} interrupted"));
+            }
+        }
+        if cancellation.is_cancelled() {
+            spawner.interrupt(&child_id);
+            return Err(format!(
+                "Child session {child_id} interrupted by cancellation"
+            ));
+        }
+        let tail = spawner
+            .settled_tail(&child_id)
+            .await
+            .map_err(|error| format!("Unable to read child transcript: {error}"))?;
+        match child_outcome(&tail) {
+            ChildOutcome::Completed => {}
+            ChildOutcome::Interrupted => {
+                return Err(format!("Child session {child_id} was interrupted"));
+            }
+            ChildOutcome::Failed(error) => {
+                return Err(format!("Child session {child_id} failed: {error}"));
+            }
+        }
+        final_text(&tail)
+            .ok_or_else(|| format!("Child session {child_id} completed without a text response"))
+    }
 }
 
 pub struct SubagentTool {
@@ -869,12 +961,16 @@ enum SlotError {
 }
 
 fn slot_failure(error: SlotError) -> ToolOutput {
+    fail(slot_error_message(error))
+}
+
+/// The model-facing slot refusal, shared with the synchronous child API so
+/// both paths describe the same refusal in the same words.
+fn slot_error_message(error: SlotError) -> String {
     match error {
-        SlotError::Cancelled => fail(CANCELLED_SENTINEL),
-        SlotError::Closed => fail("Subagent admission is closed; no child was started"),
-        SlotError::Capacity => fail(
-            "Subagent Capacity exhausted: nested subagent calls cannot wait for a slot while ancestors hold slots. No child was started.",
-        ),
+        SlotError::Cancelled => CANCELLED_SENTINEL.to_owned(),
+        SlotError::Closed => "Subagent admission is closed; no child was started".to_owned(),
+        SlotError::Capacity => "Subagent Capacity exhausted: nested subagent calls cannot wait for a slot while ancestors hold slots. No child was started.".to_owned(),
     }
 }
 
@@ -1953,4 +2049,358 @@ fn escape(raw: &str, needs_escape: fn(char) -> bool) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use ox_core::event_bus::EventBus;
+    use ox_schema::event::SessionEventData;
+    use ox_schema::message::{
+        AssistantContent, AssistantMessage, AssistantTime, IdleOutcome, Message, TimeCreated,
+    };
+    use ox_schema::support::{FinishReason, LocationRef, ModelRef, SessionMetadata};
+
+    use super::*;
+    use crate::agent;
+    use crate::contract::{AdmissionGate, Closing, ExecutionAdmission};
+    use crate::jobs::Jobs;
+
+    struct StubSpawner {
+        admit: bool,
+        never_idles: bool,
+        cancel_on_idle: Option<CancellationToken>,
+        dispatches: AtomicUsize,
+        interrupts: AtomicUsize,
+        tail: Vec<Message>,
+    }
+
+    impl StubSpawner {
+        fn new(admit: bool, tail: Vec<Message>) -> Arc<Self> {
+            Arc::new(Self {
+                admit,
+                never_idles: false,
+                cancel_on_idle: None,
+                dispatches: AtomicUsize::new(0),
+                interrupts: AtomicUsize::new(0),
+                tail,
+            })
+        }
+
+        fn never_idles(admit: bool, cancel_on_idle: CancellationToken) -> Arc<Self> {
+            Arc::new(Self {
+                admit,
+                never_idles: true,
+                cancel_on_idle: Some(cancel_on_idle),
+                dispatches: AtomicUsize::new(0),
+                interrupts: AtomicUsize::new(0),
+                tail: settled_review("APPROVED"),
+            })
+        }
+    }
+
+    impl SubagentSpawner for StubSpawner {
+        fn try_admit(&self) -> Result<ExecutionAdmission, Closing> {
+            if self.admit {
+                AdmissionGate::default().try_admit()
+            } else {
+                Err(Closing)
+            }
+        }
+
+        fn is_closing(&self) -> bool {
+            false
+        }
+
+        fn dispatch<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _inbox_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+            self.dispatches.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn is_active(&self, _session_id: &str) -> bool {
+            false
+        }
+
+        fn wait_idle<'a>(&'a self, _session_id: &'a str) -> WaitIdle<'a> {
+            if self.never_idles {
+                if let Some(token) = &self.cancel_on_idle {
+                    token.cancel();
+                }
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(async {})
+            }
+        }
+
+        fn interrupt(&self, _session_id: &str) -> bool {
+            self.interrupts.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+
+        fn settled_tail<'a>(&'a self, _session_id: &'a str) -> SettledTail<'a> {
+            let tail = self.tail.clone();
+            Box::pin(async move { Ok(tail) })
+        }
+
+        fn resolve_model(&self, model: &ModelRef) -> Result<ModelRef, String> {
+            Ok(model.clone())
+        }
+    }
+
+    async fn seed_session(bus: &EventBus, session_id: &str, parent_id: Option<&str>) {
+        bus.publish(SessionEventData::SessionCreated {
+            session_id: session_id.to_owned(),
+            project_id: "proj".to_owned(),
+            location: LocationRef {
+                directory: "/tmp".to_owned(),
+                workspace_id: None,
+            },
+            subpath: None,
+            parent_id: parent_id.map(ToOwned::to_owned),
+            slug: ox_schema::slug::create(),
+            title: None,
+            agent: None,
+            model: None,
+            metadata: Some(SessionMetadata::default()),
+            permissions: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        })
+        .await
+        .expect("seed session");
+    }
+
+    async fn child_count(db: &ox_db::Db, parent_id: &str) -> usize {
+        let conn = db.acquire().await.expect("database connection");
+        let mut stmt = conn
+            .prepare("SELECT COUNT(*) FROM session_v2 WHERE parent_id = ?1")
+            .await
+            .expect("count statement");
+        let row = ox_db::optional(&mut stmt, (parent_id,))
+            .await
+            .expect("count query")
+            .expect("COUNT always returns a row");
+        row.get::<i64>(0).expect("count value") as usize
+    }
+
+    fn review_agent() -> &'static Agent {
+        agent::get(agent::REVIEW_AGENT).expect("review agent exists")
+    }
+
+    fn settled_review(text: &str) -> Vec<Message> {
+        vec![
+            Message::Assistant(Box::new(AssistantMessage {
+                id: "msg_review".to_owned(),
+                metadata: None,
+                time: AssistantTime {
+                    created: 1,
+                    streamed: None,
+                    completed: Some(2),
+                },
+                agent: agent::REVIEW_AGENT.to_owned(),
+                model: ModelRef {
+                    id: "review-model".to_owned(),
+                    provider_id: "provider".to_owned(),
+                    variant: None,
+                },
+                content: vec![AssistantContent::Text {
+                    text: text.to_owned(),
+                    state: None,
+                }],
+                snapshot: None,
+                finish: Some(FinishReason::Stop),
+                raw_finish: None,
+                provider_state: None,
+                cost: None,
+                tokens: None,
+                error: None,
+                retry: None,
+            })),
+            Message::Idle {
+                id: "msg_idle".to_owned(),
+                metadata: None,
+                time: TimeCreated { created: 3 },
+                outcome: IdleOutcome::Succeeded,
+                error: None,
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn run_child_without_spawner_rejects_without_a_session() {
+        let db = ox_db::Db::open_in_memory().await.expect("in-memory db");
+        let bus = EventBus::new(db.clone());
+        seed_session(&bus, "ses_root", None).await;
+        let handle = SubagentHandle::new(db.clone(), bus, 1, Arc::new(Jobs::default()));
+
+        let error = handle
+            .run_child(
+                "ses_root",
+                review_agent(),
+                "review",
+                "brief",
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("no runner attached");
+
+        assert!(error.contains("runner"), "{error}");
+        assert_eq!(child_count(&db, "ses_root").await, 0);
+    }
+
+    #[tokio::test]
+    async fn run_child_without_a_slot_rejects_immediately() {
+        let db = ox_db::Db::open_in_memory().await.expect("in-memory db");
+        let bus = EventBus::new(db.clone());
+        seed_session(&bus, "ses_root", None).await;
+        let handle = SubagentHandle::new(db.clone(), bus.clone(), 1, Arc::new(Jobs::default()));
+        let spawner = StubSpawner::new(true, settled_review("APPROVED"));
+        let attached: Arc<dyn SubagentSpawner> = spawner.clone();
+        handle.attach(attached);
+        let _permit = try_slot(&handle.slots, &CancellationToken::new()).expect("the only slot");
+
+        let error = handle
+            .run_child(
+                "ses_root",
+                review_agent(),
+                "review",
+                "brief",
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("no slot available");
+
+        assert!(error.contains("Capacity"), "{error}");
+        assert_eq!(spawner.dispatches.load(Ordering::Relaxed), 0);
+        assert_eq!(child_count(&db, "ses_root").await, 0);
+    }
+
+    #[tokio::test]
+    async fn run_child_with_closed_admission_rejects_without_a_session() {
+        let db = ox_db::Db::open_in_memory().await.expect("in-memory db");
+        let bus = EventBus::new(db.clone());
+        seed_session(&bus, "ses_root", None).await;
+        let handle = SubagentHandle::new(db.clone(), bus.clone(), 1, Arc::new(Jobs::default()));
+        let spawner = StubSpawner::new(false, settled_review("APPROVED"));
+        let attached: Arc<dyn SubagentSpawner> = spawner.clone();
+        handle.attach(attached);
+
+        let error = handle
+            .run_child(
+                "ses_root",
+                review_agent(),
+                "review",
+                "brief",
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("admission closed");
+
+        assert!(error.contains("admission"), "{error}");
+        assert_eq!(spawner.dispatches.load(Ordering::Relaxed), 0);
+        assert_eq!(child_count(&db, "ses_root").await, 0);
+    }
+
+    #[tokio::test]
+    async fn run_child_reviews_a_subagent_parent() {
+        let db = ox_db::Db::open_in_memory().await.expect("in-memory db");
+        let bus = EventBus::new(db.clone());
+        seed_session(&bus, "ses_root", None).await;
+        seed_session(&bus, "ses_child", Some("ses_root")).await;
+        let handle = SubagentHandle::new(db.clone(), bus.clone(), 1, Arc::new(Jobs::default()));
+        let verdict = "APPROVED\nPASS: criterion one";
+        let spawner = StubSpawner::new(true, settled_review(verdict));
+        let attached: Arc<dyn SubagentSpawner> = spawner.clone();
+        handle.attach(attached);
+
+        let text = handle
+            .run_child(
+                "ses_child",
+                review_agent(),
+                "review",
+                "brief",
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("a subagent's stop is reviewable");
+
+        assert_eq!(text, verdict);
+        assert_eq!(spawner.dispatches.load(Ordering::Relaxed), 1);
+        assert_eq!(child_count(&db, "ses_child").await, 1);
+    }
+
+    #[tokio::test]
+    async fn run_child_returns_the_whole_settled_text() {
+        let db = ox_db::Db::open_in_memory().await.expect("in-memory db");
+        let bus = EventBus::new(db.clone());
+        seed_session(&bus, "ses_root", None).await;
+        let mut events = bus.subscribe();
+        let handle = SubagentHandle::new(db.clone(), bus, 1, Arc::new(Jobs::default()));
+        let verdict = "APPROVED\nPASS: criterion one\nPASS: criterion two";
+        let spawner = StubSpawner::new(true, settled_review(verdict));
+        let attached: Arc<dyn SubagentSpawner> = spawner.clone();
+        handle.attach(attached);
+
+        let text = handle
+            .run_child(
+                "ses_root",
+                review_agent(),
+                "independent review",
+                "review the diff",
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("settled review");
+
+        assert_eq!(text, verdict);
+        assert_eq!(spawner.dispatches.load(Ordering::Relaxed), 1);
+        assert_eq!(child_count(&db, "ses_root").await, 1);
+        let mut saw_prompt = false;
+        while let Ok(event) = events.try_recv() {
+            if let SessionEventData::InboxEnqueued {
+                session_id, item, ..
+            } = event.parse_typed().data
+                && session_id != "ses_root"
+                && let ox_schema::inbox::Item::User { payload, .. } = item
+            {
+                assert_eq!(
+                    payload.prompt.text,
+                    format!("{SPAWN_PREFIX}review the diff")
+                );
+                saw_prompt = true;
+            }
+        }
+        assert!(
+            saw_prompt,
+            "child prompt was enqueued with the spawn contract"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_child_interrupts_the_child_on_cancellation() {
+        let db = ox_db::Db::open_in_memory().await.expect("in-memory db");
+        let bus = EventBus::new(db.clone());
+        seed_session(&bus, "ses_root", None).await;
+        let handle = SubagentHandle::new(db.clone(), bus, 1, Arc::new(Jobs::default()));
+        let cancellation = CancellationToken::new();
+        let spawner = StubSpawner::never_idles(true, cancellation.clone());
+        let attached: Arc<dyn SubagentSpawner> = spawner.clone();
+        handle.attach(attached);
+
+        let error = handle
+            .run_child("ses_root", review_agent(), "review", "brief", &cancellation)
+            .await
+            .expect_err("cancelled child");
+
+        assert!(error.contains("cancellation"), "{error}");
+        assert_eq!(spawner.interrupts.load(Ordering::Relaxed), 1);
+    }
 }

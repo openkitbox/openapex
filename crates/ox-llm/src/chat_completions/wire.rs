@@ -137,16 +137,7 @@ impl Serialize for ChatRequest {
         state.serialize_field("messages", &self.messages)?;
         if !self.tools.is_empty() {
             state.serialize_field("tools", self.tools.as_slice())?;
-            // The Muse endpoints reject every value but `auto`; the tools array
-            // stays (dropping it would break the cache prefix and pairing), so
-            // the only change is the legal spelling. See
-            // [`crate::model_family::is_muse_model_id`].
-            let tool_choice = if crate::model_family::is_muse_model_id(&self.model) {
-                ToolChoice::Auto
-            } else {
-                self.tool_choice
-            };
-            state.serialize_field("tool_choice", &tool_choice)?;
+            state.serialize_field("tool_choice", &self.tool_choice)?;
         }
         if let Some(temperature) = &self.temperature {
             state.serialize_field("temperature", temperature)?;

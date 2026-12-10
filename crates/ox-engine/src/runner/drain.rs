@@ -47,14 +47,15 @@ use ox_schema::message::{CompactionReason, Message};
 use ox_schema::permission::Rule;
 use ox_schema::support::{FinishReason, ModelRef, SessionError};
 use ox_tools::agent::Agent;
+use ox_tools::agent::{REVIEW_AGENT, RUST_EXPERT_AGENT};
 use ox_tools::execute;
 
 use super::ToolRegistry;
 use super::compaction;
+use super::completion_gate;
+use super::critic;
 use super::empty_input::{EmptyInputGuard, EmptyInputVerdict};
 use super::loop_guard::{LoopGuard, Verdict};
-use super::muse;
-use super::muse::RequestScope;
 use super::output_budget::ToolView;
 use super::resolve_selection;
 use super::step::usage::CacheLedger;
@@ -209,26 +210,11 @@ impl DrainCtx {
         )
     }
 
-    /// Render the fixed layer once for `model`, the model this request goes to;
-    /// both budgeting and request assembly use it.
-    ///
-    /// This is the single owner of the Muse-family enforcement paragraph and of
-    /// the blank line separating it from the layer above: `prompt` renders a
-    /// layer and knows no model, while this context knows the request. `model`
-    /// must be the model the request is actually sent to — a layer measured for
-    /// one model and sent to another would either order tool calls a hidden
-    /// completion cannot make or omit guidance the live turn needs. `scope`
-    /// decides that: only a [`RequestScope::LiveTurn`] can execute a tool call.
-    pub(crate) fn system_static(&self, model: &ModelRef, scope: RequestScope) -> Arc<str> {
+    /// The fixed layer shared by budgeting and request assembly. Built once
+    /// per request from this context's agent and tool guidances.
+    pub(crate) fn system_static(&self) -> Arc<str> {
         let guidance: Vec<(&str, Option<&'static str>)> = self.tools.guidances().collect();
-        let mut layer = crate::prompt::system_static(&guidance, self.agent);
-        if muse::enforces_tool_use(scope, &model.id, !self.tools.is_empty()) {
-            let end = layer.trim_end_matches('\n').len();
-            layer.truncate(end);
-            layer.push_str("\n\n");
-            layer.push_str(muse::tool_enforcement());
-        }
-        Arc::from(layer)
+        Arc::from(crate::prompt::system_static(&guidance, self.agent))
     }
 
     /// Observe this step's instruction sources (`prompt::gather`) off the
@@ -526,15 +512,11 @@ fn overflow_failure_message(outcome: compaction::BudgetFold, error: &str) -> Str
 /// synthetic user prompt, giving up after three consecutive truncations
 /// (upstream `Outcome.OutputLimit`).
 ///
-/// A Muse-family step that stops naturally without calling a tool is not
-/// always finished: when it left a structural sign of unfinished work (open
-/// or unverified todo items, or no visible text after real tool work) the turn is
-/// re-entered, twice at most, with the continuation prompt and — only on models
-/// whose endpoint accepts a `tool_choice` other than `auto` — a forced tool
-/// call (`muse::stop_verdict`, `muse::accepts_tool_choice_override`). A Muse
-/// endpoint rejects every other `tool_choice`, so there the prompt text and the
-/// bounded continuation count are the whole enforcement. Any other natural
-/// stop ends the turn as before.
+/// A natural stop is accepted only after an independent reviewer has approved
+/// it. A negative or unverifiable verdict is steered back into this turn for
+/// rework, at most [`completion_gate::MAX_CRITIC_ROUNDS`] times; a stop that
+/// exhausts that budget without approval fails the turn explicitly. Reviewer
+/// agents, final steps and cancellation never start another review.
 ///
 /// The turn is bounded: after `[turn] max_steps` steps, or when the repeated
 /// tool-call detector asks for a wrap-up, the next step is a tool-less final
@@ -587,17 +569,8 @@ async fn run_turn(
     let mut wrap_up = false;
     // A turn-local breaker for steps whose tool calls carried no arguments.
     let mut empty_input_breaker = EmptyInputGuard::new();
-    // Consecutive stall continuations the Muse rule has spent, and whether an
-    // earlier step of this turn already executed tool work. Both are turn-local.
-    // The count is consecutive, not whole-turn: a step that settles tool work
-    // and continues the turn resets it, so a long turn making real progress
-    // keeps its chances while a model that only ever announces still spends
-    // them and stops (see `muse::MAX_CONTINUATIONS`).
-    // Muse cannot be forced at all — its endpoint rejects every `tool_choice`
-    // but `auto` — so steering is the prompt text plus this bounded count; the
-    // two facts below only decide when that steering is worth spending.
-    let mut continuations: u32 = 0;
-    let mut turn_did_work = false;
+    // Independent reviews spent by this turn; the completion gate caps it.
+    let mut critic_rounds: u32 = 0;
     loop {
         if token.is_cancelled() {
             return Ok(TurnOutcome::Interrupted);
@@ -637,16 +610,12 @@ async fn run_turn(
                 }
                 if final_step {
                     // The final step is the last of the turn whatever it
-                    // finished with: its tool calls were rejected, and a
-                    // length truncation is not continued. Skip the todo
-                    // reminder too: it enqueues a steer that would open a
-                    // fresh turn with the step count reset, bypassing the cap.
+                    // finished with: its tool calls were rejected, a length
+                    // truncation is not continued, and a review could not be
+                    // executed afterwards.
                     return Ok(TurnOutcome::Ended);
                 }
                 if !calls.is_empty() {
-                    // The turn has executed tool work, which the stall rule
-                    // needs even when this step ends on a plain stop.
-                    turn_did_work = true;
                     match guard.observe(&calls) {
                         Verdict::Ok => {}
                         Verdict::Warn => {
@@ -663,11 +632,6 @@ async fn run_turn(
                     }
                 }
                 if finish == FinishReason::ToolCalls {
-                    // Real progress was just made and the turn continues:
-                    // the stall budget counts consecutive stalls, so reset
-                    // it here. A model that keeps calling tools keeps its
-                    // chances; one that only ever announces spends them.
-                    continuations = 0;
                     // The step settled its tool parts (success/failed rows);
                     // steer items that arrived mid-turn join before the
                     // continuation step (upstream step boundary: steer-only).
@@ -675,63 +639,67 @@ async fn run_turn(
                     continue;
                 }
                 if finish != FinishReason::Length {
-                    // A Muse-family step can stop while work it declared is
-                    // still open. The rule is pure; this loop only supplies the
-                    // facts and spends the budget. What the branch guarantees
-                    // is that ONE stall gets a continuation instead of the todo
-                    // reminder; a run of consecutive stalls that spends the
-                    // whole continuation budget falls through to the reminder
-                    // on the next stall, because by then there is no
-                    // continuation left to offer until real tool progress
-                    // resets the budget. A
-                    // continuation can also only do the work it promises when
-                    // the next step may still call tools: when that step is
-                    // already the final one the cycle is spent and no call is
-                    // executed, so a continuation there would burn one of the
-                    // budget and publish a prompt that cannot be honoured.
                     // `steps` was incremented for the step that just ran, so
                     // this is exactly the argument the next iteration hands
                     // `is_final_step`.
                     let next_step_is_final =
                         is_final_step(steps, ctx.config.turn.max_steps, wrap_up);
-                    if !next_step_is_final
-                        && stop_verdict_for(
-                            ctx,
-                            &params.model.id,
-                            finish,
-                            turn_did_work,
-                            continuations,
-                        )
-                        .await?
-                            == muse::Verdict::Continue
-                    {
-                        continuations += 1;
-                        ctx.bus
-                            .publish(SessionEventData::SessionSynthetic {
-                                session_id: ctx.session_id.clone(),
-                                text: CONTINUE_STALLED_MUSE_TURN.to_owned(),
-                                description: None,
-                                metadata: None,
-                            })
-                            .await?;
-                        // Same boundary as the tool-call continuation above: a
-                        // steer that arrived while the stalled step ran joins
-                        // this turn instead of waiting for the next one.
-                        deliver_pending_steers(ctx, token, &model).await?;
-                        continue;
+                    let reviewer_agent = agent == REVIEW_AGENT || agent == RUST_EXPERT_AGENT;
+                    match completion_gate::stop_decision(completion_gate::Facts {
+                        finish,
+                        reviewer_agent,
+                        final_step,
+                        cancelled: token.is_cancelled(),
+                        next_step_is_final,
+                        rounds: critic_rounds,
+                    }) {
+                        completion_gate::StopDecision::Review => {
+                            let steer = match critic::review(ctx, token, critic_rounds).await {
+                                Ok(critic::CriticOutcome::Done) => return Ok(TurnOutcome::Ended),
+                                Ok(critic::CriticOutcome::NotDone(findings)) => {
+                                    let mut text = crate::prompt::CRITIC_REWORK_STEER.to_owned();
+                                    for finding in &findings {
+                                        text.push('\n');
+                                        text.push_str(finding);
+                                    }
+                                    text
+                                }
+                                Ok(critic::CriticOutcome::Unavailable(reason)) => {
+                                    format!("{} {reason}", crate::prompt::CRITIC_UNVERIFIED)
+                                }
+                                Err(error) => {
+                                    tracing::warn!(session = %ctx.session_id, %error, "completion review failed");
+                                    format!("{} {error}", crate::prompt::CRITIC_UNVERIFIED)
+                                }
+                            };
+                            ctx.bus
+                                .publish(SessionEventData::SessionSynthetic {
+                                    session_id: ctx.session_id.clone(),
+                                    text: steer,
+                                    description: None,
+                                    metadata: None,
+                                })
+                                .await?;
+                            // Same boundary as the tool-call continuation above: a
+                            // steer that arrived while the review ran joins this
+                            // turn instead of waiting for the next one.
+                            deliver_pending_steers(ctx, token, &model).await?;
+                            critic_rounds += 1;
+                            continue;
+                        }
+                        completion_gate::StopDecision::Unverified => {
+                            return Ok(TurnOutcome::Failed(SessionError {
+                                kind: "completion-unverified".to_owned(),
+                                message: format!(
+                                    "The turn stopped again after {} independent review rounds without an approvable verdict, so completion could not be independently verified.",
+                                    completion_gate::MAX_CRITIC_ROUNDS
+                                ),
+                                status: None,
+                                response: None,
+                            }));
+                        }
+                        completion_gate::StopDecision::End => return Ok(TurnOutcome::Ended),
                     }
-                    // A natural stop with open todo work gets one reminder; the
-                    // item is enqueued as a steer, so the drain loop picks it up
-                    // on its next scan (upstream `checkCompletion` →
-                    // `scheduleAgentContinue`).
-                    if !token.is_cancelled()
-                        && !ctx.tasks.gate.is_closed()
-                        && !ctx.tools.owes_wakeup(&ctx.session_id)
-                    {
-                        super::todo_reminder::on_turn_ended(&ctx.db, &ctx.bus, &ctx.session_id)
-                            .await;
-                    }
-                    return Ok(TurnOutcome::Ended);
                 }
                 // Upstream Outcome.OutputLimit (llm.ts): a tool-call length
                 // truncation continues without a prompt (`needsContinuation`).
@@ -810,57 +778,6 @@ fn is_final_step(steps_done: u32, max_steps: u32, wrap_up: bool) -> bool {
     wrap_up || (max_steps != 0 && steps_done >= max_steps)
 }
 
-/// The structural stop verdict for one natural stop. The cheap gates decide
-/// `Stop` immediately — a non-Muse family, no tools, or a finish other than
-/// `Stop` — so those stops read nothing and cost what any other stop costs.
-///
-/// The gates are deliberately only a *reading* discipline, never the verdict:
-/// the continuation budget is NOT among them, because exhaustion must yield
-/// `Remind` (the reminder exit below), not a silent `Stop`. Once the gates
-/// pass, the facts are read — the todo view, the wake obligation, and whether
-/// the tail assistant row carries any visible text — and
-/// [`muse::stop_verdict`] arbitrates the budget itself.
-///
-/// A failed read degrades to the empty view / no visible text rather than an
-/// error: this is a completed turn, and a detector that cannot read its
-/// evidence must not turn it into a failed one. The reminder path degrades
-/// the same way (`todo_reminder::on_turn_ended`).
-async fn stop_verdict_for(
-    ctx: &DrainCtx,
-    model_id: &str,
-    finish: FinishReason,
-    turn_did_work: bool,
-    continuations: u32,
-) -> Result<muse::Verdict> {
-    if !muse::is_muse_family(model_id) || ctx.tools.is_empty() || finish != FinishReason::Stop {
-        return Ok(muse::Verdict::Stop);
-    }
-    let view = match super::todo_reminder::todo_view(&ctx.db, &ctx.session_id).await {
-        Ok(view) => view,
-        Err(error) => {
-            tracing::debug!(session = %ctx.session_id, %error, "stop check: todo view read failed");
-            super::todo_reminder::TodoView {
-                open: 0,
-                unverified: 0,
-                awaiting_user: false,
-                has_visible_text: false,
-            }
-        }
-    };
-    let work = muse::OpenWork {
-        open_todo: view.open,
-        verification_pending: view.unverified,
-        pending_wakeup: ctx.tools.owes_wakeup(&ctx.session_id),
-        has_visible_text: view.has_visible_text,
-        turn_did_work,
-        muse: true,
-        tools_available: true,
-        finish,
-        continuations,
-    };
-    Ok(muse::stop_verdict(work))
-}
-
 /// Reminder injected when the detector first sees a call repeated.
 fn repeat_reminder_text() -> &'static str {
     "<system-reminder>\nYou have issued the same tool call with identical arguments several times in this turn. Repeating it is unlikely to change the result. Try a different approach, or report what is blocking you.\n</system-reminder>"
@@ -882,16 +799,6 @@ fn empty_input_turn_error(model: &str) -> SessionError {
 
 /// Upstream `CONTINUE_AFTER_OUTPUT_LIMIT` (llm.ts).
 const CONTINUE_AFTER_OUTPUT_LIMIT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
-/// Sent when a Muse-family step ended the turn without doing the work it had
-/// open. It names the observed failure and forbids another stop.
-///
-/// The wording is deliberately about the *turn* rather than about this step's
-/// calls: a step can settle a tool call and still report `stop` (the provider,
-/// not the protocol, decides), and then "you ended without calling a tool"
-/// would be false. It also promises no enforcement, because none is available
-/// — the Muse endpoint rejects every `tool_choice` other than `auto`, so on the
-/// only models this constant serves, this text is the steering.
-const CONTINUE_STALLED_MUSE_TURN: &str = "Your last response ended the turn before the work it had open was finished. Do not describe what you will do next: call the tools and do the work now. If a step remains, execute it in this turn.";
 /// Upstream exhausts the length-continuation streak on the third truncated
 /// response (two continuations).
 const OUTPUT_LIMIT_STRIKES: usize = 3;

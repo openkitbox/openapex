@@ -29,7 +29,6 @@ use super::Inner;
 
 use super::drain::DrainCtx;
 use super::instructions;
-use super::muse::RequestScope;
 
 /// The owned result of one transient session generation request.
 #[derive(Debug, PartialEq)]
@@ -87,7 +86,7 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
         .await,
     };
 
-    let system_static = ctx.system_static(&model, RequestScope::Hidden);
+    let system_static = ctx.system_static();
     let observed = ctx.observe_sources().await?;
     let budget = ctx.budget_for(&model, system_static.len());
     let (head_m0, head_m1, rows) = ctx.preview_context(budget, &model).await?;

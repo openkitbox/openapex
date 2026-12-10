@@ -29,6 +29,8 @@ pub use services::{Live, ServiceSet, Services};
 pub use step::usage::SessionCache;
 
 pub mod compaction;
+pub(crate) mod completion_gate;
+pub(crate) mod critic;
 pub mod drain;
 mod empty_input;
 mod fold_input;
@@ -37,7 +39,6 @@ mod historian_trigger;
 pub(crate) mod instructions;
 mod loop_guard;
 pub(crate) mod model_roles;
-pub(crate) mod muse;
 mod output_budget;
 pub(crate) mod permissions;
 pub(crate) mod provider_error;
@@ -48,12 +49,7 @@ mod services;
 pub mod step;
 mod tasks;
 pub mod title;
-pub(crate) mod todo_reminder;
-pub(crate) mod todo_verification;
 
-/// Reset the todo reminder budget after the todo tool mutates a list. Kept as a
-/// thin wrapper here so the tool does not depend on the reminder module's
-/// internals; failures never surface (a stalled budget is a lost reminder, not
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 

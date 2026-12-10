@@ -16,8 +16,6 @@ use ox_schema::message::Message;
 
 use super::super::drain::DrainCtx;
 use super::super::instructions;
-use super::super::muse;
-use super::super::muse::RequestScope;
 use super::super::output_budget::{
     ToolView, bound_aggregate_shell_notices, bound_aggregate_tool_outputs,
 };
@@ -56,16 +54,7 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
     // The magic-context head replaces everything it covers: the pass mints
     // the frozen bytes and reports the ordinal floor, so the transcript
     // starts after the covered range.
-    // A final step runs with tools off (`apply_final_step`), and its prompt
-    // says so, so the Muse enforcement paragraph must not ride it: the two
-    // instructions would contradict each other. `Hidden` already means
-    // "nothing executes a tool call for this request".
-    let scope = if params.final_step {
-        RequestScope::Hidden
-    } else {
-        RequestScope::LiveTurn
-    };
-    let system_static = ctx.system_static(params.model, scope);
+    let system_static = ctx.system_static();
     let observed = ctx.observe_sources().await?;
     {
         let mut baselines = super::super::lock(&ctx.instruction_baselines);
@@ -225,28 +214,13 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
     // the two static layers are handed over by move / `Arc<str>` clone, so a
     // step that fires no fold pays no copy of the prefix it just rendered.
     //
-    // The exception: a Muse-family step's live layer carries the enforcement
-    // paragraph and the fold must not. The fold is a hidden one-shot
-    // completion, `crate::completion` rejects any tool call it makes, so the
-    // paragraph would order it into a branch that fails. Rendering a second
-    // layer for that case costs one cache miss on the fold; the live request
-    // keeps its own bytes, and every other model reuses the live `Arc`
-    // unchanged because no scope ever gives it the paragraph.
-    let fold_system_static = if params.final_step || !muse::is_muse_family(&params.model.id) {
-        // Nothing to change: a final step already rendered the hidden scope,
-        // and a non-Muse model never gets the paragraph in any scope — so the
-        // bytes are the same, and the live `Arc` stays shared.
-        Arc::clone(&system_static)
-    } else {
-        ctx.system_static(params.model, RequestScope::Hidden)
-    };
     super::super::historian_trigger::mctx_historian(
         ctx,
         budget,
         floor,
         params.model.variant.clone(),
         super::super::historian_trigger::PrefixContext {
-            system_static: fold_system_static,
+            system_static: Arc::clone(&system_static),
             instructions: Arc::clone(&instructions_initial),
             head_m0,
             head_m1,
@@ -283,7 +257,7 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
     // chat turn; no selection leaves the field off the wire.
     request.apply_reasoning_effort(params.model.variant.as_deref());
     if params.final_step {
-        apply_final_step(&mut request, &params.model.id);
+        apply_final_step(&mut request);
         layers.final_step = MAX_STEPS_PROMPT.len();
     }
     let _bill =
@@ -383,16 +357,8 @@ fn responses_state_mode(ctx: &DrainCtx, params: &StepParams) -> Result<Responses
 /// [`MAX_STEPS_PROMPT`] as an assistant message. Runs after
 /// `ChatRequest::new` (which pairs tool results), so the appended text-only
 /// message cannot disturb pairing.
-///
-/// `model_id` gates the `tool_choice` override: an endpoint that rejects every
-/// value but `auto` (Muse) keeps the default instead. The appended
-/// [`MAX_STEPS_PROMPT`] still tells that model tools are off, and a call it
-/// makes anyway settles as a failed part without executing
-/// (`tools_disabled_error`), so the turn is still the last one.
-fn apply_final_step(request: &mut ChatRequest, model_id: &str) {
-    if muse::accepts_tool_choice_override(model_id) {
-        request.tool_choice = ToolChoice::None;
-    }
+fn apply_final_step(request: &mut ChatRequest) {
+    request.tool_choice = ToolChoice::None;
     request.messages.push(ChatMessage::Assistant {
         content: Some(MAX_STEPS_PROMPT.to_owned()),
         tool_calls: None,

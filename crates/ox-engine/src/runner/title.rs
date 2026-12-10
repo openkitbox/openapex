@@ -250,7 +250,10 @@ fn push_line(out: &mut String, line: &str) {
 /// The earliest user message in the session (`SessionHistory.firstUserMessage`).
 /// The row's `data` column omits `id`/`type` (they live in their own
 /// columns), so both are reattached before decoding.
-async fn first_user_message(db: &Db, session_id: &str) -> Result<Option<(String, String)>> {
+pub(crate) async fn first_user_message(
+    db: &Db,
+    session_id: &str,
+) -> Result<Option<(String, String)>> {
     let conn = db.acquire().await?;
     let mut stmt = conn
         .prepare(

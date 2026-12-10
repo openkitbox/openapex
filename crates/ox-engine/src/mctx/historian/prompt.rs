@@ -3,7 +3,6 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use crate::mctx::memory::{self, MemoryRow};
-use crate::runner::muse;
 use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest, ToolChoice, ToolDef};
 use ox_schema::message::Message;
 
@@ -711,10 +710,7 @@ pub fn build_prefixed_instruction(
 /// all. `tool_choice` is forced to `None` (a separate body field, so the prompt
 /// prefix is untouched) because nothing here executes a call: without it a fold
 /// could answer with a tool call, which [`crate::completion::collect_text`] rejects, burning
-/// every attempt. Models whose endpoint rejects any other value (Muse) keep the
-/// default `auto` instead: the instruction text is then the only steering, and
-/// a call such a model makes anyway is rejected by the completion, never
-/// executed — the endpoint leaves no value that would forbid it.
+/// every attempt.
 ///
 /// The constructor's tool-result pairing stays inside the prefix too: a settled
 /// tool result is rendered from the assistant row that called it
@@ -743,15 +739,7 @@ pub fn prefixed_request(input: PrefixRequest<'_>) -> ChatRequest {
     });
     let mut request = ChatRequest::new(input.model.id.clone(), messages);
     request.tools = Arc::clone(input.tools);
-    // Forced only where the endpoint accepts it. The Muse endpoint rejects
-    // every `tool_choice` but `auto` with `invalid_request_error`, so there
-    // the fold keeps the default and relies on its own instruction text; a
-    // call it makes anyway is rejected by the completion rather than executed,
-    // because nothing on this path runs one. There is no third option: the
-    // endpoint refuses the value that would forbid the call outright.
-    if muse::accepts_tool_choice_override(&input.model.id) {
-        request.tool_choice = ToolChoice::None;
-    }
+    request.tool_choice = ToolChoice::None;
     request.apply_reasoning_effort(input.reasoning_effort);
     request
 }

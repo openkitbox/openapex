@@ -95,10 +95,10 @@ pub const APEX_ID: &str = "apex";
 /// The review agent (`subagent` with `agent: "review"`): it judges work it did
 /// not do and reports a verdict. See [`REVIEW_TOOLS`] for its toolset and the
 /// named gap in it.
-pub(crate) const REVIEW_AGENT: &str = "review";
+pub const REVIEW_AGENT: &str = "review";
 /// The strict Rust code-review agent (`subagent` with `agent: "rust-expert"`):
 /// it applies a Rust-specific review lens with the same read-only toolset.
-pub(crate) const RUST_EXPERT_AGENT: &str = "rust-expert";
+pub const RUST_EXPERT_AGENT: &str = "rust-expert";
 /// The design agent (`subagent` with `agent: "designer"`): it gives product,
 /// interaction, visual and graphic design direction and review without writing code.
 pub(crate) const DESIGNER_AGENT: &str = "designer";

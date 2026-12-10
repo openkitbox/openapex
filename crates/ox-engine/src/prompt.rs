@@ -155,6 +155,30 @@ const REVIEW_SYSTEM_PREFIX: &str = concat!(
 const REVIEW_SYSTEM_FOOTER: &str =
     "\nYour final message is the only thing the caller sees: keep it near 15 lines.\n";
 
+/// Criteria quoted in a completion-review dispatch. The `review` system layer
+/// requires criterion lines in the dispatch itself, so each line states an
+/// observable condition the reviewer can check with its read-only tools.
+pub(crate) const COMPLETION_REVIEW_CRITERIA: &str = concat!(
+    "- The user's task is complete in the workspace: every requested change is present and the workspace is left in a working state.\n",
+    "- The work was independently verified by the reviewer: read the relevant files and run the available checks yourself, reporting the commands and results you observed.\n",
+    "- Any part you could not verify is reported explicitly as UNVERIFIED rather than treated as complete.\n",
+);
+
+/// Synthetic steer sent back into the same turn when the reviewer finds work
+/// left to do. It asks for action now, not another announcement of intent.
+pub(crate) const CRITIC_REWORK_STEER: &str = concat!(
+    "The independent reviewer did not approve this stop. ",
+    "In this turn, address every numbered finding and re-run the checks that were missing or failed; ",
+    "do not claim completion until the work is actually done."
+);
+
+/// Text for a review that failed or was unavailable, before the caller appends
+/// the concrete reason. Fail closed: no verdict means no accepted stop.
+pub(crate) const CRITIC_UNVERIFIED: &str = concat!(
+    "Completion could not be independently verified: the reviewer did not return an approvable verdict. ",
+    "Do not treat this stop as finished."
+);
+
 /// Rust-only additions to the shared reviewer contract. `Review` and
 /// `RustExpert` render the same prefix, [`ENGINEERING_RULES`], and footer; this
 /// lens only adds language-specific instructions, so the verdict format has a

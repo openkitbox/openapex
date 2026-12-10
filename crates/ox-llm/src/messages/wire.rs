@@ -297,17 +297,6 @@ pub enum WireToolChoice {
     Any,
 }
 
-/// Whether `model`'s endpoint rejects every `tool_choice` other than `"auto"`.
-///
-/// Muse (Meta) answers `"none"` and `"any"` with `invalid_request_error`
-/// (`only "auto" is supported for tool_choice`), so emitting one loses the
-/// whole request. [`crate::model_family::is_muse_model_id`] is the one place
-/// that knows which model ids those are; this is the wire-side enforcement of
-/// it, so a body built by any caller still carries a legal value.
-fn rejects_tool_choice_override(model: &str) -> bool {
-    crate::model_family::is_muse_model_id(model)
-}
-
 /// The `thinking` request field.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -528,12 +517,6 @@ pub fn build_request(
         .collect();
     let tool_choice = if tools.is_empty() {
         None
-    } else if rejects_tool_choice_override(&request.model) {
-        // The endpoint accepts no steering value at all, so the only legal
-        // spelling is `auto` (see [`rejects_tool_choice_override`]). The tools
-        // array stays: dropping it would break the cache prefix and pairing,
-        // and the model can still decline on its own.
-        Some(WireToolChoice::Auto)
     } else {
         Some(match request.tool_choice {
             ToolChoice::Auto => WireToolChoice::Auto,
