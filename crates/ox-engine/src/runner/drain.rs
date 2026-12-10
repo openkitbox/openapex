@@ -155,6 +155,10 @@ pub(crate) struct DrainCtx {
     /// The flag stays authoritative; this only carries the wake-up.
     pub fold_done: Arc<tokio::sync::Notify>,
     pub(super) tasks: super::tasks::Tasks,
+    /// The session directory's snapshot store, resolved once per busy
+    /// period (`None` outside a git worktree). Steps capture against it and
+    /// the revert orchestration restores through it.
+    pub snapshots: Option<std::sync::Arc<crate::snapshot::SnapshotStore>>,
 }
 
 impl DrainCtx {
@@ -604,6 +608,7 @@ async fn run_turn(
             model: &model,
             final_step,
             tool_view,
+            snapshot_start: None,
         };
         match super::step::run(ctx, token, &mut params).await? {
             super::step::StepOutcome::Completed {

@@ -1158,6 +1158,17 @@ pub fn build_router(state: AppState) -> Router {
                                 )
                                 .push(Router::with_path("prompt").post(session::prompt))
                                 .push(Router::with_path("compact").post(session::compact))
+                                .push(
+                                    Router::with_path("revert")
+                                        .delete(session::revert_clear)
+                                        .push(
+                                            Router::with_path("stage").post(session::revert_stage),
+                                        )
+                                        .push(
+                                            Router::with_path("commit")
+                                                .post(session::revert_commit),
+                                        ),
+                                )
                                 .push(Router::with_path("shell").post(session::shell))
                                 .push(Router::with_path("command").post(session::command))
                                 .push(Router::with_path("generate").post(session::generate))

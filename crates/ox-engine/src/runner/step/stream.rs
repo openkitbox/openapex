@@ -406,6 +406,17 @@ async fn consume_owned(
             .await?,
         ));
     }
+    let (end_snapshot, end_files) = match (ctx.snapshots.as_ref(), params.snapshot_start.as_ref()) {
+        (Some(store), Some(start)) => {
+            let end = store.capture_option(&ctx.directory).await;
+            let files = match &end {
+                Some(end_tree) => store.files(start, end_tree).await.ok(),
+                None => None,
+            };
+            (end, files)
+        }
+        _ => (None, None),
+    };
     ctx.bus
         .publish(SessionEventData::StepEnded {
             session_id: ctx.session_id.clone(),
@@ -421,8 +432,8 @@ async fn consume_owned(
                 request,
                 usage,
             ),
-            snapshot: None,
-            files: None,
+            snapshot: end_snapshot,
+            files: end_files,
         })
         .await?;
     Ok(Attempt::Done(StepOutcome::Completed {

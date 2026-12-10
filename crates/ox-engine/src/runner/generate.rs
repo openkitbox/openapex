@@ -81,6 +81,10 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
             Some(handle) => Arc::clone(&handle.fold_done),
             None => Arc::new(tokio::sync::Notify::new()),
         },
+        snapshots: crate::snapshot::store_for(
+            &super::session_directory(&inner.db, session_id, &inner.directory).await,
+        )
+        .await,
     };
 
     let system_static = ctx.system_static(&model, RequestScope::Hidden);

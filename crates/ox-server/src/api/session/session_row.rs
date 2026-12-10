@@ -36,7 +36,7 @@ pub(super) struct SessionRow {
     title: Option<String>,
     pub(super) metadata: Option<String>,
     pub(super) permission: Option<String>,
-    revert: Option<String>,
+    pub(super) revert: Option<String>,
     idle_outcome: Option<String>,
     time_created: i64,
     pub(super) time_updated: i64,

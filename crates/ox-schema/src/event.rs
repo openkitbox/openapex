@@ -19,8 +19,8 @@
 //!
 //! Scope: the event groups the chat path actually emits (Session lifecycle,
 //! Execution, Inbox, Step, Text, Reasoning, Tool, RetryScheduled, Synthetic,
-//! InstructionsUpdated, MessageContentUpdated, Shell). The Skill event group
-//! and the revert group are NOT ported and fall back to `Unknown`.
+//! InstructionsUpdated, MessageContentUpdated, Shell, Revert). The Skill
+//! event group is NOT ported and falls back to `Unknown`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -162,6 +162,65 @@ pub enum StepFailedFinish {
     ContentFilter,
 }
 
+/// A staged session revert (`Session.Revert`): the message the session is
+/// being rolled back to (`messageID`), the snapshot that preceded it, and
+/// the per-file diffs the revert would undo.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionRevert {
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(rename = "partID", skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<FileDiff>>,
+}
+
+/// One file's entry in a staged revert (`FileDiff.Info`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FileDiff {
+    pub file: String,
+    pub patch: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub status: FileDiffStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more: Option<bool>,
+}
+
+/// `FileDiff.Info` status. Serializes to the upstream literals.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FileDiffStatus {
+    Added,
+    Deleted,
+    Modified,
+}
+
+impl FileDiffStatus {
+    /// The upstream wire literal (`added` / `deleted` / `modified`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileDiffStatus::Added => "added",
+            FileDiffStatus::Deleted => "deleted",
+            FileDiffStatus::Modified => "modified",
+        }
+    }
+}
+
+/// A `git diff --name-status` letter mapped to a wire status.
+impl From<char> for FileDiffStatus {
+    fn from(code: char) -> Self {
+        match code {
+            'A' => FileDiffStatus::Added,
+            'D' => FileDiffStatus::Deleted,
+            _ => FileDiffStatus::Modified,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Typed event data union
 // ---------------------------------------------------------------------------
@@ -171,9 +230,8 @@ pub enum StepFailedFinish {
 /// adapter shape used by [`SessionEventData::from_parts`] /
 /// [`SessionEventData::into_parts`]; it never appears on the wire as-is.
 ///
-/// Unknown event types (including the un-ported groups: skill events
-/// and `session.revert.*`) deserialize losslessly as
-/// [`SessionEventData::Unknown`].
+/// Unknown event types (including the un-ported skill group) deserialize
+/// losslessly as [`SessionEventData::Unknown`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", content = "data")]
 pub enum SessionEventData {
@@ -478,6 +536,25 @@ pub enum SessionEventData {
         files: Option<Vec<String>>,
     },
 
+    // -- Session revert --------------------------------------------------------
+    #[serde(rename = "session.revert.staged")]
+    SessionRevertStaged {
+        #[serde(rename = "sessionID")]
+        session_id: String,
+        revert: SessionRevert,
+    },
+    #[serde(rename = "session.revert.cleared")]
+    SessionRevertCleared {
+        #[serde(rename = "sessionID")]
+        session_id: String,
+    },
+    #[serde(rename = "session.revert.committed")]
+    SessionRevertCommitted {
+        #[serde(rename = "sessionID")]
+        session_id: String,
+        to: String,
+    },
+
     // -- Text -----------------------------------------------------------------
     #[serde(rename = "session.text.started")]
     TextStarted {
@@ -767,6 +844,9 @@ impl SessionEventData {
             SessionEventData::CompactionDelta { .. } => "session.compaction.delta",
             SessionEventData::CompactionEnded { .. } => "session.compaction.ended",
             SessionEventData::CompactionFailed { .. } => "session.compaction.failed",
+            SessionEventData::SessionRevertStaged { .. } => "session.revert.staged",
+            SessionEventData::SessionRevertCleared { .. } => "session.revert.cleared",
+            SessionEventData::SessionRevertCommitted { .. } => "session.revert.committed",
             SessionEventData::Unknown { r#type, .. } => r#type,
         }
     }
@@ -845,7 +925,10 @@ impl SessionEventData {
             | SessionEventData::CompactionStarted { session_id, .. }
             | SessionEventData::CompactionDelta { session_id, .. }
             | SessionEventData::CompactionEnded { session_id, .. }
-            | SessionEventData::CompactionFailed { session_id, .. } => Some(session_id),
+            | SessionEventData::CompactionFailed { session_id, .. }
+            | SessionEventData::SessionRevertStaged { session_id, .. }
+            | SessionEventData::SessionRevertCleared { session_id, .. }
+            | SessionEventData::SessionRevertCommitted { session_id, .. } => Some(session_id),
             SessionEventData::Unknown { .. } => None,
         }
     }
