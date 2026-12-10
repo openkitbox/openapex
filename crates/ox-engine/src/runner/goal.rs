@@ -116,36 +116,62 @@ async fn conversation(db: &ox_db::Db, session_id: &str) -> Result<String> {
                     lines.push(format!("User: {text}"));
                 }
             }
-            Message::Assistant(assistant) => {
-                let text = assistant
-                    .content
-                    .iter()
-                    .filter_map(|part| match part {
-                        AssistantContent::Text { text, .. } => {
-                            let text = text.trim();
-                            (!text.is_empty()).then_some(text)
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if !text.is_empty() {
-                    lines.push(format!("Assistant: {text}"));
-                }
-                // Tool calls are the only record of what actually ran. Keep a
-                // compact status and output tail so the evaluator can weigh a
-                // "tests pass" claim against the command that produced it.
-                for part in &assistant.content {
-                    if let AssistantContent::Tool { name, state, .. } = part {
-                        lines.push(tool_line(name, state));
-                    }
-                }
-            }
+            Message::Assistant(assistant) => lines.extend(assistant_lines(&assistant)),
             _ => {}
         }
     }
     let joined = lines.join("\n\n");
     Ok(tail(&joined, MAX_CONVERSATION_CHARS))
+}
+
+/// The evaluator lines for one assistant step. A step with visible text reads
+/// as `Assistant: <text>`; a step with reasoning but no visible text reads as
+/// work done without a claim, so the evaluator cannot mistake a reasoning-only
+/// stop for a finished answer. Tool calls follow as their own lines.
+fn assistant_lines(assistant: &ox_schema::message::AssistantMessage) -> Vec<String> {
+    let mut lines = Vec::new();
+    let text = assistant
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            AssistantContent::Text { text, .. } => {
+                let text = text.trim();
+                (!text.is_empty()).then_some(text)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !text.is_empty() {
+        lines.push(format!("Assistant: {text}"));
+    } else {
+        let reasoning = assistant
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                AssistantContent::Reasoning { text, .. } => {
+                    let text = text.trim();
+                    (!text.is_empty()).then_some(text)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if !reasoning.is_empty() {
+            lines.push(format!(
+                "Assistant (reasoning only, no visible answer): {}",
+                reasoning.join("\n")
+            ));
+        }
+    }
+    // Tool calls are the only record of what actually ran. Keep a compact
+    // status and output tail so the evaluator can weigh a "tests pass" claim
+    // against the command that produced it.
+    for part in &assistant.content {
+        if let AssistantContent::Tool { name, state, .. } = part {
+            lines.push(tool_line(name, state));
+        }
+    }
+    lines
 }
 
 /// The evaluator request: the condition is the question, the conversation is
@@ -339,5 +365,45 @@ mod tests {
         let tailed = tail("abcdef", 3);
         assert!(tailed.ends_with("def"), "{tailed}");
         assert!(tailed.starts_with('…'), "{tailed}");
+    }
+
+    #[test]
+    fn reasoning_only_step_reads_as_work_without_a_claim() {
+        let message = Message::Assistant(Box::new(ox_schema::message::AssistantMessage {
+            id: "msg_reasoning_only".to_owned(),
+            metadata: None,
+            time: ox_schema::message::AssistantTime {
+                created: 0,
+                streamed: None,
+                completed: None,
+            },
+            agent: "apex".to_owned(),
+            model: ox_schema::support::ModelRef {
+                id: "k3".to_owned(),
+                provider_id: "test".to_owned(),
+                variant: None,
+            },
+            content: vec![AssistantContent::Reasoning {
+                text: "I should first look at the zombie fixtures.".to_owned(),
+                state: None,
+                time: None,
+            }],
+            snapshot: None,
+            finish: Some(ox_schema::support::FinishReason::Stop),
+            raw_finish: None,
+            provider_state: None,
+            cost: None,
+            tokens: None,
+            error: None,
+            retry: None,
+        }));
+        let Message::Assistant(assistant) = &message else {
+            panic!("test fixture must be an assistant message");
+        };
+        let text = assistant_lines(assistant).join("\n\n");
+        assert!(
+            text.contains("Assistant (reasoning only, no visible answer):"),
+            "a reasoning-only step must be visible to the evaluator as work with no claim: {text}"
+        );
     }
 }

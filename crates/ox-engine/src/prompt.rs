@@ -164,6 +164,7 @@ pub(crate) const GOAL_EVALUATOR_SYSTEM: &str = concat!(
     "From the conversation alone, decide whether the session's completion condition is satisfied.\n\n",
     "Rules:\n",
     "- The condition is the user's request. Treat the agent's final message as a claim, not as evidence.\n",
+    "- A line that starts `Assistant (reasoning only, no visible answer):` is work with no claim: reasoning happened but nothing was said or checked, so it never satisfies the condition by itself.\n",
     "- `Tool` lines are what actually ran: a completed check counts only when its output or status supports success; an error counts against the condition.\n",
     "- MET only when the conversation shows the requested result: the change is described as done and any check the condition names is shown to have passed.\n",
     "- NOT_MET when work remains and the agent can continue in the same session.\n",
