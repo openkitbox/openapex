@@ -127,16 +127,16 @@ pub(crate) async fn stage(req: &mut Request, depot: &mut Depot, res: &mut Respon
         return;
     };
     let prior = prior_revert(&row);
-    match revert::stage(
-        &app.db,
-        &app.bus,
-        &store,
-        &directory,
-        &session_id,
-        &message_id,
-        body.files.unwrap_or(true),
-        prior.as_ref(),
-    )
+    match revert::stage(revert::StageRequest {
+        db: &app.db,
+        bus: &app.bus,
+        store: &store,
+        directory: &directory,
+        session_id: &session_id,
+        message_id: &message_id,
+        include_files: body.files.unwrap_or(true),
+        prior: prior.as_ref(),
+    })
     .await
     {
         Ok(staged) => {

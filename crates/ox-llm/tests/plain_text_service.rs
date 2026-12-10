@@ -7,7 +7,7 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 fn config(address: &str, enabled: bool) -> DevelopmentTextConfig {
-    serde_json::from_value(json!({"enabled":enabled,"llm":{"default_model":"test/model","providers":{"test":{"base_url":format!("http://{address}")}}}})).unwrap()
+    serde_json::from_value(json!({"enabled":enabled,"llm":{"default_model":"test/model","providers":{"test":{"base_url":format!("http://{address}")}}}})).expect("text service fixture config parses")
 }
 
 #[tokio::test]

@@ -24,6 +24,7 @@ pub fn ox_home() -> PathBuf {
     OX_HOME.get().cloned().unwrap_or_else(default_ox_home)
 }
 
+#[must_use]
 pub fn default_ox_home() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))

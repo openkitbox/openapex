@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -767,10 +767,8 @@ impl SnapshotStore {
             unique_suffix()
         ));
         let current = self.git_dir.join("index");
-        if current.exists() {
-            if tokio::fs::hard_link(&current, &temp).await.is_err() {
-                tokio::fs::copy(&current, &temp).await?;
-            }
+        if current.exists() && tokio::fs::hard_link(&current, &temp).await.is_err() {
+            tokio::fs::copy(&current, &temp).await?;
         }
         Ok(temp)
     }
@@ -1350,7 +1348,7 @@ impl SnapshotStore {
     }
 }
 
-fn nul_joined<'a>(paths: &[&'a String]) -> Vec<u8> {
+fn nul_joined(paths: &[&String]) -> Vec<u8> {
     let mut out = String::new();
     for path in paths {
         out.push_str(path);

@@ -13,8 +13,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::Result;
-
 use ox_core::event_bus::EventBus;
 use ox_db::Db;
 use ox_schema::event::{SessionEventData, SessionRevert};
@@ -63,22 +61,37 @@ impl From<ox_db::turso::Error> for RevertError {
     }
 }
 
+/// Everything `stage` needs for one operation. Grouped so the signature
+/// stays readable as the operation grows; `prior` is the session's
+/// currently staged revert (from its `revert` column), if any.
+pub struct StageRequest<'a> {
+    pub db: &'a Db,
+    pub bus: &'a EventBus,
+    pub store: &'a Arc<SnapshotStore>,
+    pub directory: &'a std::path::Path,
+    pub session_id: &'a str,
+    pub message_id: &'a str,
+    /// `files: false` stages a conversation-only revert (no file moves).
+    pub include_files: bool,
+    pub prior: Option<&'a SessionRevert>,
+}
+
 /// Stage a revert of `session_id` to just before `message_id`.
 ///
-/// `prior` is the session's currently staged revert (from its `revert`
-/// column), if any: its recorded snapshot is the undo anchor and its files
-/// are restored first, so re-staging never strands the worktree in the
-/// prior stage's state (upstream `stage` semantics).
-pub async fn stage(
-    db: &Db,
-    bus: &EventBus,
-    store: &Arc<SnapshotStore>,
-    directory: &std::path::Path,
-    session_id: &str,
-    message_id: &str,
-    include_files: bool,
-    prior: Option<&SessionRevert>,
-) -> std::result::Result<SessionRevert, RevertError> {
+/// `prior`'s recorded snapshot is the undo anchor and its files are
+/// restored first, so re-staging never strands the worktree in the prior
+/// stage's state (upstream `stage` semantics).
+pub async fn stage(request: StageRequest<'_>) -> std::result::Result<SessionRevert, RevertError> {
+    let StageRequest {
+        db,
+        bus,
+        store,
+        directory,
+        session_id,
+        message_id,
+        include_files,
+        prior,
+    } = request;
     let plan = plan(db, session_id, message_id).await?;
     let original: Option<SnapshotId> = match prior.and_then(|revert| revert.snapshot.clone()) {
         Some(snapshot) => Some(snapshot),
@@ -264,16 +277,16 @@ mod tests {
         let store = crate::snapshot::store_for(&dir)
             .await
             .expect("temp repo store");
-        let error = stage(
-            &db,
-            &bus,
-            &store,
-            &dir,
-            "ses_missing",
-            "msg_missing",
-            true,
-            None,
-        )
+        let error = stage(StageRequest {
+            db: &db,
+            bus: &bus,
+            store: &store,
+            directory: &dir,
+            session_id: "ses_missing",
+            message_id: "msg_missing",
+            include_files: true,
+            prior: None,
+        })
         .await
         .expect_err("unknown message must fail");
         assert!(
