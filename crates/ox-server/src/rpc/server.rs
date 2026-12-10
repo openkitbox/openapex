@@ -280,8 +280,12 @@ impl RequestContext {
         let params = params.unwrap_or(&empty);
         if name == "development.text" {
             use ox_llm::plain_text_service::{TextRequest, TextServiceError};
-            let service = self.text.as_ref().ok_or_else(|| RpcError::new(ErrorCode::MethodNotFound))?;
-            let request: TextRequest = serde_json::from_value(Value::Object(params.clone())).map_err(|_| RpcError::new(ErrorCode::InvalidParams))?;
+            let service = self
+                .text
+                .as_ref()
+                .ok_or_else(|| RpcError::new(ErrorCode::MethodNotFound))?;
+            let request: TextRequest = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|_| RpcError::new(ErrorCode::InvalidParams))?;
             let response = service.generate(request).await.map_err(|error| RpcError {
                 code: match error {
                     TextServiceError::InvalidInput => ErrorCode::InvalidParams,
@@ -290,7 +294,8 @@ impl RequestContext {
                 },
                 data: Some(json!({"reason": error.to_string()})),
             })?;
-            return serde_json::to_value(response).map_err(|_| RpcError::new(ErrorCode::InternalError));
+            return serde_json::to_value(response)
+                .map_err(|_| RpcError::new(ErrorCode::InternalError));
         }
         let prepared = bridge::prepare(name, params)?;
         let directory = self
@@ -360,7 +365,10 @@ impl Connection {
         let methods: Vec<&str> = METHODS
             .iter()
             .copied()
-            .filter(|method| *method != CANCEL_METHOD && (*method != "development.text" || self.context.text.is_some()))
+            .filter(|method| {
+                *method != CANCEL_METHOD
+                    && (*method != "development.text" || self.context.text.is_some())
+            })
             .collect();
         Ok(json!({
             "protocol": PROTOCOL,

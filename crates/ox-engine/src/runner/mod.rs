@@ -37,11 +37,13 @@ mod historian_trigger;
 pub(crate) mod instructions;
 mod loop_guard;
 pub(crate) mod model_roles;
+pub(crate) mod muse;
 mod output_budget;
 pub(crate) mod permissions;
 pub(crate) mod provider_error;
 mod request_budget;
 mod retry;
+pub mod revert;
 mod services;
 pub mod step;
 mod tasks;
@@ -1002,6 +1004,7 @@ impl ActorTask {
                 fold_in_flight: Arc::clone(&self.handle.fold_in_flight),
                 fold_done: Arc::clone(&self.handle.fold_done),
                 tasks: self.inner.tasks.clone(),
+                snapshots: crate::snapshot::store_for(&self.session_directory().await).await,
             };
             let mut scope = drain::Promotable::Input;
             loop {

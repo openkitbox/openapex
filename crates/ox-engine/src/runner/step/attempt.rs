@@ -7,7 +7,7 @@ use ox_llm::chat_completions::ChatError;
 use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest};
 use ox_schema::event::SessionEventData;
 use ox_schema::id;
-use ox_schema::support::{FinishReason, ModelRef, SessionError, TokenUsage};
+use ox_schema::support::{FinishReason, ModelRef, SessionError, SnapshotId, TokenUsage};
 
 use super::super::drain::DrainCtx;
 use super::super::output_budget::ToolView;
@@ -72,6 +72,10 @@ pub(crate) struct StepParams<'a> {
     /// Tool-result view for this step's outbound request; the drain switches
     /// to relief once an overflow has triggered its one fold.
     pub tool_view: ToolView,
+    /// Tree captured before the first attempt's tools ran; published with
+    /// `step.started` and the anchor for the end capture's file list.
+    /// `None` outside a git worktree or when capture failed (best effort).
+    pub snapshot_start: Option<SnapshotId>,
 }
 
 /// Per-attempt result of consuming the stream.
@@ -188,6 +192,14 @@ pub(crate) async fn run(
     // Request dispatch time, published with step.started (before any output).
     let mut dispatch = id::now_millis();
     let mut started = false;
+    // Snapshot the worktree before the first attempt runs any tool, so the
+    // assistant row carries the pre-step tree for a later revert. Best
+    // effort: a non-git directory or a failed capture leaves `None`.
+    if params.snapshot_start.is_none()
+        && let Some(store) = ctx.snapshots.as_ref()
+    {
+        params.snapshot_start = store.capture_option(&ctx.directory).await;
+    }
 
     let mut attempt: usize = 0;
     // Retry delay and caps; `attempt` stays monotonic for the events.
@@ -433,7 +445,7 @@ async fn publish_started(ctx: &DrainCtx, params: &StepParams<'_>, dispatch: i64)
             assistant_message_id: params.assistant_message_id.clone(),
             agent: params.agent.to_owned(),
             model: params.model.clone(),
-            snapshot: None,
+            snapshot: params.snapshot_start.clone(),
             started: dispatch,
         })
         .await?;
@@ -466,7 +478,7 @@ pub(crate) async fn fail_step(
             provider_state: None,
             cost: None,
             tokens,
-            snapshot: None,
+            snapshot: params.snapshot_start.clone(),
             files: None,
         })
         .await?;

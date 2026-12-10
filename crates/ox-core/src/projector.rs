@@ -333,6 +333,24 @@ pub async fn project(
         | E::ToolProgress { .. }
         | E::CompactionDelta { .. } => {}
 
+        E::SessionRevertStaged { session_id, revert } => {
+            // `session_v2.revert` is the wire-shaped SessionRevert JSON (same
+            // shape session_row sends); a staged revert overwrites any prior.
+            let json = to_json(revert)?;
+            tx.execute(
+                "UPDATE session_v2 SET revert = ?2, time_updated = ?3 WHERE id = ?1",
+                (session_id.as_str(), json.as_str(), env.created),
+            )
+            .await?;
+        }
+        E::SessionRevertCleared { session_id } | E::SessionRevertCommitted { session_id, .. } => {
+            tx.execute(
+                "UPDATE session_v2 SET revert = NULL, time_updated = ?2 WHERE id = ?1",
+                (session_id.as_str(), env.created),
+            )
+            .await?;
+        }
+
         E::Unknown { r#type, .. } => {
             bail!("no projector for unknown event type `{}`", r#type);
         }

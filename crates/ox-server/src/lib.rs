@@ -354,19 +354,26 @@ struct RpcListener {
 
 impl RpcListener {
     async fn start(state: &AppState, path: &Path) -> Result<Self> {
-        let text = if ox_schema::paths::has_explicit_home() && path == ox_schema::paths::run_dir().join(rpc::server::RPC_SOCKET_NAME) {
+        let text = if ox_schema::paths::has_explicit_home()
+            && path == ox_schema::paths::run_dir().join(rpc::server::RPC_SOCKET_NAME)
+        {
             let config_path = ox_schema::paths::ox_home().join("development-text.json");
             match std::fs::read(config_path) {
                 Ok(bytes) => {
                     let mut config: ox_llm::plain_text_service::DevelopmentTextConfig =
-                        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid development text configuration"))?;
+                        serde_json::from_slice(&bytes)
+                            .map_err(|_| anyhow::anyhow!("invalid development text configuration"))?;
                     config.llm.privacy = state.services().config.llm.privacy.clone();
-                    Some(Arc::new(ox_llm::plain_text_service::DevelopmentTextService::new(config)?))
+                    Some(Arc::new(
+                        ox_llm::plain_text_service::DevelopmentTextService::new(config)?,
+                    ))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
             }
-        } else { None };
+        } else {
+            None
+        };
         let server = RpcServer::bind(path).await?;
         let stop = server.stop_token();
         let shutdown = Arc::new(CancellationToken::new());
@@ -379,7 +386,8 @@ impl RpcListener {
             let shutdown = Arc::clone(&connection_shutdown);
             let text = text.clone();
             Box::pin(async move {
-                rpc::server::serve_connection(stream, service, state, shutdown.child_token(), text).await;
+                rpc::server::serve_connection(stream, service, state, shutdown.child_token(), text)
+                    .await;
             })
         });
         let hook_shutdown = Arc::clone(&shutdown);

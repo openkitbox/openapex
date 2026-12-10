@@ -769,7 +769,10 @@ pub(crate) fn session_id_of(data: &SessionEventData) -> Option<&str> {
         | E::CompactionStarted { session_id, .. }
         | E::CompactionDelta { session_id, .. }
         | E::CompactionEnded { session_id, .. }
-        | E::CompactionFailed { session_id, .. } => session_id,
+        | E::CompactionFailed { session_id, .. }
+        | E::SessionRevertStaged { session_id, .. }
+        | E::SessionRevertCleared { session_id, .. }
+        | E::SessionRevertCommitted { session_id, .. } => session_id,
         E::Unknown { .. } => return None,
     })
 }
