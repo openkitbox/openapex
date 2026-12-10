@@ -46,15 +46,14 @@ use ox_schema::inbox::{Delivery, Item, UNATTENDED_KEY, UNATTENDED_RULES_KEY};
 use ox_schema::message::{CompactionReason, Message};
 use ox_schema::permission::Rule;
 use ox_schema::support::{FinishReason, ModelRef, SessionError};
-use ox_tools::agent::Agent;
-use ox_tools::agent::{REVIEW_AGENT, RUST_EXPERT_AGENT};
+use ox_tools::agent::{Agent, Mode};
 use ox_tools::execute;
 
 use super::ToolRegistry;
 use super::compaction;
 use super::completion_gate;
-use super::critic;
 use super::empty_input::{EmptyInputGuard, EmptyInputVerdict};
+use super::goal;
 use super::loop_guard::{LoopGuard, Verdict};
 use super::output_budget::ToolView;
 use super::resolve_selection;
@@ -512,11 +511,12 @@ fn overflow_failure_message(outcome: compaction::BudgetFold, error: &str) -> Str
 /// synthetic user prompt, giving up after three consecutive truncations
 /// (upstream `Outcome.OutputLimit`).
 ///
-/// A natural stop is accepted only after an independent reviewer has approved
-/// it. A negative or unverifiable verdict is steered back into this turn for
-/// rework, at most [`completion_gate::MAX_CRITIC_ROUNDS`] times; a stop that
-/// exhausts that budget without approval fails the turn explicitly. Reviewer
-/// agents, final steps and cancellation never start another review.
+/// A natural stop is accepted only after the default goal check: a separate,
+/// cheap model judges the newest user request against the recent
+/// conversation. `NOT_MET` is steered back into this turn as another round,
+/// at most [`completion_gate::MAX_GOAL_ROUNDS`] times; `BLOCKED`, an
+/// unavailable check, and a spent budget all end the turn normally with a
+/// note. Subagent sessions, final steps and cancellation never start a check.
 ///
 /// The turn is bounded: after `[turn] max_steps` steps, or when the repeated
 /// tool-call detector asks for a wrap-up, the next step is a tool-less final
@@ -559,7 +559,8 @@ async fn run_turn(
     };
     // The snapshot is taken from the refreshed generation, the same one the
     // agent selection above came from, so the two cannot cross revisions.
-    let model = super::model_roles::turn_model(&local.model_catalog, requested, session_model);
+    let model =
+        super::model_roles::turn_model(&local.model_catalog, requested, session_model.clone());
     let mut fold_outcome: Option<compaction::BudgetFold> = None;
     let mut tool_view = ToolView::Full;
     // Per-turn state: loop iterations started, the repeated-call detector,
@@ -569,8 +570,8 @@ async fn run_turn(
     let mut wrap_up = false;
     // A turn-local breaker for steps whose tool calls carried no arguments.
     let mut empty_input_breaker = EmptyInputGuard::new();
-    // Independent reviews spent by this turn; the completion gate caps it.
-    let mut critic_rounds: u32 = 0;
+    // Goal checks spent by this turn; the completion gate caps it.
+    let mut goal_rounds: u32 = 0;
     loop {
         if token.is_cancelled() {
             return Ok(TurnOutcome::Interrupted);
@@ -644,59 +645,78 @@ async fn run_turn(
                     // `is_final_step`.
                     let next_step_is_final =
                         is_final_step(steps, ctx.config.turn.max_steps, wrap_up);
-                    let reviewer_agent = agent == REVIEW_AGENT || agent == RUST_EXPERT_AGENT;
+                    let subagent_session = ctx.agent.mode == Mode::Subagent;
                     match completion_gate::stop_decision(completion_gate::Facts {
                         finish,
-                        reviewer_agent,
+                        subagent_session,
                         final_step,
                         cancelled: token.is_cancelled(),
                         next_step_is_final,
-                        rounds: critic_rounds,
+                        rounds: goal_rounds,
                     }) {
-                        completion_gate::StopDecision::Review => {
-                            let steer = match critic::review(ctx, token, critic_rounds).await {
-                                Ok(critic::CriticOutcome::Done) => return Ok(TurnOutcome::Ended),
-                                Ok(critic::CriticOutcome::NotDone(findings)) => {
-                                    let mut text = crate::prompt::CRITIC_REWORK_STEER.to_owned();
-                                    for finding in &findings {
-                                        text.push('\n');
-                                        text.push_str(finding);
-                                    }
-                                    text
+                        completion_gate::StopDecision::Check => {
+                            let outcome = goal::check(ctx, &session_model, token).await;
+                            // A cancel that lands while the evaluator runs must
+                            // end the period as interrupted, not as an accepted
+                            // stop with a note.
+                            if token.is_cancelled() {
+                                return Ok(TurnOutcome::Interrupted);
+                            }
+                            match outcome {
+                                Ok(goal::GoalOutcome::Met | goal::GoalOutcome::NoGoal) => {
+                                    return Ok(TurnOutcome::Ended);
                                 }
-                                Ok(critic::CriticOutcome::Unavailable(reason)) => {
-                                    format!("{} {reason}", crate::prompt::CRITIC_UNVERIFIED)
+                                Ok(goal::GoalOutcome::NotMet(reason)) => {
+                                    let mut text = crate::prompt::GOAL_CONTINUE_STEER.to_owned();
+                                    text.push(' ');
+                                    text.push_str(&reason);
+                                    ctx.bus
+                                        .publish(SessionEventData::SessionSynthetic {
+                                            session_id: ctx.session_id.clone(),
+                                            text,
+                                            description: None,
+                                            metadata: None,
+                                        })
+                                        .await?;
+                                    // Same boundary as the tool-call continuation above: a
+                                    // steer that arrived while the check ran joins this
+                                    // turn instead of waiting for the next one.
+                                    deliver_pending_steers(ctx, token, &model).await?;
+                                    goal_rounds += 1;
+                                    continue;
+                                }
+                                Ok(goal::GoalOutcome::Blocked(reason)) => {
+                                    publish_goal_note(
+                                        ctx,
+                                        format!("{} {reason}", crate::prompt::GOAL_BLOCKED),
+                                    )
+                                    .await?;
+                                    return Ok(TurnOutcome::Ended);
+                                }
+                                Ok(goal::GoalOutcome::Unavailable(reason)) => {
+                                    tracing::warn!(session = %ctx.session_id, %reason, "goal check unavailable");
+                                    publish_goal_note(
+                                        ctx,
+                                        format!("{} {reason}", crate::prompt::GOAL_UNVERIFIED),
+                                    )
+                                    .await?;
+                                    return Ok(TurnOutcome::Ended);
                                 }
                                 Err(error) => {
-                                    tracing::warn!(session = %ctx.session_id, %error, "completion review failed");
-                                    format!("{} {error}", crate::prompt::CRITIC_UNVERIFIED)
+                                    tracing::warn!(session = %ctx.session_id, %error, "goal check failed");
+                                    publish_goal_note(
+                                        ctx,
+                                        format!("{} {error}", crate::prompt::GOAL_UNVERIFIED),
+                                    )
+                                    .await?;
+                                    return Ok(TurnOutcome::Ended);
                                 }
-                            };
-                            ctx.bus
-                                .publish(SessionEventData::SessionSynthetic {
-                                    session_id: ctx.session_id.clone(),
-                                    text: steer,
-                                    description: None,
-                                    metadata: None,
-                                })
-                                .await?;
-                            // Same boundary as the tool-call continuation above: a
-                            // steer that arrived while the review ran joins this
-                            // turn instead of waiting for the next one.
-                            deliver_pending_steers(ctx, token, &model).await?;
-                            critic_rounds += 1;
-                            continue;
+                            }
                         }
-                        completion_gate::StopDecision::Unverified => {
-                            return Ok(TurnOutcome::Failed(SessionError {
-                                kind: "completion-unverified".to_owned(),
-                                message: format!(
-                                    "The turn stopped again after {} independent review rounds without an approvable verdict, so completion could not be independently verified.",
-                                    completion_gate::MAX_CRITIC_ROUNDS
-                                ),
-                                status: None,
-                                response: None,
-                            }));
+                        completion_gate::StopDecision::Exhausted => {
+                            publish_goal_note(ctx, crate::prompt::GOAL_EXHAUSTED.to_owned())
+                                .await?;
+                            return Ok(TurnOutcome::Ended);
                         }
                         completion_gate::StopDecision::End => return Ok(TurnOutcome::Ended),
                     }
@@ -769,6 +789,20 @@ async fn run_turn(
             super::step::StepOutcome::Failed(error) => return Ok(TurnOutcome::Failed(error)),
         }
     }
+}
+
+/// Publish a goal notification for the user only. The synthetic row carries a
+/// description and no text, so it renders as a notice without putting words
+/// into the model's conversation.
+async fn publish_goal_note(ctx: &DrainCtx, description: String) -> Result<()> {
+    ctx.bus
+        .publish(SessionEventData::SessionSynthetic {
+            session_id: ctx.session_id.clone(),
+            text: String::new(),
+            description: Some(description),
+            metadata: None,
+        })
+        .await
 }
 
 /// Whether the step about to start is the turn's final (tool-less) one:

@@ -75,6 +75,6 @@ pub(crate) use context::{
     build_chat_messages, compaction_boundary, mctx_head, mctx_head_preview, tool_input,
 };
 pub(crate) use history::{
-    decode_row, last_assistant_text, load_history_after, load_overlaid_tail,
+    decode_row, last_user_text, load_history_after, load_overlaid_tail,
     load_overlaid_tail_with_ordinals, recent_turns, rows_after_with_seq, settled_tail,
 };

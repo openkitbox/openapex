@@ -1,8 +1,8 @@
-//! End-to-end: a natural stop is accepted only after an independent review.
+//! End-to-end: a natural stop is accepted only after the default goal check.
 //!
-//! The mock LLM serves both the parent step and the silent review child over
-//! one chat-completions endpoint. The child is recognized by the brief marker
-//! in its prompt; the parent answer is a plain stop.
+//! The mock LLM serves both the parent step and the cheap goal check over one
+//! chat-completions endpoint. The check is recognized by the evaluator system
+//! marker in its prompt; the parent answer is a plain stop.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -26,9 +26,11 @@ use tokio::time::timeout;
 use ox_server::api::AppState;
 use ox_server::{build_router, build_state_on_with_bus, project, runner};
 
-const MODEL_ID: &str = "mock-review";
-const REVIEW_MARKER: &str = "independent reviewer of an agent's natural stop";
-const REWORK_MARKER: &str = "The independent reviewer did not approve this stop.";
+const MODEL_ID: &str = "mock-goal";
+const GOAL_MARKER: &str = "goal evaluator for a coding agent session";
+const REWORK_MARKER: &str = "The goal is not yet met.";
+/// The engine's `MAX_GOAL_ROUNDS`: one check per natural stop.
+const MAX_GOAL_ROUNDS: usize = 8;
 
 fn json_escape(text: &str) -> String {
     text.replace('\\', "\\\\")
@@ -61,12 +63,16 @@ fn text_answer(model: &str, text: &str) -> String {
     chunks.concat()
 }
 
-fn approved() -> &'static str {
-    "APPROVED deadbeef /tmp/ox-critic-gate\nPASS criteria were checked"
+fn met() -> &'static str {
+    "MET all requested changes are present"
 }
 
-fn needs_fix() -> &'static str {
-    "NEEDS_FIX deadbeef /tmp/ox-critic-gate\nFAIL the requested change is missing\n1. Implement the missing change"
+fn not_met() -> &'static str {
+    "NOT_MET the requested change is missing"
+}
+
+fn blocked() -> &'static str {
+    "BLOCKED the user must choose a migration"
 }
 
 type Script = VecDeque<String>;
@@ -137,7 +143,7 @@ async fn spawn_llm(model: &'static str, parent: Script, child: Script) -> (Strin
                     String::from_utf8_lossy(&buffer[body_start..body_start + content_length]);
                 let answer = {
                     let mut guard = scripts.lock().await;
-                    let script = if body.contains(REVIEW_MARKER) {
+                    let script = if body.contains(GOAL_MARKER) {
                         &mut guard.1
                     } else {
                         &mut guard.0
@@ -363,6 +369,19 @@ fn rework_frames(frames: &[(String, Value)]) -> Vec<&Value> {
         .collect()
 }
 
+fn goal_notes<'a>(frames: &'a [(String, Value)], marker: &str) -> Vec<&'a Value> {
+    frames
+        .iter()
+        .filter(|(kind, data)| {
+            kind == "session.synthetic"
+                && data["description"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(marker))
+        })
+        .map(|(_, data)| data)
+        .collect()
+}
+
 fn failure(frames: &[(String, Value)]) -> Option<&Value> {
     frames
         .iter()
@@ -371,26 +390,26 @@ fn failure(frames: &[(String, Value)]) -> Option<&Value> {
 }
 
 #[tokio::test]
-async fn approved_review_ends_the_stop_without_another_step() -> anyhow::Result<()> {
+async fn met_goal_ends_the_stop_without_another_step() -> anyhow::Result<()> {
     let mut parent = VecDeque::new();
     parent.push_back(text_answer(MODEL_ID, "The task is finished"));
-    let mut child = VecDeque::new();
-    child.push_back(text_answer(MODEL_ID, approved()));
-    let fix = Fixture::new(parent, child).await;
-    let session_id = "ses_critic_approved";
+    let mut checks = VecDeque::new();
+    checks.push_back(text_answer(MODEL_ID, met()));
+    let fix = Fixture::new(parent, checks).await;
+    let session_id = "ses_goal_met";
     let collector = Collector::start(&fix, session_id);
     fix.prompt(session_id).await;
     let frames = collector.wait(&fix, session_id).await;
 
-    assert!(failure(&frames).is_none(), "an approved stop must not fail");
+    assert!(failure(&frames).is_none(), "a met goal must not fail");
     assert_eq!(
         step_count(&frames),
         1,
-        "approval must not re-enter the turn: {frames:?}"
+        "a met goal must not re-enter the turn: {frames:?}"
     );
     assert!(
         rework_frames(&frames).is_empty(),
-        "no rework steer after approval: {frames:?}"
+        "no continuation steer after MET: {frames:?}"
     );
 
     fix.finish().await;
@@ -398,38 +417,38 @@ async fn approved_review_ends_the_stop_without_another_step() -> anyhow::Result<
 }
 
 #[tokio::test]
-async fn needs_fix_re_enters_the_same_then_ends_after_approval() -> anyhow::Result<()> {
+async fn not_met_re_enters_the_same_turn_then_ends() -> anyhow::Result<()> {
     let mut parent = VecDeque::new();
     parent.push_back(text_answer(MODEL_ID, "First attempt"));
     parent.push_back(text_answer(
         MODEL_ID,
         "The missing change is now implemented",
     ));
-    let mut child = VecDeque::new();
-    child.push_back(text_answer(MODEL_ID, needs_fix()));
-    child.push_back(text_answer(MODEL_ID, approved()));
-    let fix = Fixture::new(parent, child).await;
-    let session_id = "ses_critic_rework";
+    let mut checks = VecDeque::new();
+    checks.push_back(text_answer(MODEL_ID, not_met()));
+    checks.push_back(text_answer(MODEL_ID, met()));
+    let fix = Fixture::new(parent, checks).await;
+    let session_id = "ses_goal_rework";
     let collector = Collector::start(&fix, session_id);
     fix.prompt(session_id).await;
     let frames = collector.wait(&fix, session_id).await;
 
-    assert!(failure(&frames).is_none(), "a reworked stop must not fail");
+    assert!(failure(&frames).is_none(), "a reworked goal must not fail");
     assert_eq!(
         rework_frames(&frames).len(),
         1,
-        "the reviewer's numbered finding is steered back once: {frames:?}"
+        "the unmet reason is steered back once: {frames:?}"
     );
     assert!(
         rework_frames(&frames)[0]["text"]
             .as_str()
-            .is_some_and(|text| text.contains("1. Implement the missing change")),
-        "the numbered finding must reach the rework prompt"
+            .is_some_and(|text| text.contains("the requested change is missing")),
+        "the evaluator's reason must reach the continuation prompt"
     );
     assert_eq!(
         step_count(&frames),
         2,
-        "the rework steer runs a second step in the same turn: {frames:?}"
+        "the continuation steer runs a second step in the same turn: {frames:?}"
     );
 
     fix.finish().await;
@@ -437,36 +456,87 @@ async fn needs_fix_re_enters_the_same_then_ends_after_approval() -> anyhow::Resu
 }
 
 #[tokio::test]
-async fn two_unverifiable_rounds_fail_the_turn() -> anyhow::Result<()> {
+async fn blocked_goal_hands_back_without_failing() -> anyhow::Result<()> {
     let mut parent = VecDeque::new();
-    parent.push_back(text_answer(MODEL_ID, "Still unfinished"));
-    let mut child = VecDeque::new();
-    child.push_back(text_answer(MODEL_ID, needs_fix()));
-    let fix = Fixture::new(parent, child).await;
-    let session_id = "ses_critic_cap";
+    parent.push_back(text_answer(MODEL_ID, "I need the user to choose"));
+    let mut checks = VecDeque::new();
+    checks.push_back(text_answer(MODEL_ID, blocked()));
+    let fix = Fixture::new(parent, checks).await;
+    let session_id = "ses_goal_blocked";
     let collector = Collector::start(&fix, session_id);
     fix.prompt(session_id).await;
     let frames = collector.wait(&fix, session_id).await;
 
-    let error = failure(&frames).expect("two failed reviews must fail the turn");
+    assert!(failure(&frames).is_none(), "a blocked goal must not fail");
+    assert_eq!(step_count(&frames), 1, "BLOCKED ends the turn as-is");
     assert!(
-        error
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .is_some_and(
-                |message| message.contains("completion could not be independently verified")
-            ),
-        "the failure must state that verification never succeeded: {error:?}"
+        rework_frames(&frames).is_empty(),
+        "a blocked goal is not steered back: {frames:?}"
+    );
+    assert!(
+        goal_notes(&frames, "Goal blocked").len() == 1,
+        "the hand-off note must reach the user: {frames:?}"
+    );
+
+    fix.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_check_ends_without_failing() -> anyhow::Result<()> {
+    let mut parent = VecDeque::new();
+    parent.push_back(text_answer(MODEL_ID, "Still unfinished"));
+    let mut checks = VecDeque::new();
+    checks.push_back(text_answer(MODEL_ID, "not a verdict"));
+    let fix = Fixture::new(parent, checks).await;
+    let session_id = "ses_goal_unavailable";
+    let collector = Collector::start(&fix, session_id);
+    fix.prompt(session_id).await;
+    let frames = collector.wait(&fix, session_id).await;
+
+    assert!(
+        failure(&frames).is_none(),
+        "an unavailable check is not evidence that the work failed"
+    );
+    assert_eq!(step_count(&frames), 1, "no continuation without a verdict");
+    assert!(
+        goal_notes(&frames, "Goal check unavailable").len() == 1,
+        "the missing verdict must be surfaced: {frames:?}"
+    );
+
+    fix.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_rounds_exhaust_without_failing() -> anyhow::Result<()> {
+    let mut parent = VecDeque::new();
+    parent.push_back(text_answer(MODEL_ID, "Still unfinished"));
+    let mut checks = VecDeque::new();
+    checks.push_back(text_answer(MODEL_ID, not_met()));
+    let fix = Fixture::new(parent, checks).await;
+    let session_id = "ses_goal_cap";
+    let collector = Collector::start(&fix, session_id);
+    fix.prompt(session_id).await;
+    let frames = collector.wait(&fix, session_id).await;
+
+    assert!(
+        failure(&frames).is_none(),
+        "a spent goal budget hands back instead of failing the turn"
     );
     assert_eq!(
         rework_frames(&frames).len(),
-        2,
-        "the cap allows exactly two rework rounds: {frames:?}"
+        MAX_GOAL_ROUNDS,
+        "the cap allows exactly this many continuation rounds: {frames:?}"
     );
     assert_eq!(
         step_count(&frames),
-        3,
-        "two reworks run after the opening step: {frames:?}"
+        MAX_GOAL_ROUNDS + 1,
+        "the opening step plus one step per continuation: {frames:?}"
+    );
+    assert!(
+        goal_notes(&frames, "Goal not met after").len() == 1,
+        "the spent budget must be surfaced: {frames:?}"
     );
 
     fix.finish().await;

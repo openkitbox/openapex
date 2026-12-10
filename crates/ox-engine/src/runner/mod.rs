@@ -30,11 +30,11 @@ pub use step::usage::SessionCache;
 
 pub mod compaction;
 pub(crate) mod completion_gate;
-pub(crate) mod critic;
 pub mod drain;
 mod empty_input;
 mod fold_input;
 pub(crate) mod generate;
+pub(crate) mod goal;
 mod historian_trigger;
 pub(crate) mod instructions;
 mod loop_guard;

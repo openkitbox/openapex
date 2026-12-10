@@ -2,41 +2,30 @@ use anyhow::{Context as _, Result};
 use serde_json::Value;
 
 use ox_schema::message::Message;
-/// The text of the newest assistant row, if the transcript has one. Used by the
-/// todo reminder to tell a stop from a hand-off to the user. Reads the tail
-/// only: the reminder runs once per turn end, and a full transcript scan there
-/// would be wasteful on long sessions.
-pub(crate) async fn last_assistant_text(
-    db: &ox_db::Db,
-    session_id: &str,
-) -> Result<Option<String>> {
+
+/// The text of the newest user row, if the transcript has one. The goal gate
+/// uses it as the default completion condition: the request that opened the
+/// current turn. Synthetic messages are their own row type, so a harness steer
+/// can never become the goal.
+pub(crate) async fn last_user_text(db: &ox_db::Db, session_id: &str) -> Result<Option<String>> {
     let conn = db.acquire().await?;
     let mut stmt = conn
         .prepare(
-            "SELECT data FROM session_message
-             WHERE session_id = ?1 AND type = 'assistant'
+            "SELECT id, data FROM session_message
+             WHERE session_id = ?1 AND type = 'user'
              ORDER BY seq DESC LIMIT 1",
         )
         .await?;
     let Some(row) = ox_db::optional(&mut stmt, [session_id]).await? else {
         return Ok(None);
     };
-    let raw: String = row.get(0)?;
-    let value: Value = serde_json::from_str(&raw).context("decode session_message.data")?;
-    let message =
-        Message::from_row_data("", "assistant", value).context("decode assistant message row")?;
+    let id: String = row.get(0)?;
+    let data: String = row.get(1)?;
+    let mut value: Value = serde_json::from_str(&data).context("decode session_message.data")?;
+    Message::merge_row_columns(&id, "user", &mut value);
+    let message = decode_row_owned(value)?;
     Ok(match message {
-        Message::Assistant(assistant) => Some(
-            assistant
-                .content
-                .iter()
-                .filter_map(|part| match part {
-                    ox_schema::message::AssistantContent::Text { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
+        Message::User { prompt, .. } => Some(prompt.text),
         _ => None,
     })
 }

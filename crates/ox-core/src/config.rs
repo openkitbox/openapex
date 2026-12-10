@@ -689,7 +689,7 @@ fn validate_model_id(key: &str, value: Option<&str>) -> Result<()> {
     }
 }
 
-/// Auxiliary-request model roles (`[roles]` section). Both values are logical
+/// Auxiliary-request model roles (`[roles]` section). All values are logical
 /// model ids: the model catalogue decides the wire model, so nothing here names
 /// a provider endpoint.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -698,6 +698,10 @@ pub struct RolesConfig {
     /// the use site (`ox_schema::support::SLIM`) rather than fixing it here.
     #[serde(default)]
     pub title: Option<String>,
+    /// Logical model for the default goal check. `None` leaves the default to
+    /// the use site (`ox_schema::support::SLIM`).
+    #[serde(default)]
+    pub goal: Option<String>,
     /// Logical model for context compaction. `None` keeps the session's own
     /// model, which is today's behavior.
     #[serde(default)]
@@ -708,6 +712,7 @@ impl RolesConfig {
     /// Reject blank values at load, naming the key, rather than at first use.
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_model_id("[roles] title", self.title.as_deref())?;
+        validate_model_id("[roles] goal", self.goal.as_deref())?;
         validate_model_id("[roles] compaction", self.compaction.as_deref())
     }
 }
@@ -771,8 +776,8 @@ pub struct Config {
     #[serde(default)]
     pub permissions: PermissionsConfig,
     /// Auxiliary-request model roles (`[roles]` section). Absent means title
-    /// generation falls back to its use-site default and compaction follows the
-    /// session model.
+    /// and goal generation fall back to their use-site defaults, and compaction
+    /// follows the session model.
     #[serde(default)]
     pub roles: RolesConfig,
 }
