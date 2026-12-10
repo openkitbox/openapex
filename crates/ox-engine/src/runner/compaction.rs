@@ -780,10 +780,10 @@ async fn prefixed_summary_request(
     });
     fold_input::tighten_tool_outputs(&mut request.messages);
     // The summary continues this session's prefix through a hidden completion;
-    // identity keeps it on the same endpoint cache key. For a Muse model the
-    // static layer is the hidden-scope render (no enforcement paragraph), so
-    // that one model's fold pays a cache miss in exchange for a request whose
-    // instruction does not order a tool call the completion would reject.
+    // identity keeps it on the same endpoint cache key. The static layer here
+    // is the hidden-scope render (no enforcement paragraph), so the fold pays
+    // a cache miss in exchange for a request whose instruction does not order
+    // a tool call the completion would reject.
     request.set_routing_session_id(&ctx.session_id);
     Ok(request)
 }

@@ -30,8 +30,8 @@ const PATTERN_SOURCES: &[&str] = &[
     r"exceeded this model context window limit",
     r"exceeds the context window",
     r"exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))",
-    // Meta's Muse endpoints, observed live: "Your request resulted in more
-    // tokens than this model's maximum context length allows."
+    // Observed live wording: "Your request resulted in more tokens than
+    // this model's maximum context length allows."
     r"more tokens than this model'?s maximum context length",
     r"input token count.*exceeds the maximum",
     // Amazon Nova on Bedrock reports this as a mid-stream validationException.
@@ -161,17 +161,17 @@ pub(crate) fn is_overflow_error(error: &ChatError) -> bool {
 mod tests {
     use super::*;
 
-    // The user's live Muse 400 (2026-12-10). None of the ports' entries
-    // matched it before the Meta pattern was added, which is how an input
-    // overflow shipped as a dead turn instead of triggering a fold.
+    // A live 400 (2026-12-10). None of the ports' entries matched this
+    // wording before the pattern was added, which is how an input overflow
+    // shipped as a dead turn instead of triggering a fold.
     #[test]
-    fn meta_context_overflow_wording_classifies() {
+    fn observed_overflow_wording_classifies() {
         let message = "Your request resulted in more tokens than this model's maximum \
             context length allows. Please reduce the length of the messages or run \
             compaction.";
         assert!(
             is_context_overflow(message),
-            "Meta's wording must classify as a context overflow so the step folds"
+            "this wording must classify as a context overflow so the step folds"
         );
     }
 }
