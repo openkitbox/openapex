@@ -587,8 +587,12 @@ async fn run_turn(
     let mut wrap_up = false;
     // A turn-local breaker for steps whose tool calls carried no arguments.
     let mut empty_input_breaker = EmptyInputGuard::new();
-    // Continuations the Muse stall rule has spent on this turn, and whether an
+    // Consecutive stall continuations the Muse rule has spent, and whether an
     // earlier step of this turn already executed tool work. Both are turn-local.
+    // The count is consecutive, not whole-turn: a step that settles tool work
+    // and continues the turn resets it, so a long turn making real progress
+    // keeps its chances while a model that only ever announces still spends
+    // them and stops (see `muse::MAX_CONTINUATIONS`).
     // Muse cannot be forced at all — its endpoint rejects every `tool_choice`
     // but `auto` — so steering is the prompt text plus this bounded count; the
     // two facts below only decide when that steering is worth spending.
@@ -659,6 +663,11 @@ async fn run_turn(
                     }
                 }
                 if finish == FinishReason::ToolCalls {
+                    // Real progress was just made and the turn continues:
+                    // the stall budget counts consecutive stalls, so reset
+                    // it here. A model that keeps calling tools keeps its
+                    // chances; one that only ever announces spends them.
+                    continuations = 0;
                     // The step settled its tool parts (success/failed rows);
                     // steer items that arrived mid-turn join before the
                     // continuation step (upstream step boundary: steer-only).
@@ -670,9 +679,11 @@ async fn run_turn(
                     // still open. The rule is pure; this loop only supplies the
                     // facts and spends the budget. What the branch guarantees
                     // is that ONE stall gets a continuation instead of the todo
-                    // reminder; a turn that spends its whole continuation budget
-                    // falls through to the reminder on a later stall, because by
-                    // then there is no continuation left to offer. A
+                    // reminder; a run of consecutive stalls that spends the
+                    // whole continuation budget falls through to the reminder
+                    // on the next stall, because by then there is no
+                    // continuation left to offer until real tool progress
+                    // resets the budget. A
                     // continuation can also only do the work it promises when
                     // the next step may still call tools: when that step is
                     // already the final one the cycle is spent and no call is

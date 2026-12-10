@@ -15,9 +15,12 @@
 
 use ox_schema::support::FinishReason;
 
-/// Continuations one turn may spend on a stalled Muse-family step. Bounded at
-/// the same scale as the output-length strikes so a model that never calls a
-/// tool cannot keep a turn alive.
+/// Consecutive stall continuations one turn may spend on a Muse-family step.
+/// Bounded at the same scale as the output-length strikes so a model that
+/// never calls a tool cannot keep a turn alive. The drain resets the count on
+/// a step that settles tool work and continues the turn, so stalls the model
+/// did not earn with progress are what the budget bounds — not stalls spread
+/// across a long turn that is making real progress in between.
 ///
 /// Exposed because the drain checks it as a cheap fact before paying for the
 /// two transcript reads the verdict needs: an exhausted budget is a Stop
