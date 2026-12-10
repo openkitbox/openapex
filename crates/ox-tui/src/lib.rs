@@ -1,4 +1,4 @@
-//! ox-tui — fx-style inline/scrollback client for the ox HTTP/SSE API.
+//! ox-tui — fx-style inline/scrollback client for ox's local JSON-RPC.
 //!
 //! Default rendering is inline: conversation scrolls into the terminal's real
 //! scrollback instead of painting an alternate screen. There is a shadow
@@ -9,7 +9,7 @@
 //! surfaces that need the alternate screen).
 //!
 //! Module boundaries (dependencies point one way):
-//! - `transport`: HTTP/SSE to ox; no display knowledge.
+//! - `transport`: NDJSON JSON-RPC over the local Unix socket; no display knowledge.
 //! - `vt`: shadow grid, ANSI byte parsing, cell diff, owed-bytes queue.
 //! - `model`: transcript entries, streaming append, publication floor.
 //! - `paint`: raw bytes -> `PaintEvent` (markdown, tool groups).

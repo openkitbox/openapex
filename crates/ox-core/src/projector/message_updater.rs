@@ -963,8 +963,7 @@ pub async fn run(tx: &Connection, env: &EventEnvelope<SessionEventData>) -> Resu
                     // arguments, which were restored to plaintext locally.
                     // Scrub the structured payload before it reaches SQLite
                     // or the HTTP projection.
-                    let scrubbed_error: SessionError =
-                        scrub_via_json(error);
+                    let scrubbed_error: SessionError = scrub_via_json(error);
                     let scrubbed_content: Option<Vec<Content>> =
                         content.as_ref().map(scrub_via_json);
                     *tool.state = ToolState::Error {

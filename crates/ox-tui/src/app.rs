@@ -5,7 +5,7 @@
 
 use std::io::{self, Read, Write};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
@@ -18,15 +18,13 @@ use crate::model::{EntryKind, TranscriptStore};
 use crate::paint::MarkdownProcessor;
 use crate::paint::markdown::sanitize_visible;
 use crate::term::{AltScreen, ProgramStatus, ResumeReport};
-use crate::transport::{EventStream, Frame, OxClient};
+use crate::transport::{Frame, RpcClient};
 use crate::vt::{Grid, OwedBytes, diff_grids};
 
 /// Runtime options parsed from the CLI.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Explicit `--server` base URL (None = discovery).
-    pub server: Option<String>,
-    /// Start/resume this session id (None = create new).
+    /// Resume this session id (None = create a new one in the cwd).
     pub session: Option<String>,
     /// Working directory sent to the server (defaults to cwd).
     pub directory: Option<String>,
@@ -52,6 +50,7 @@ pub struct App {
     pending_approval_decision: Option<(String, &'static str)>,
     session_id: Option<String>,
     now_ms: u64,
+    catalog: Option<Value>,
 }
 
 impl App {
@@ -75,6 +74,7 @@ impl App {
             pending_approval_decision: None,
             session_id: None,
             now_ms: 0,
+            catalog: None,
         }
     }
 
@@ -288,6 +288,16 @@ impl App {
         std::mem::take(&mut self.pending_interrupt)
     }
 
+    /// Install the catalog fetched at startup via `catalog.list`.
+    pub fn set_catalog(&mut self, catalog: Option<Value>) {
+        self.catalog = catalog;
+    }
+
+    #[must_use]
+    pub fn catalog(&self) -> Option<&Value> {
+        self.catalog.as_ref()
+    }
+
     #[must_use]
     pub fn viewport(&self) -> Viewport {
         self.viewport
@@ -466,22 +476,97 @@ impl App {
 
     /// Post the pending prompt/interrupt. Event consumption lives in the
     /// async loop's `select!`, so a key press can commit a frame without
-    /// waiting for the next SSE event.
-    pub async fn dispatch(&mut self, client: &OxClient) -> Result<()> {
+    /// waiting for the next RPC event.
+    pub async fn dispatch(&mut self, client: &RpcClient) -> Result<()> {
         if let Some(prompt) = self.take_prompt() {
-            let body = serde_json::json!({ "text": prompt });
+            let session = self.session_id.as_deref().unwrap_or("new");
             client
-                .post_prompt(self.session_id.as_deref().unwrap_or("new"), &body)
+                .call(
+                    "session.submit",
+                    serde_json::json!({ "sessionID": session, "text": prompt }),
+                )
                 .await?;
         }
         if self.take_interrupt() {
+            let session = self.session_id.as_deref().unwrap_or("new");
             client
-                .post_interrupt(self.session_id.as_deref().unwrap_or("new"))
+                .call(
+                    "session.interrupt",
+                    serde_json::json!({ "sessionID": session }),
+                )
                 .await
                 .ok();
         }
         Ok(())
     }
+}
+
+/// The RPC socket lives under the configured ox home.
+fn rpc_socket_path() -> std::path::PathBuf {
+    ox_schema::paths::run_dir().join("ox-rpc.sock")
+}
+
+async fn probe_rpc_socket(path: &std::path::Path) -> bool {
+    tokio::net::UnixStream::connect(path).await.is_ok()
+}
+
+async fn wait_for_rpc_socket(path: &std::path::Path) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if probe_rpc_socket(path).await {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("ox-tui: spawned server did not open the RPC socket in 30s")
+}
+
+/// Spawn `ox serve` when no RPC socket is live. The child is owned by the
+/// process and killed on drop; an existing server is never restarted.
+struct ServerChildGuard {
+    child: std::process::Child,
+}
+
+impl Drop for ServerChildGuard {
+    fn drop(&mut self) {
+        // Best-effort: never leave a server we started running after exit.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_server() -> Result<ServerChildGuard> {
+    use std::process::{Command, Stdio};
+    let candidates =
+        std::iter::once(std::env::var_os("OX_SERVER_BIN").map(std::path::PathBuf::from))
+            .chain(std::iter::once(std::env::current_exe().ok().and_then(
+                |exe| {
+                    exe.parent()
+                        .map(|parent| parent.join(if cfg!(windows) { "ox.exe" } else { "ox" }))
+                },
+            )))
+            .chain(std::iter::once(std::path::PathBuf::from("ox").into()))
+            .flatten();
+    let mut last_error = None;
+    for candidate in candidates {
+        let mut command = Command::new(&candidate);
+        command
+            .arg("serve")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match command.spawn() {
+            Ok(child) => return Ok(ServerChildGuard { child }),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "ox-tui: no RPC socket and no usable ox server binary ({}); set OX_SERVER_BIN",
+        last_error
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "not found".to_owned())
+    ))
 }
 
 /// Raw mode guard: canonical input/ECHO/signals are disabled while the TUI
@@ -533,8 +618,33 @@ pub async fn run(opts: Options) -> Result<()> {
         Some(directory) => directory,
         None => std::env::current_dir()?.to_string_lossy().into_owned(),
     };
-    let mut client = OxClient::connect(opts.server.clone(), directory).await?;
-    let session = opts.session.unwrap_or_else(|| "new".to_owned());
+    // 1. Locate the local RPC socket; spawn a server only when none accepts
+    //    connections. Never unlink or kill a socket/process we did not create.
+    let socket = rpc_socket_path();
+    let _server_guard = if probe_rpc_socket(&socket).await {
+        None
+    } else {
+        let guard = spawn_server()?;
+        wait_for_rpc_socket(&socket).await?;
+        Some(guard)
+    };
+    // 2. Handshake binds `directory` to this connection; the echoed
+    //    directory is the single source for catalog/session calls.
+    let client = RpcClient::connect(&socket, &directory).await?;
+    // 3. Resume the given session or create one in the current directory.
+    let session = match opts.session {
+        Some(id) => id,
+        None => {
+            let created = client
+                .call("session.create", serde_json::json!({ "title": "ox-tui" }))
+                .await?;
+            created
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("session.create result has no id"))?
+                .to_owned()
+        }
+    };
     let viewport = Viewport {
         cols: 80,
         rows: 24,
@@ -542,8 +652,13 @@ pub async fn run(opts: Options) -> Result<()> {
     };
     let mut app = App::new(viewport);
     app.session_id = Some(session.clone());
-    let mut stream =
-        EventStream::open(client.http(), client.base(), Some(&session), Some(0)).await?;
+    let mut stream = client.subscribe(&session, -1).await?;
+    // Catalog is fetched once at startup via the RPC-native synthetic method.
+    let catalog = client
+        .call("catalog.list", serde_json::json!({}))
+        .await
+        .ok();
+    app.set_catalog(catalog);
 
     // Drop guard first: every return path restores the terminal modes.
     let _raw = RawMode::enter();
@@ -560,7 +675,7 @@ pub async fn run(opts: Options) -> Result<()> {
     tty.flush()?;
 
     // Non-blocking stdin: a blocking reader on a dedicated thread feeds a
-    // channel so the async loop can wait on input and SSE simultaneously.
+    // channel so the async loop can wait on input and RPC events simultaneously.
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
     tokio::task::spawn_blocking(move || {
         let mut stdin = io::stdin();
@@ -594,6 +709,18 @@ pub async fn run(opts: Options) -> Result<()> {
             }
             frame = stream.next() => {
                 match frame? {
+                    Some(frame) if frame.kind == "event.subscription.ended" => {
+                        // Backpressure or shutdown ends this subscription.
+                        // Resume from the higher of the reported seq and the
+                        // last applied event; never replay backwards.
+                        let after = frame
+                            .seq
+                            .into_iter()
+                            .chain(app.last_seq())
+                            .max()
+                            .unwrap_or(-1);
+                        stream = client.subscribe(&session, after).await?;
+                    }
                     Some(frame) => {
                         // Scoped replay can deliver durable rows already
                         // seen; never move the cursor backwards.
@@ -605,7 +732,13 @@ pub async fn run(opts: Options) -> Result<()> {
                             app.on_event(&frame);
                         }
                     }
-                    None => break,
+                    None => {
+                        // The end notification drops the only sender, so the
+                        // channel closes right after it. Reconnect from the
+                        // last applied seq instead of leaving the TUI.
+                        let after = app.last_seq().unwrap_or(-1);
+                        stream = client.subscribe(&session, after).await?;
+                    }
                 }
             }
             _ = sigwinch.recv() => {
@@ -616,14 +749,6 @@ pub async fn run(opts: Options) -> Result<()> {
                     continue;
                 }
             }
-        }
-        // Adopt the directory the server echoed in catalog responses.
-        if let Ok(catalog) = client.list_catalog("api/model").await
-            && let Some(dir) = catalog
-                .pointer("/location/directory")
-                .and_then(Value::as_str)
-        {
-            client.adopt_directory(dir);
         }
         app.dispatch(&client).await?;
         shadow = app.commit_frame(&shadow, &mut tty)?;
@@ -640,7 +765,14 @@ pub async fn run(opts: Options) -> Result<()> {
                 });
             if allowed {
                 client
-                    .post_permission_reply(&session, &id, decision, None)
+                    .call(
+                        "permission.reply",
+                        serde_json::json!({
+                            "sessionID": session,
+                            "requestID": id,
+                            "decision": decision,
+                        }),
+                    )
                     .await?;
             }
         }

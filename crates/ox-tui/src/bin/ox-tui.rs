@@ -5,7 +5,7 @@
 //! rule trusts this binary):
 //!
 //! ```text
-//! ox-tui [--server <url>] [--session <id>] [--directory <dir>]
+//! ox-tui [--session <id>] [--directory <dir>]
 //! ```
 
 use std::process::ExitCode;
@@ -21,17 +21,15 @@ fn main() -> ExitCode {
 }
 
 fn real_main() -> anyhow::Result<()> {
-    let mut server = None;
     let mut session = None;
     let mut directory = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--server" | "-s" => server = args.next(),
             "--session" => session = args.next(),
             "--directory" | "-d" => directory = args.next(),
             "--help" | "-h" => {
-                println!("ox-tui [--server <url>] [--session <id>] [--directory <dir>]");
+                println!("ox-tui [--session <id>] [--directory <dir>]");
                 return Ok(());
             }
             other => anyhow::bail!("ox-tui: unknown argument `{other}`"),
@@ -41,7 +39,6 @@ fn real_main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(ox_tui::app::run(ox_tui::app::Options {
-        server,
         session,
         directory,
     }))

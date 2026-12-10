@@ -199,8 +199,16 @@ fn credential_bearing(url: &reqwest::Url) -> bool {
             .any(|part| {
                 matches!(
                     part,
-                    "key" | "token" | "secret" | "password" | "passwd" | "auth"
-                        | "signature" | "sig" | "session" | "apikey"
+                    "key"
+                        | "token"
+                        | "secret"
+                        | "password"
+                        | "passwd"
+                        | "auth"
+                        | "signature"
+                        | "sig"
+                        | "session"
+                        | "apikey"
                 )
             })
     })

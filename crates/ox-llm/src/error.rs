@@ -75,7 +75,8 @@ impl ChatError {
         let status = response.status().as_u16();
         let retry_after = retry_after(response.headers(), jiff::Timestamp::now());
         let body = response.bytes().await.unwrap_or_default();
-        let mut snippet = ox_context::redact::scrub_text(&String::from_utf8_lossy(&body)).into_owned();
+        let mut snippet =
+            ox_context::redact::scrub_text(&String::from_utf8_lossy(&body)).into_owned();
         let mut end = snippet.len().min(HTTP_BODY_SNIPPET_BYTES);
         while !snippet.is_char_boundary(end) {
             end -= 1;

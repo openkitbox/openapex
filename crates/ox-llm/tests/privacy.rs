@@ -24,7 +24,7 @@ impl Chat for FakeChat {
         let reply = Arc::clone(&self.reply);
         let request = request.clone();
         Box::pin(async move {
-            *seen.lock().unwrap() = Some(request.clone());
+            *seen.lock().expect("privacy test seen lock") = Some(request.clone());
             let events = reply(&request);
             Ok(Box::pin(futures_util::stream::iter(events)) as BoxChatStream)
         })
@@ -79,7 +79,13 @@ async fn masks_outbound_and_restores_a_split_placeholder() {
     let stream = chat.stream_chat(&request).await.expect("stream");
     let events: Vec<_> = stream.collect().await;
 
-    let sent = user_text(&seen.lock().unwrap().as_ref().unwrap()).to_owned();
+    let sent = user_text(
+        seen.lock()
+            .expect("privacy test seen lock")
+            .as_ref()
+            .expect("prompt captured"),
+    )
+    .to_owned();
     assert!(!sent.contains("sk-testprivacy0123456789abcdef"));
     assert!(sent.contains("<COMMON_SECRET_"));
 

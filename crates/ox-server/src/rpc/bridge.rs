@@ -17,6 +17,10 @@ use salvo::http::{Body as _, Method, ReqBody, Request, Response, StatusCode};
 use salvo::{ConnCtrl, Service};
 use serde_json::{Map, Value, json};
 
+use crate::api::AppState;
+use ox_llm::config::builtin;
+use ox_llm::model_catalog::{ModelCatalog, ModelEntry};
+
 use super::methods;
 use super::protocol::{ErrorCode, RpcError, reject_unknown_params};
 
@@ -115,6 +119,116 @@ pub(crate) fn prepare(name: &str, params: &Map<String, Value>) -> Result<Prepare
         .transpose()
         .map_err(|_| RpcError::new(ErrorCode::InvalidParams))?;
     Ok(PreparedCall { method, uri, body })
+}
+
+/// Read-only synthetic catalog for local RPC clients. A single config snapshot
+/// feeds all three lists so models and providers cannot disagree; the projection
+/// mirrors the HTTP catalog envelopes minus their `location` wrapper.
+pub(crate) async fn catalog_list(
+    state: &AppState,
+    params: Option<&Map<String, Value>>,
+) -> Result<Value, RpcError> {
+    let empty = Map::new();
+    reject_unknown_params(params.unwrap_or(&empty), &[])?;
+    let services = state.services();
+    let entries = services.model_catalog.entries().await;
+    catalog_value(&entries, &services.model_catalog)
+}
+
+fn catalog_value(entries: &[ModelEntry], catalog: &ModelCatalog) -> Result<Value, RpcError> {
+    let models = entries
+        .iter()
+        .map(|entry| model_value(entry, catalog))
+        .collect::<Vec<_>>();
+    let mut providers = Vec::new();
+    for entry in entries {
+        if providers
+            .iter()
+            .any(|provider: &Value| provider["id"].as_str() == Some(entry.provider.as_str()))
+        {
+            continue;
+        }
+        providers.push(json!({
+            "id": entry.provider,
+            "name": provider_name(&entry.provider),
+            "activation": "auto",
+            "package": "@ai-sdk/openai-compatible",
+        }));
+    }
+    let mut agents = Vec::new();
+    for agent in ox_tools::agent::all() {
+        let permissions = serde_json::to_value(agent.permissions)
+            .map_err(|_| RpcError::new(ErrorCode::InternalError))?;
+        let mode = match agent.mode {
+            ox_tools::agent::Mode::Primary => "primary",
+            ox_tools::agent::Mode::Subagent => "subagent",
+        };
+        agents.push(json!({
+            "id": agent.id,
+            "name": agent.id,
+            "request": { "settings": {}, "headers": {}, "body": {} },
+            "mode": mode,
+            "hidden": false,
+            "permissions": permissions,
+        }));
+    }
+    Ok(json!({ "models": models, "agents": agents, "providers": providers }))
+}
+
+fn model_value(model: &ModelEntry, catalog: &ModelCatalog) -> Value {
+    let variants: Vec<Value> = if model.reasoning {
+        model
+            .supported_reasoning_levels
+            .iter()
+            .map(|level| json!({ "id": level.effort }))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    json!({
+        "id": model.id,
+        "modelID": model.id,
+        "providerID": model.provider,
+        "name": model.name.clone().unwrap_or_else(|| model.id.clone()),
+        "type": model.model_type.clone().unwrap_or_else(|| "chat".to_owned()),
+        "capabilities": {
+            "tools": true,
+            "temperature": model.temperature.unwrap_or(false),
+            "input": modalities(&model.input_modalities),
+            "output": modalities(&model.output_modalities),
+        },
+        "variants": variants,
+        "time": { "released": 0 },
+        "cost": [],
+        "status": "active",
+        "enabled": true,
+        "limit": {
+            "context": catalog
+                .window_of_for(&model.provider, &model.id)
+                .map_or_else(|| model.context.unwrap_or(0), i64::from),
+            "input": model.input.unwrap_or(0),
+            "output": model.output.unwrap_or(0),
+        },
+    })
+}
+
+fn modalities(reported: &[String]) -> Vec<String> {
+    if reported.is_empty() {
+        vec!["text".to_owned()]
+    } else {
+        reported.to_vec()
+    }
+}
+
+fn provider_name(provider: &str) -> String {
+    if let Some(builtin) = builtin(provider) {
+        return builtin.label.to_owned();
+    }
+    let mut chars = provider.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 /// Unwrap the HTTP envelope: RPC results carry `data`, not the catalog-shaped
@@ -268,4 +382,55 @@ pub(crate) fn percent_encode_header(raw: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use ox_llm::config::LlmConfig;
+
+    use super::*;
+
+    fn mock_entry() -> ModelEntry {
+        ModelEntry {
+            provider: "mock".to_owned(),
+            id: "mock-1".to_owned(),
+            name: Some("Mock 1".to_owned()),
+            model_type: None,
+            context: Some(8192),
+            input: None,
+            output: None,
+            input_modalities: Vec::new(),
+            output_modalities: Vec::new(),
+            temperature: None,
+            reasoning: false,
+            supported_reasoning_levels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rpc_catalog_value_has_three_arrays_with_expected_fields() {
+        let catalog = ModelCatalog::new(&LlmConfig::default());
+        let entries = vec![mock_entry()];
+        let before = entries.clone();
+
+        let result = catalog_value(&entries, &catalog).expect("catalog projection succeeds");
+
+        assert!(result["models"].is_array(), "models must be an array");
+        assert!(result["agents"].is_array(), "agents must be an array");
+        assert!(result["providers"].is_array(), "providers must be an array");
+        assert_eq!(result["models"][0]["id"], "mock-1");
+        assert_eq!(result["models"][0]["modelID"], "mock-1");
+        assert_eq!(result["models"][0]["providerID"], "mock");
+        assert_eq!(result["models"][0]["name"], "Mock 1");
+        let agents = result["agents"].as_array().expect("agents is an array");
+        assert!(!agents.is_empty(), "built-in agents must be listed");
+        assert!(
+            agents[0]["id"].as_str().is_some_and(|id| !id.is_empty()),
+            "agent id must be present"
+        );
+        assert_eq!(agents[0]["name"], agents[0]["id"]);
+        assert_eq!(result["providers"][0]["id"], "mock");
+        assert_eq!(result["providers"][0]["name"], "Mock");
+        assert_eq!(entries, before, "projection must not mutate its input");
+    }
 }

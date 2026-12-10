@@ -361,8 +361,9 @@ impl RpcListener {
             match std::fs::read(config_path) {
                 Ok(bytes) => {
                     let mut config: ox_llm::plain_text_service::DevelopmentTextConfig =
-                        serde_json::from_slice(&bytes)
-                            .map_err(|_| anyhow::anyhow!("invalid development text configuration"))?;
+                        serde_json::from_slice(&bytes).map_err(|_| {
+                            anyhow::anyhow!("invalid development text configuration")
+                        })?;
                     config.llm.privacy = state.services().config.llm.privacy.clone();
                     Some(Arc::new(
                         ox_llm::plain_text_service::DevelopmentTextService::new(config)?,

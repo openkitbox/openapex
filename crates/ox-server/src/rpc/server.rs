@@ -278,6 +278,9 @@ impl RequestContext {
     ) -> Result<Value, RpcError> {
         let empty = Map::new();
         let params = params.unwrap_or(&empty);
+        if name == "catalog.list" {
+            return bridge::catalog_list(&self.state, Some(params)).await;
+        }
         if name == "development.text" {
             use ox_llm::plain_text_service::{TextRequest, TextServiceError};
             let service = self

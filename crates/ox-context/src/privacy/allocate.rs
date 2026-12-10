@@ -12,6 +12,7 @@ use super::types::{FindingKind, PlaceholderStyle, Redaction};
 
 const TAG_HEX_LEN: usize = 16; // 64 bits
 const MAX_TRIALS: usize = 64;
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) struct Allocator {
     key: [u8; 32],
@@ -76,8 +77,8 @@ impl Allocator {
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push(char::from_digit((byte >> 4) as u32, 16).unwrap());
-        out.push(char::from_digit((byte & 0xf) as u32, 16).unwrap());
+        out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(HEX_DIGITS[usize::from(byte & 0xf)]));
     }
     out
 }

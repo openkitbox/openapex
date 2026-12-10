@@ -110,3 +110,17 @@ fn enter_sets_pending_prompt_and_escape_does_not_crash() {
     app.on_input(b"\x1b", 200, false).unwrap();
     assert!(!app.take_interrupt());
 }
+
+#[test]
+fn catalog_is_stored_from_rpc_result() {
+    let mut app = new_app();
+    assert!(app.catalog().is_none());
+    app.set_catalog(Some(json!({
+        "models": [{"id": "m1"}],
+        "agents": [{"id": "apex"}],
+        "providers": [{"id": "p1"}],
+    })));
+    let catalog = app.catalog().expect("catalog installed");
+    assert_eq!(catalog["models"][0]["id"], "m1");
+    assert_eq!(catalog["agents"][0]["id"], "apex");
+}

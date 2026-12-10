@@ -114,12 +114,10 @@ impl PlainTextClient {
             return Err(PlainTextError::EmptyInput);
         }
         let (sent, redactions) = match &self.privacy {
-            Some(layer) => layer
-                .mask_text(text)
-                .map_err(|error| match error {
-                    crate::error::ChatError::PrivacyBlocked => PlainTextError::PrivacyBlocked,
-                    _ => PlainTextError::RequestConfiguration,
-                })?,
+            Some(layer) => layer.mask_text(text).map_err(|error| match error {
+                crate::error::ChatError::PrivacyBlocked => PlainTextError::PrivacyBlocked,
+                _ => PlainTextError::RequestConfiguration,
+            })?,
             None => (text.to_owned(), ox_context::privacy::Redactions::new()),
         };
         let mut request = self.http.post(&self.endpoint).json(&json!({

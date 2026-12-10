@@ -34,6 +34,7 @@ impl FindingKind {
 
     /// Strict config parsing. Unknown spellings are errors, not silent custom
     /// kinds: a typo in `kinds` must never disable detection.
+    #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "COMMON_SECRET" | "SECRET" => Some(Self::CommonSecret),
@@ -95,6 +96,7 @@ impl Decision {
         }
     }
 
+    #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "allow" => Some(Self::Allow),
@@ -180,6 +182,12 @@ impl Redactions {
             restored = restored.replace(placeholder, &redaction.value);
         }
         restored
+    }
+}
+
+impl Default for Redactions {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

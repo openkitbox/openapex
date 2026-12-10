@@ -175,17 +175,19 @@ mod tests {
 
     #[test]
     fn partially_overlapping_findings_merge_and_hide_the_tail() {
-        let mut policy = Policy::default();
-        policy.rules = vec![
-            CustomRule::Regex {
-                kind: "AAA".to_owned(),
-                regex: r"ABC\d{4}".to_owned(),
-            },
-            CustomRule::Regex {
-                kind: "BBB".to_owned(),
-                regex: r"\d{4}DEF".to_owned(),
-            },
-        ];
+        let policy = Policy {
+            rules: vec![
+                CustomRule::Regex {
+                    kind: "AAA".to_owned(),
+                    regex: r"ABC\d{4}".to_owned(),
+                },
+                CustomRule::Regex {
+                    kind: "BBB".to_owned(),
+                    regex: r"\d{4}DEF".to_owned(),
+                },
+            ],
+            ..Default::default()
+        };
         let mut engine = Engine::new(policy, [11u8; 32]).unwrap();
         let result = engine.inspect(vec![segment("ABC1234DEF")]).unwrap();
         assert!(!result.body.contains("ABC"));
@@ -195,8 +197,10 @@ mod tests {
 
     #[test]
     fn allow_entry_skips_personal_but_never_secret() {
-        let mut policy = Policy::default();
-        policy.allow = vec!["example.com".to_owned()];
+        let policy = Policy {
+            allow: vec!["example.com".to_owned()],
+            ..Default::default()
+        };
         let mut engine = Engine::new(policy, [2u8; 32]).unwrap();
         let result = engine
             .inspect(vec![segment(
@@ -220,11 +224,13 @@ mod tests {
 
     #[test]
     fn custom_regex_can_be_validated_and_applied() {
-        let mut policy = Policy::default();
-        policy.rules = vec![CustomRule::Regex {
-            kind: "TICKET".to_owned(),
-            regex: r"TKT-\d{6}".to_owned(),
-        }];
+        let policy = Policy {
+            rules: vec![CustomRule::Regex {
+                kind: "TICKET".to_owned(),
+                regex: r"TKT-\d{6}".to_owned(),
+            }],
+            ..Default::default()
+        };
         let mut engine = Engine::new(policy, [3u8; 32]).unwrap();
         let result = engine.inspect(vec![segment("ticket TKT-123456")]).unwrap();
         assert!(!result.body.contains("TKT-123456"));
@@ -238,18 +244,22 @@ mod tests {
 
     #[test]
     fn rejects_regex_matching_empty_string() {
-        let mut policy = Policy::default();
-        policy.rules = vec![CustomRule::Regex {
-            kind: "BAD".to_owned(),
-            regex: "a*".to_owned(),
-        }];
+        let policy = Policy {
+            rules: vec![CustomRule::Regex {
+                kind: "BAD".to_owned(),
+                regex: "a*".to_owned(),
+            }],
+            ..Default::default()
+        };
         assert!(Engine::new(policy, [4u8; 32]).is_err());
     }
 
     #[test]
     fn disabled_policy_passes_through() {
-        let mut policy = Policy::default();
-        policy.enabled = false;
+        let policy = Policy {
+            enabled: false,
+            ..Default::default()
+        };
         let mut engine = Engine::new(policy, [5u8; 32]).unwrap();
         let result = engine
             .inspect(vec![segment("sk-abcdefghijklmnopqrst")])
@@ -271,8 +281,10 @@ mod tests {
 
     #[test]
     fn token_style_is_supported() {
-        let mut policy = Policy::default();
-        policy.style = PlaceholderStyle::Token;
+        let policy = Policy {
+            style: PlaceholderStyle::Token,
+            ..Default::default()
+        };
         let mut engine = Engine::new(policy, [6u8; 32]).unwrap();
         let result = engine.inspect(vec![segment("alice@example.com")]).unwrap();
         assert!(result.body.starts_with("<EMAIL_"));
@@ -287,9 +299,7 @@ mod warn_tests {
     #[test]
     fn warn_reports_but_still_masks() {
         let mut policy = Policy::default();
-        policy
-            .actions
-            .insert(FindingKind::Email, Decision::Warn);
+        policy.actions.insert(FindingKind::Email, Decision::Warn);
         let mut engine = Engine::new(policy, [12u8; 32]).unwrap();
         let result = engine
             .inspect(vec![Segment {

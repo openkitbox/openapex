@@ -72,6 +72,7 @@ pub(crate) static METHODS: &[MethodSpec] = &[
         "development.text",
         "explicit development configuration only",
     ),
+    synthetic("catalog.list", "native catalog for local clients"),
     // --- /ox (api.rs:1005-1013) ---------------------------------------------
     hidden("POST", "/ox/location", "not exposed (api.rs:1007)"),
     hidden("GET", "/ox/directories", "not exposed (api.rs:1008)"),
@@ -514,4 +515,20 @@ pub(crate) struct HelloError {
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct HelloErrorData {
     pub(crate) field: &'static str,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_catalog_list_is_exposed_synthetic() {
+        let spec = find("catalog.list").expect("catalog.list is an exposed synthetic method");
+        assert_eq!(spec.http, "-", "a synthetic method has no HTTP verb");
+        assert_eq!(spec.path, "-", "a synthetic method has no HTTP path");
+        assert!(
+            spec.exposed,
+            "catalog.list must be callable by local clients"
+        );
+    }
 }

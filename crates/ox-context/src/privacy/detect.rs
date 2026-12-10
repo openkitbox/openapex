@@ -22,7 +22,7 @@ pub(crate) const SECRET_PATTERNS: [&str; 6] = [
 static SECRET_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     SECRET_PATTERNS
         .iter()
-        .map(|p| Regex::new(p).unwrap())
+        .map(|p| Regex::new(p).expect("literal regex is known valid"))
         .collect()
 });
 
@@ -30,25 +30,26 @@ fn personal_rules() -> &'static [(Regex, FindingKind)] {
     static RULES: LazyLock<Vec<(Regex, FindingKind)>> = LazyLock::new(|| {
         vec![
             (
-                Regex::new(r"(?i)[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}(?-u:\b)").unwrap(),
+                Regex::new(r"(?i)[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}(?-u:\b)")
+                    .expect("literal regex is known valid"),
                 FindingKind::Email,
             ),
             (
                 Regex::new(r"(?:\+?\d{1,3}[ .-]?)?(?:\(\d{2,4}\)|\d{2,4})[ .-]?\d{3,4}[ .-]?\d{4}")
-                    .unwrap(),
+                    .expect("literal regex is known valid"),
                 FindingKind::Phone,
             ),
             (
-                Regex::new(r"(?:\d[ -]?){13,19}").unwrap(),
+                Regex::new(r"(?:\d[ -]?){13,19}").expect("literal regex is known valid"),
                 FindingKind::PaymentCard,
             ),
             (
                 Regex::new(r"(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)")
-                    .unwrap(),
+                    .expect("literal regex is known valid"),
                 FindingKind::IpAddress,
             ),
             (
-                Regex::new(r#"https?://[^\s"'<>),;]+"#).unwrap(),
+                Regex::new(r#"https?://[^\s"'<>),;]+"#).expect("literal regex is known valid"),
                 FindingKind::Url,
             ),
         ]
@@ -60,7 +61,7 @@ fn personal_rules() -> &'static [(Regex, FindingKind)] {
 /// from the generic `Url` rule so ordinary links stay usable by default.
 fn credential_url_regex() -> &'static Regex {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"https?://[^\s'"<>),;]+"#).unwrap()
+        Regex::new(r#"https?://[^\s'"<>),;]+"#).expect("literal regex is known valid")
     });
     &RE
 }
@@ -76,15 +77,28 @@ fn secret_query_key(name: &str) -> bool {
         .any(|part| {
             matches!(
                 part,
-                "key" | "token" | "secret" | "password" | "passwd" | "auth"
-                    | "signature" | "sig" | "session" | "apikey"
+                "key"
+                    | "token"
+                    | "secret"
+                    | "password"
+                    | "passwd"
+                    | "auth"
+                    | "signature"
+                    | "sig"
+                    | "session"
+                    | "apikey"
             )
         })
 }
 
 fn credential_bearing_url(url: &str) -> bool {
     let authority = url.split("://").nth(1).unwrap_or(url);
-    if authority.split(['?', '#']).next().unwrap_or(authority).contains('@') {
+    if authority
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(authority)
+        .contains('@')
+    {
         return true;
     }
     let Some((_, query)) = url.split_once('?') else {
@@ -196,7 +210,7 @@ fn luhn_ok(value: &str) -> bool {
         };
         sum += value;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 #[cfg(test)]
@@ -215,8 +229,10 @@ mod tests {
 
     #[test]
     fn words_report_every_occurrence() {
-        let mut policy = Policy::default();
-        policy.words = vec!["INTERNAL".to_owned()];
+        let policy = Policy {
+            words: vec!["INTERNAL".to_owned()],
+            ..Default::default()
+        };
         let segment = Segment {
             value: "INTERNAL one INTERNAL two".to_owned(),
         };
