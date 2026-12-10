@@ -647,4 +647,107 @@ mod tests {
             "pre-list runs survive the first list: a later completion may need them"
         );
     }
+
+    // ---- todo_view against a real (in-memory) database ----
+
+    /// Insert one session row + message rows with explicit seqs, then let
+    /// `todo_view` read them back through its real SQL scan.
+    async fn seed_session(db: &Db, rows: &[(i64, &str, String)]) -> String {
+        let session = "ses_view_test";
+        let conn = db.acquire().await.expect("acquire");
+        conn.execute(
+            "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+             VALUES (?1, 'p1', 'view-test', '/tmp', '1', 0, 0)",
+            (session,),
+        )
+        .await
+        .expect("session row");
+        for (seq, kind, data) in rows {
+            conn.execute(
+                "INSERT INTO session_message
+                 (id, session_id, type, seq, time_created, time_updated, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+                (
+                    format!("msg_{seq}"),
+                    session,
+                    *kind,
+                    *seq,
+                    *seq,
+                    data.as_str(),
+                ),
+            )
+            .await
+            .expect("message row");
+        }
+        session.to_owned()
+    }
+
+    #[tokio::test]
+    async fn todo_view_reads_seeded_transcript() {
+        let db = Db::open_in_memory().await.expect("memory db");
+        let session = seed_session(
+            &db,
+            &[
+                (1, "assistant", stored_row(vec![todo_part("pending")])),
+                (
+                    2,
+                    "assistant",
+                    stored_row(vec![shell_part("cargo test", 0)]),
+                ),
+                (3, "assistant", stored_row(vec![todo_part("completed")])),
+                (4, "assistant", stored_row(vec![todo_part("completed")])),
+            ],
+        )
+        .await;
+        let view = todo_view(&db, &session).await.expect("todo view reads");
+        assert_eq!(
+            view.unverified, 0,
+            "the seeded proving run (seq 2) verifies the seq-3 claim through the real SQL path"
+        );
+        assert_eq!(view.open, 0, "the only item is completed");
+        assert!(
+            !view.has_visible_text,
+            "tool-only tail row carries no visible text"
+        );
+    }
+
+    #[tokio::test]
+    async fn todo_view_unverified_when_run_missing() {
+        let db = Db::open_in_memory().await.expect("memory db");
+        let session = seed_session(
+            &db,
+            &[
+                (1, "assistant", stored_row(vec![todo_part("pending")])),
+                (2, "assistant", stored_row(vec![todo_part("completed")])),
+            ],
+        )
+        .await;
+        let view = todo_view(&db, &session).await.expect("todo view reads");
+        assert_eq!(
+            view.unverified, 1,
+            "an objective completion with no proving run stays unverified"
+        );
+    }
+
+    #[tokio::test]
+    async fn todo_view_has_visible_text_for_text_tail() {
+        let db = Db::open_in_memory().await.expect("memory db");
+        let text_row = stored_row(vec![json!({
+            "type": "text", "text": "working on it"
+        })]);
+        let session = seed_session(
+            &db,
+            &[
+                (1, "assistant", stored_row(vec![todo_part("pending")])),
+                (2, "assistant", text_row),
+            ],
+        )
+        .await;
+        let view = todo_view(&db, &session).await.expect("todo view reads");
+        assert!(
+            view.has_visible_text,
+            "a text part on the tail row reads visible"
+        );
+        assert_eq!(view.open, 1, "the seeded pending item is still open");
+    }
 }
