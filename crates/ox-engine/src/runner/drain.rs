@@ -527,11 +527,11 @@ fn overflow_failure_message(outcome: compaction::BudgetFold, error: &str) -> Str
 /// (upstream `Outcome.OutputLimit`).
 ///
 /// A Muse-family step that stops naturally without calling a tool is not
-/// always finished: when it left a structural sign of unfinished work (an open
-/// todo item, or a fragment of text where an answer belongs) the turn is
+/// always finished: when it left a structural sign of unfinished work (open
+/// or unverified todo items, or no visible text after real tool work) the turn is
 /// re-entered, twice at most, with the continuation prompt and — only on models
 /// whose endpoint accepts a `tool_choice` other than `auto` — a forced tool
-/// call (`muse::stall_verdict`, `muse::accepts_tool_choice_override`). A Muse
+/// call (`muse::stop_verdict`, `muse::accepts_tool_choice_override`). A Muse
 /// endpoint rejects every other `tool_choice`, so there the prompt text and the
 /// bounded continuation count are the whole enforcement. Any other natural
 /// stop ends the turn as before.
@@ -695,7 +695,7 @@ async fn run_turn(
                     let next_step_is_final =
                         is_final_step(steps, ctx.config.turn.max_steps, wrap_up);
                     if !next_step_is_final
-                        && stall_continues(
+                        && stop_verdict_for(
                             ctx,
                             &params.model.id,
                             finish,
@@ -703,6 +703,7 @@ async fn run_turn(
                             continuations,
                         )
                         .await?
+                            == muse::Verdict::Continue
                     {
                         continuations += 1;
                         ctx.bus
@@ -809,63 +810,55 @@ fn is_final_step(steps_done: u32, max_steps: u32, wrap_up: bool) -> bool {
     wrap_up || (max_steps != 0 && steps_done >= max_steps)
 }
 
-/// Whether this natural stop is a Muse-family stall the turn should continue
-/// (`muse::stall_verdict`), with the two signals the turn does not already
-/// hold read from the tail of its own transcript: the open items of the todo
-/// list and the step's visible text.
+/// The structural stop verdict for one natural stop. The cheap gates decide
+/// `Stop` immediately — a non-Muse family, no tools, or a finish other than
+/// `Stop` — so those stops read nothing and cost what any other stop costs.
 ///
-/// The cheap facts short-circuit first — family, available tools, the finish
-/// reason, and the remaining continuation budget — because any of them alone
-/// decides Stop and the two transcript reads are the part that costs. A Muse
-/// stop of any other kind therefore reads nothing and costs what any other
-/// stop costs. The facts that survive that gate are the ones handed to the
-/// rule; the rule itself is not re-derived here.
+/// The gates are deliberately only a *reading* discipline, never the verdict:
+/// the continuation budget is NOT among them, because exhaustion must yield
+/// `Remind` (the reminder exit below), not a silent `Stop`. Once the gates
+/// pass, the facts are read — the todo view, the wake obligation, and whether
+/// the tail assistant row carries any visible text — and
+/// [`muse::stop_verdict`] arbitrates the budget itself.
 ///
-/// A failed read is treated as "no signal" rather than an error: this is a
-/// completed turn, and a detector that cannot read its evidence must not turn
-/// it into a failed one. `todo_reminder::on_turn_ended` degrades the same way.
-async fn stall_continues(
+/// A failed read degrades to the empty view / no visible text rather than an
+/// error: this is a completed turn, and a detector that cannot read its
+/// evidence must not turn it into a failed one. The reminder path degrades
+/// the same way (`todo_reminder::on_turn_ended`).
+async fn stop_verdict_for(
     ctx: &DrainCtx,
     model_id: &str,
     finish: FinishReason,
     turn_did_work: bool,
     continuations: u32,
-) -> Result<bool> {
-    if !muse::is_muse_family(model_id)
-        || ctx.tools.is_empty()
-        || finish != FinishReason::Stop
-        || continuations >= muse::MAX_CONTINUATIONS
-    {
-        return Ok(false);
+) -> Result<muse::Verdict> {
+    if !muse::is_muse_family(model_id) || ctx.tools.is_empty() || finish != FinishReason::Stop {
+        return Ok(muse::Verdict::Stop);
     }
-    let open_todo = match super::todo_reminder::has_open_items(&ctx.db, &ctx.session_id).await {
-        Ok(open) => open,
+    let view = match super::todo_reminder::todo_view(&ctx.db, &ctx.session_id).await {
+        Ok(view) => view,
         Err(error) => {
-            tracing::debug!(session = %ctx.session_id, %error, "stall check: todo read failed");
-            false
+            tracing::debug!(session = %ctx.session_id, %error, "stop check: todo view read failed");
+            super::todo_reminder::TodoView {
+                open: 0,
+                unverified: 0,
+                awaiting_user: false,
+                has_visible_text: false,
+            }
         }
     };
-    // No assistant row at all and an empty row say the same thing here: the
-    // step produced no visible prose. Both are degenerate (see
-    // [`muse::degenerate_final`]), so `None` deliberately maps to `true` — a
-    // reasoning-only step leaves no visible text and is still a stall.
-    let degenerate_final = match super::step::last_assistant_text(&ctx.db, &ctx.session_id).await {
-        Ok(text) => text.as_deref().is_none_or(muse::degenerate_final),
-        Err(error) => {
-            tracing::debug!(session = %ctx.session_id, %error, "stall check: tail read failed");
-            false
-        }
-    };
-    let facts = muse::StallFacts {
+    let work = muse::OpenWork {
+        open_todo: view.open,
+        verification_pending: view.unverified,
+        pending_wakeup: ctx.tools.owes_wakeup(&ctx.session_id),
+        has_visible_text: view.has_visible_text,
+        turn_did_work,
         muse: true,
         tools_available: true,
-        turn_did_work,
         finish,
-        open_todo,
-        degenerate_final,
         continuations,
     };
-    Ok(muse::stall_verdict(facts) == muse::StallVerdict::Continue)
+    Ok(muse::stop_verdict(work))
 }
 
 /// Reminder injected when the detector first sees a call repeated.

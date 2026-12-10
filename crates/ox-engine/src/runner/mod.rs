@@ -49,6 +49,7 @@ pub mod step;
 mod tasks;
 pub mod title;
 pub(crate) mod todo_reminder;
+pub(crate) mod todo_verification;
 
 /// Reset the todo reminder budget after the todo tool mutates a list. Kept as a
 /// thin wrapper here so the tool does not depend on the reminder module's
