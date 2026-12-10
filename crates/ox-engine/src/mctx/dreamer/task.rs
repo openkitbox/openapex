@@ -123,7 +123,7 @@ impl TaskFailure {
 
     /// The `last_error` text: the class first, so the column is greppable.
     pub(super) fn recorded(&self) -> String {
-        format!("{}: {}", self.class.as_str(), self.message)
+        ox_context::redact::scrub_text(&format!("{}: {}", self.class.as_str(), self.message)).into_owned()
     }
 }
 

@@ -169,3 +169,17 @@ retention_days = 7
 # Consecutive model calls allowed in one turn; 0 means unlimited.
 [turn]
 max_steps = 500
+
+# Sensitive information filtering (enabled by default).
+[privacy]
+enabled = true
+personal = true
+style = "natural"
+words = []
+allow = []
+actions = {}
+
+# Each rule needs exactly one of prefix or regex.
+# [[privacy.rules]]
+# kind = "TICKET"
+# regex = "TKT-[0-9]{6}"

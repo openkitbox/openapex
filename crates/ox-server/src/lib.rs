@@ -191,7 +191,10 @@ async fn build_state_with_mode(
     // One embedder for both consumers: the memory tools embed writes inline, and
     // the coverage sweep embeds whatever the write path missed.
     let embedder = if config.magic_context.enabled {
-        let embedder = mctx::embed::Embedder::from_config(&config.magic_context.embedding);
+        let embedder = mctx::embed::Embedder::from_config(
+            &config.magic_context.embedding,
+            config.llm.privacy.clone(),
+        );
         tools.register_mctx(db.clone(), embedder.clone());
         embedder
     } else {
@@ -355,7 +358,9 @@ impl RpcListener {
             let config_path = ox_schema::paths::ox_home().join("development-text.json");
             match std::fs::read(config_path) {
                 Ok(bytes) => {
-                    let config = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid development text configuration"))?;
+                    let mut config: ox_llm::plain_text_service::DevelopmentTextConfig =
+                        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid development text configuration"))?;
+                    config.llm.privacy = state.services().config.llm.privacy.clone();
                     Some(Arc::new(ox_llm::plain_text_service::DevelopmentTextService::new(config)?))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,

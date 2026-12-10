@@ -202,7 +202,9 @@ pub fn invalid_arguments(tool: &str, issues: &[(&str, String)], input: &Value) -
     }
     fail(format!(
         "Invalid arguments for tool \"{tool}\":\n{details}\n\nArguments provided:\n{}\n\nUpdate the arguments and call the tool again.",
-        serde_json::to_string_pretty(input).unwrap_or_else(|_| "{}".to_owned())
+        ox_context::redact::scrub_text(
+            &serde_json::to_string_pretty(input).unwrap_or_else(|_| "{}".to_owned())
+        )
     ))
 }
 

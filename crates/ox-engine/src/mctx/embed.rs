@@ -16,6 +16,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 
+use ox_llm::privacy::PrivacyLayer;
+
 use super::EmbeddingConfig;
 
 /// Inputs per request: a batch is exactly one endpoint call, and it is also the
@@ -35,13 +37,17 @@ pub struct Embedder {
     identity: String,
     query_instruction: Option<String>,
     document_prefix: Option<String>,
+    privacy: Option<Arc<PrivacyLayer>>,
 }
 
 impl Embedder {
     /// Build from config, or `None` when semantic search is off or the config
     /// is incomplete.
     #[must_use]
-    pub fn from_config(config: &EmbeddingConfig) -> Option<Arc<Self>> {
+    pub fn from_config(
+        config: &EmbeddingConfig,
+        privacy: Option<Arc<PrivacyLayer>>,
+    ) -> Option<Arc<Self>> {
         if !config.is_enabled() {
             return None;
         }
@@ -68,6 +74,7 @@ impl Embedder {
                 .document_prefix
                 .clone()
                 .filter(|prefix| !prefix.is_empty()),
+            privacy,
         }))
     }
 
@@ -110,10 +117,22 @@ impl Embedder {
 
     /// One request; vectors are ordered by the response's `index`.
     async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+        let masked = match &self.privacy {
+            Some(layer) => inputs
+                .iter()
+                .map(|input| {
+                    let (masked, _) = layer
+                        .mask_text(input)
+                        .map_err(|error| anyhow::anyhow!("privacy policy: {error}"))?;
+                    Ok(masked)
+                })
+                .collect::<Result<Vec<_>>>()?,
+            None => inputs.to_vec(),
+        };
         let mut request = self
             .client
             .post(format!("{}/embeddings", self.endpoint))
-            .json(&serde_json::json!({ "model": self.model, "input": inputs }));
+            .json(&serde_json::json!({ "model": self.model, "input": masked }));
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
         }
@@ -129,7 +148,7 @@ impl Embedder {
         if !status.is_success() {
             anyhow::bail!(
                 "embeddings endpoint returned HTTP {status}: {}",
-                truncate(&body, 300)
+                ox_context::redact::scrub_text(&truncate(&body, 300))
             );
         }
         let parsed: EmbeddingResponse =

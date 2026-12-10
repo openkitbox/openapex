@@ -43,6 +43,10 @@ pub enum ChatError {
     /// Transport-level failure (connect, read, body decode).
     #[error("transport error: {0}")]
     Transport(#[from] reqwest::Error),
+    /// The privacy policy blocked this request before it reached the endpoint.
+    /// Deterministic and never retried: retrying cannot change the verdict.
+    #[error("request blocked by the privacy policy")]
+    PrivacyBlocked,
     /// The requested model has no candidates: no `[models]` route names it
     /// and no configured endpoint or builtin matches the selected provider.
     #[error("no candidates configured for model `{model}`: add a [models.\"{model}\"] route")]
@@ -71,7 +75,7 @@ impl ChatError {
         let status = response.status().as_u16();
         let retry_after = retry_after(response.headers(), jiff::Timestamp::now());
         let body = response.bytes().await.unwrap_or_default();
-        let mut snippet = String::from_utf8_lossy(&body).into_owned();
+        let mut snippet = ox_context::redact::scrub_text(&String::from_utf8_lossy(&body)).into_owned();
         let mut end = snippet.len().min(HTTP_BODY_SNIPPET_BYTES);
         while !snippet.is_char_boundary(end) {
             end -= 1;

@@ -192,13 +192,14 @@ impl ChunkDecoder {
 
 /// Best-effort human-readable text for an in-band error object.
 fn describe_error(error: &serde_json::Value) -> String {
-    if let Some(message) = error.get("message").and_then(serde_json::Value::as_str) {
-        return message.to_owned();
-    }
-    if let Some(text) = error.as_str() {
-        return text.to_owned();
-    }
-    error.to_string()
+    let message = if let Some(message) = error.get("message").and_then(serde_json::Value::as_str) {
+        message.to_owned()
+    } else if let Some(text) = error.as_str() {
+        text.to_owned()
+    } else {
+        error.to_string()
+    };
+    ox_context::redact::scrub_text(&message).into_owned()
 }
 
 /// Extract usage from the Chat Completions chunk shape: both `prompt_tokens`

@@ -17,7 +17,7 @@ use ox_schema::message::{
     Compaction, CompactionCompleted, CompactionMessage, IdleOutcome, LocationSwitch, Message,
     ShellTime, TimeCreated, ToolState, ToolTime,
 };
-use ox_schema::support::{FinishReason, ModelRef, Record};
+use ox_schema::support::{Content, FinishReason, ModelRef, Record, SessionError};
 
 use super::{apply_usage, insert_message, insert_message_row, touch};
 
@@ -907,10 +907,14 @@ pub async fn run(tx: &Connection, env: &EventEnvelope<SessionEventData>) -> Resu
                     *tool.executed = Some(*executed || (*tool.executed).unwrap_or(false));
                     *tool.provider_result_state = result_state.clone();
                     tool.time.completed = Some(created);
+                    let mut input = input;
+                    for value in input.values_mut() {
+                        ox_context::redact::scrub_json(value);
+                    }
                     *tool.state = ToolState::Completed {
                         input,
-                        content: content.clone(),
-                        metadata: metadata.clone(),
+                        content: scrub_via_json(content),
+                        metadata: scrub_via_json(metadata),
                     };
                 }
             })
@@ -951,10 +955,22 @@ pub async fn run(tx: &Connection, env: &EventEnvelope<SessionEventData>) -> Resu
                     *tool.executed = Some(*executed || (*tool.executed).unwrap_or(false));
                     *tool.provider_result_state = result_state.clone();
                     tool.time.completed = Some(created);
+                    let mut input = input;
+                    for value in input.values_mut() {
+                        ox_context::redact::scrub_json(value);
+                    }
+                    // Errors and tool content can echo the model's tool
+                    // arguments, which were restored to plaintext locally.
+                    // Scrub the structured payload before it reaches SQLite
+                    // or the HTTP projection.
+                    let scrubbed_error: SessionError =
+                        scrub_via_json(error);
+                    let scrubbed_content: Option<Vec<Content>> =
+                        content.as_ref().map(scrub_via_json);
                     *tool.state = ToolState::Error {
                         input,
-                        error: error.clone(),
-                        content: content.clone(),
+                        error: scrubbed_error,
+                        content: scrubbed_content,
                         metadata: metadata.clone(),
                     };
                 }
@@ -1126,6 +1142,12 @@ pub async fn run(tx: &Connection, env: &EventEnvelope<SessionEventData>) -> Resu
 /// Because `AssistantContent::Tool.state` is a `Box<ToolState>`, handlers
 /// assign a fresh `ToolState` (the `DerefMut` on `Box` lets them write
 /// `tool.state = ...` via the struct below).
+fn scrub_via_json<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
+    let mut json = serde_json::to_value(value).expect("schema types serialize");
+    ox_context::redact::scrub_json(&mut json);
+    serde_json::from_value(json).expect("scrubbed schema types deserialize")
+}
+
 fn find_tool_mut<'a>(msg: &'a mut AssistantMessage, id: &str) -> Option<ToolRefMut<'a>> {
     msg.content.iter_mut().find_map(|c| match c {
         AssistantContent::Tool {

@@ -14,6 +14,8 @@
 use serde_json::Value;
 use std::time::Duration;
 
+use ox_context::redact::scrub_text;
+
 use crate::contract::{Tool, ToolContext, ToolOutput};
 use ox_schema::wire::ToolDef;
 
@@ -134,13 +136,16 @@ async fn run(client: &reqwest::Client, _ctx: &ToolContext, input: &Value) -> Too
     let timeout = match validate_timeout(input) {
         Ok(timeout) => timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS as f64),
         Err(Some(output)) => return output,
-        Err(None) => return fail(format!("Unable to fetch {url}")),
+        Err(None) => return fail(format!("Unable to fetch {}", scrub_text(url))),
     };
     // Upstream `assertHttpUrl`: any failure is wrapped below.
     let parsed = match reqwest::Url::parse(url) {
         Ok(parsed) if parsed.scheme() == "http" || parsed.scheme() == "https" => parsed,
-        _ => return fail(format!("Unable to fetch {url}")),
+        _ => return fail(format!("Unable to fetch {}", scrub_text(url))),
     };
+    if credential_bearing(&parsed) {
+        return fail("Unable to fetch URL: credential-bearing URLs are not allowed".to_owned());
+    }
     // Upstream wraps EVERY execution failure as `Unable to fetch {url}`;
     // causes never reach the model.
     let fetched = async {
@@ -173,11 +178,32 @@ async fn run(client: &reqwest::Client, _ctx: &ToolContext, input: &Value) -> Too
     .await;
     let (bytes, content_type) = match fetched {
         Ok(parts) => parts,
-        Err(_) => return fail(format!("Unable to fetch {url}")),
+        Err(_) => return fail(format!("Unable to fetch {}", scrub_text(url))),
     };
     let body = String::from_utf8_lossy(&bytes);
     let content = convert(&body, &content_type, format);
     ok_text(content)
+}
+
+/// Refuse URLs that carry credentials in userinfo or query parameters.
+/// Public web fetching must never send a caller's secret to an arbitrary host.
+fn credential_bearing(url: &reqwest::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return true;
+    }
+    url.query_pairs().any(|(name, _)| {
+        let lowered = name.to_ascii_lowercase();
+        lowered
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .any(|part| {
+                matches!(
+                    part,
+                    "key" | "token" | "secret" | "password" | "passwd" | "auth"
+                        | "signature" | "sig" | "session" | "apikey"
+                )
+            })
+    })
 }
 
 /// Upstream `Input.fields.format` literal decode (default `markdown`).

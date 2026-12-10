@@ -97,7 +97,7 @@ pub(super) fn to_session_error(error: &ChatError) -> SessionError {
             None,
             Some(SessionErrorResponse { body: body.clone() }),
         ),
-        ChatError::NoRoute { .. } => (
+        ChatError::NoRoute { .. } | ChatError::PrivacyBlocked => (
             // A routing configuration error: deterministic, request-shaped,
             // and independent of any endpoint, so it recurs identically on
             // retry — the same bucket as a 4xx rejection.

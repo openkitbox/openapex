@@ -438,6 +438,9 @@ pub struct LlmConfig {
     /// Explicit Messages dialects by endpoint name. Builtins add their
     /// compatibility dialect during [`Self::apply_credentials`].
     pub messages_dialects: BTreeMap<String, MessagesDialect>,
+    /// Optional privacy decorator. Never read from `ox.toml`: the composition
+    /// root attaches it after loading so this crate stays config-agnostic.
+    pub privacy: Option<std::sync::Arc<crate::privacy::PrivacyLayer>>,
 }
 
 impl<'de> Deserialize<'de> for LlmConfig {

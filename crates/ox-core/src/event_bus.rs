@@ -18,6 +18,14 @@ use ox_schema::event::{DurableEnvelope, EventEnvelope, SessionEventData};
 use ox_schema::id;
 use ox_schema::support::{Finite, LocationRef, TokenUsage};
 
+/// Convert a typed event into its broadcast form with every string value
+/// scrubbed. This is the last gate before SSE/JSON clients see event data.
+fn scrubbed_envelope(env: EventEnvelope<SessionEventData>) -> EventEnvelope<Value> {
+    let mut generic = env.into_generic();
+    ox_context::redact::scrub_json(&mut generic.data);
+    generic
+}
+
 /// Broadcast capacity. Subscribers that fall behind get `Lagged`.
 const BROADCAST_CAPACITY: usize = 1024;
 
@@ -341,8 +349,8 @@ impl EventBus {
         .await
         .context("commit fork events")?;
         tx.commit().await.context("commit fork events")?;
-        let _ = self.tx.send(fork_env.into_generic());
-        let _ = self.tx.send(notice_env.into_generic());
+        let _ = self.tx.send(scrubbed_envelope(fork_env));
+        let _ = self.tx.send(scrubbed_envelope(notice_env));
         for action in post_commit {
             let PostCommit::PublishUsage { session_id } = action;
             if let Ok((cost, tokens)) = self.read_usage(&session_id).await {
@@ -360,7 +368,7 @@ impl EventBus {
                     location: None,
                     metadata: None,
                 };
-                let _ = self.tx.send(uenv.into_generic());
+                let _ = self.tx.send(scrubbed_envelope(uenv));
             }
         }
         Ok(())
@@ -437,7 +445,7 @@ impl EventBus {
                 metadata: None,
             };
             // Ignore SendError: no subscribers is fine.
-            let _ = self.tx.send(env.into_generic());
+            let _ = self.tx.send(scrubbed_envelope(env));
             return Ok(true);
         }
 
@@ -536,7 +544,7 @@ impl EventBus {
                 seq,
                 created,
                 type_str.as_str(),
-                data_value.to_string(),
+                ox_context::redact::scrub_json_to_string(&data_value),
             ),
         )
         .await
@@ -545,7 +553,7 @@ impl EventBus {
         tx.commit().await.context("commit durable event")?;
 
         if fanout {
-            let _ = self.tx.send(env.into_generic());
+            let _ = self.tx.send(scrubbed_envelope(env));
         }
 
         // Post-commit secondary effects (ephemeral usage broadcasts).
@@ -567,7 +575,7 @@ impl EventBus {
                             location: None,
                             metadata: None,
                         };
-                        let _ = self.tx.send(uenv.into_generic());
+                        let _ = self.tx.send(scrubbed_envelope(uenv));
                     }
                 }
             }

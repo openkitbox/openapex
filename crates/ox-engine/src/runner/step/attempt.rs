@@ -132,7 +132,8 @@ impl AttemptFailure {
                 ChatError::Http { .. }
                 | ChatError::Upstream(_)
                 // A configuration error, not a stream event.
-                | ChatError::NoRoute { .. },
+                | ChatError::NoRoute { .. }
+                | ChatError::PrivacyBlocked,
             ) => false,
             AttemptFailure::IncompleteStream => true,
             // Retried through the `!published` arm, never as a continuation.

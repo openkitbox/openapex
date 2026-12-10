@@ -162,7 +162,22 @@ pub(super) fn parse_url(base: &str) -> Result<Url> {
         url.query().is_none() && url.fragment().is_none(),
         "ox acp: --server cannot include a query or fragment"
     );
+    if !is_loopback(&url) && std::env::var_os("OX_ACP_ALLOW_REMOTE").is_none() {
+        anyhow::bail!(
+            "ox acp: remote --server requires OX_ACP_ALLOW_REMOTE=1 (prompts are sent in clear text)"
+        );
+    }
     Ok(url)
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host_str() {
+        Some("localhost") => true,
+        Some(host) => host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback()),
+        None => false,
+    }
 }
 
 fn explicit_endpoint(base: &str) -> Result<(String, HeaderMap)> {

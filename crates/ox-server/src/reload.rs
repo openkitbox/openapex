@@ -46,6 +46,8 @@ pub(crate) async fn run(state: &AppState, directory: &str) -> Result<()> {
         .replace(|old| async move {
             let mut next = Config::load_from(state.config_path.clone())
                 .with_context(|| format!("reload {}", state.config_path.display()))?;
+            next.attach_privacy()
+                .with_context(|| format!("reload privacy {}", state.config_path.display()))?;
             // Keys `/connect` stored live in the database, not in `ox.toml`, so
             // every reload re-reads them before the transport is rebuilt —
             // otherwise a hot reload would forget a provider connected in this

@@ -47,7 +47,7 @@ pub(crate) fn classify(error: &ChatError) -> RetryKind {
             _ => RetryKind::Never,
         },
         ChatError::Upstream(_) | ChatError::Sse(_) => RetryKind::Bounded,
-        ChatError::NoRoute { .. } => RetryKind::Never,
+        ChatError::NoRoute { .. } | ChatError::PrivacyBlocked => RetryKind::Never,
     }
 }
 

@@ -437,9 +437,10 @@ impl SseDecoder for MessagesDecoder {
                 let kind = error
                     .and_then(|error| error.get("type"))
                     .and_then(Value::as_str);
+                let scrubbed = ox_context::redact::scrub_text(&message).into_owned();
                 return Err(match kind {
-                    Some(kind) => ChatError::Upstream(format!("{kind}: {message}")),
-                    None => ChatError::Upstream(message),
+                    Some(kind) => ChatError::Upstream(format!("{kind}: {scrubbed}")),
+                    None => ChatError::Upstream(scrubbed),
                 });
             }
             // Forward compatibility: a new event type must not fail the turn.

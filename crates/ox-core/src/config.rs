@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
+use ox_context::privacy::{
+    CustomRule, Decision, FindingKind, PlaceholderStyle, Policy as PrivacyPolicy,
+};
 use ox_schema::permission::Rule;
 
 pub use ox_llm::config::{
@@ -27,6 +30,119 @@ fn default_listen() -> String {
 
 fn default_db_path() -> PathBuf {
     ox_home().join("ox.db")
+}
+
+/// Privacy filtering (`[privacy]` section). Enabled by default: both
+/// persistent secret scrubbing and reversible outbound masking are active.
+/// This type is a pure TOML shape; conversion to the engine's `Policy` lives
+/// in [`PrivacyConfig::to_policy`].
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrivacyConfig {
+    #[serde(default = "default_privacy_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_privacy_personal")]
+    pub personal: bool,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub actions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub words: Vec<String>,
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<PrivacyRuleConfig>,
+    #[serde(default = "default_privacy_style")]
+    pub style: String,
+}
+
+fn default_privacy_enabled() -> bool {
+    true
+}
+fn default_privacy_personal() -> bool {
+    true
+}
+fn default_privacy_style() -> String {
+    "natural".to_owned()
+}
+
+/// One user-defined privacy rule in TOML. `prefix` and `regex` are mutually
+/// exclusive; the engine rejects a rule with both or neither.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrivacyRuleConfig {
+    pub kind: String,
+    pub prefix: Option<String>,
+    pub regex: Option<String>,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            personal: true,
+            kinds: Vec::new(),
+            actions: BTreeMap::new(),
+            words: Vec::new(),
+            allow: Vec::new(),
+            rules: Vec::new(),
+            style: "natural".to_owned(),
+        }
+    }
+}
+
+impl PrivacyConfig {
+    /// Validate and convert to the framework-agnostic engine policy.
+    pub fn to_policy(&self) -> Result<PrivacyPolicy> {
+        let mut policy = PrivacyPolicy {
+            enabled: self.enabled,
+            redact_personal: self.personal,
+            style: match self.style.as_str() {
+                "natural" => PlaceholderStyle::Natural,
+                "token" => PlaceholderStyle::Token,
+                other => bail!("[privacy] style must be 'natural' or 'token', got '{other}'"),
+            },
+            ..PrivacyPolicy::default()
+        };
+        if !self.kinds.is_empty() {
+            policy.kinds = self
+                .kinds
+                .iter()
+                .map(|name| {
+                    FindingKind::parse(name)
+                        .ok_or_else(|| anyhow::anyhow!("[privacy] unknown kind '{name}'"))
+                })
+                .collect::<Result<_>>()?;
+        }
+        for (kind, action) in &self.actions {
+            let kind = FindingKind::parse(kind)
+                .ok_or_else(|| anyhow::anyhow!("[privacy.actions] unknown kind '{kind}'"))?;
+            let action = Decision::parse(action)
+                .ok_or_else(|| anyhow::anyhow!("[privacy.actions] invalid action '{action}'"))?;
+            policy.actions.insert(kind, action);
+        }
+        for rule in &self.rules {
+            let custom = match (&rule.prefix, &rule.regex) {
+                (Some(prefix), None) => CustomRule::Prefix {
+                    kind: rule.kind.clone(),
+                    prefix: prefix.clone(),
+                },
+                (None, Some(regex)) => CustomRule::Regex {
+                    kind: rule.kind.clone(),
+                    regex: regex.clone(),
+                },
+                _ => bail!("[privacy.rules] each rule needs exactly one of prefix or regex"),
+            };
+            policy.rules.push(custom);
+        }
+        policy.words = self.words.clone();
+        policy.allow = self.allow.clone();
+        policy
+            .validate()
+            .map_err(|e| anyhow::anyhow!("[privacy] {e}"))?;
+        Ok(policy)
+    }
 }
 
 /// MCP integration (`[mcp]` section). Servers are keyed by name; the name is
@@ -620,6 +736,10 @@ pub struct Config {
     /// not exist.
     #[serde(default)]
     pub magic_context: MctxConfig,
+    /// Sensitive information filtering (`[privacy]` section). Enabled by
+    /// default.
+    #[serde(default)]
+    pub privacy: PrivacyConfig,
     /// MCP servers (`[mcp]` section). Empty by default: an ox without MCP
     /// configuration advertises the same toolset as before.
     #[serde(default)]
@@ -669,6 +789,7 @@ impl Default for Config {
             listen: default_listen(),
             event_heartbeat_ms: default_event_heartbeat_ms(),
             magic_context: MctxConfig::default(),
+            privacy: PrivacyConfig::default(),
             mcp: McpConfig::default(),
             automations: false,
             timezone: None,
@@ -699,6 +820,83 @@ pub fn user_home() -> PathBuf {
 #[must_use]
 pub fn ox_home() -> PathBuf {
     ox_schema::paths::ox_home()
+}
+
+/// Where the privacy placeholder key lives. Losing it changes every
+/// placeholder, so it is written once with 0600 permissions.
+#[must_use]
+pub fn privacy_key_path() -> PathBuf {
+    ox_home().join("privacy.key")
+}
+
+fn load_or_create_privacy_key(path: &Path) -> Result<[u8; 32]> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            restrict_key_permissions(path)?;
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("privacy key must be exactly 32 bytes"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut key = [0u8; 32];
+            {
+                use rand::RngExt;
+                rand::rng().fill(&mut key);
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            write_new_key(path, &key)?;
+            Ok(key)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn restrict_key_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .context("restrict privacy key permissions")?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn write_new_key(path: &Path, key: &[u8; 32]) -> Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path);
+    match opened {
+        Ok(mut file) => {
+            file.write_all(key)?;
+            Ok(())
+        }
+        // Another process won the race; its key is the one to use.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let bytes = std::fs::read(path)?;
+            if bytes.len() != 32 {
+                anyhow::bail!("privacy key must be exactly 32 bytes");
+            }
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Legacy root-level settings removed from the configuration schema. Serde
@@ -805,7 +1003,29 @@ impl Config {
     /// Load config from the default path, then apply env overrides.
     /// A missing config file is fine — defaults apply.
     pub fn load() -> Result<Self> {
-        Self::load_from(Self::default_path())
+        let mut config = Self::load_from(Self::default_path())?;
+        config.attach_privacy()?;
+        Ok(config)
+    }
+
+    /// Attach the runtime privacy layer. Called by [`Self::load`] and by the
+    /// hot-reload path; [`Self::load_from`] stays side-effect free so tests and
+    /// config parsing never create a key file.
+    pub fn attach_privacy(&mut self) -> Result<()> {
+        let path = privacy_key_path();
+        self.attach_privacy_at(&path)
+    }
+
+    /// [`Self::attach_privacy`] with an explicit key path, so tests do not
+    /// touch the user's `~/.ox/privacy.key`.
+    pub fn attach_privacy_at(&mut self, path: &Path) -> Result<()> {
+        let policy = self.privacy.to_policy()?;
+        let key = load_or_create_privacy_key(path)
+            .with_context(|| format!("loading privacy key {}", path.display()))?;
+        let layer = ox_llm::privacy::PrivacyLayer::new(policy, key)
+            .map_err(|error| anyhow::anyhow!("privacy layer: {error}"))?;
+        self.llm.privacy = Some(std::sync::Arc::new(layer));
+        Ok(())
     }
 
     /// Load config from an explicit path, then apply env overrides.
@@ -849,6 +1069,9 @@ impl Config {
 
     fn validate(&mut self) -> Result<()> {
         self.magic_context = std::mem::take(&mut self.magic_context).validated();
+        // Privacy policy is validated at load time so a bad regex or action
+        // cannot be silently carried into a running server.
+        let _ = self.privacy.to_policy()?;
         self.mcp.validate()?;
         self.mcp.events.validate()?;
         self.permissions.validate()?;

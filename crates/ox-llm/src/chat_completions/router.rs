@@ -22,6 +22,7 @@ use super::limit::LimitedChat;
 use super::wire::ChatRequest;
 use crate::messages::client::MessagesClient;
 use crate::messages::wire::{MessagesDialect, MessagesPolicy};
+use crate::privacy::PrivacyLayer;
 use crate::responses::client::ResponsesClient;
 use crate::responses::options::{ResponsesOptions, merge_options};
 
@@ -56,10 +57,13 @@ impl EndpointRouter {
             let options = config.responses_options_providers.get(name);
             clients.insert(
                 name.clone(),
-                gated(
-                    client_for(provider, config.messages_dialect_for(name), name, options)?,
-                    &provider.limits,
-                    name,
+                with_privacy(
+                    gated(
+                        client_for(provider, config.messages_dialect_for(name), name, options)?,
+                        &provider.limits,
+                        name,
+                    ),
+                    config.privacy.as_ref(),
                 ),
             );
         }
@@ -68,15 +72,18 @@ impl EndpointRouter {
             let options = config.responses_options_providers.get(name);
             clients.insert(
                 name.clone(),
-                gated(
-                    client_for(
-                        &resolved.config,
-                        config.messages_dialect_for(name),
+                with_privacy(
+                    gated(
+                        client_for(
+                            &resolved.config,
+                            config.messages_dialect_for(name),
+                            name,
+                            options,
+                        )?,
+                        &resolved.config.limits,
                         name,
-                        options,
-                    )?,
-                    &resolved.config.limits,
-                    name,
+                    ),
+                    config.privacy.as_ref(),
                 ),
             );
         }
@@ -117,13 +124,16 @@ impl EndpointRouter {
                     .map_err(|error| {
                         ChatError::Upstream(format!("invalid Responses options: {error}"))
                     })?;
-                    Arc::new(ResponsesClient::with_options(
-                        endpoint.base_url.clone(),
-                        endpoint.api_key.clone(),
-                        endpoint.limits.stall_timeout(),
-                        provider.to_owned(),
-                        merged,
-                    )?) as Arc<dyn Chat>
+                    with_privacy(
+                        Arc::new(ResponsesClient::with_options(
+                            endpoint.base_url.clone(),
+                            endpoint.api_key.clone(),
+                            endpoint.limits.stall_timeout(),
+                            provider.to_owned(),
+                            merged,
+                        )?) as Arc<dyn Chat>,
+                        config.privacy.as_ref(),
+                    )
                 }
                 None => Arc::clone(clients.get(provider).ok_or_else(|| {
                     ChatError::Upstream(format!("no configured client for provider `{provider}`"))
@@ -246,6 +256,13 @@ fn config_for<'a>(config: &'a LlmConfig, name: &str) -> Option<&'a ProviderConfi
     config.builtins.get(name).map(|resolved| &resolved.config)
 }
 
+fn with_privacy(chat: Arc<dyn Chat>, privacy: Option<&Arc<PrivacyLayer>>) -> Arc<dyn Chat> {
+    match privacy {
+        Some(layer) => layer.wrap(chat),
+        None => chat,
+    }
+}
+
 fn client_for(
     provider: &ProviderConfig,
     dialect: MessagesDialect,
@@ -314,6 +331,7 @@ pub(crate) fn should_failover(error: &ChatError) -> bool {
             matches!(*status, 401 | 403 | 408 | 429) || *status >= 500
         }
         ChatError::NoRoute { .. }
+        | ChatError::PrivacyBlocked
         | ChatError::Upstream(_)
         | ChatError::EarlyClose
         | ChatError::Sse(_) => false,

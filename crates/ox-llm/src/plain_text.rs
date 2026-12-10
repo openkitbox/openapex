@@ -1,5 +1,6 @@
 //! Independent one-shot text generation. No session or runner dependencies.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -32,6 +33,8 @@ pub enum PlainTextError {
     InvalidJson,
     #[error("invalid or non-text provider response")]
     InvalidResponse,
+    #[error("request blocked by the privacy policy")]
+    PrivacyBlocked,
 }
 
 impl PlainTextError {
@@ -58,6 +61,7 @@ pub struct PlainTextClient {
     endpoint: String,
     model: String,
     key: Option<String>,
+    privacy: Option<Arc<crate::privacy::PrivacyLayer>>,
 }
 
 impl PlainTextClient {
@@ -101,6 +105,7 @@ impl PlainTextClient {
             ),
             model: model.to_owned(),
             key: provider.api_key.clone(),
+            privacy: config.privacy.clone(),
         })
     }
 
@@ -108,9 +113,18 @@ impl PlainTextClient {
         if text.trim().is_empty() {
             return Err(PlainTextError::EmptyInput);
         }
+        let (sent, redactions) = match &self.privacy {
+            Some(layer) => layer
+                .mask_text(text)
+                .map_err(|error| match error {
+                    crate::error::ChatError::PrivacyBlocked => PlainTextError::PrivacyBlocked,
+                    _ => PlainTextError::RequestConfiguration,
+                })?,
+            None => (text.to_owned(), ox_context::privacy::Redactions::new()),
+        };
         let mut request = self.http.post(&self.endpoint).json(&json!({
             "model": self.model,
-            "messages": [{"role": "user", "content": text}],
+            "messages": [{"role": "user", "content": sent}],
             "stream": false,
         }));
         if let Some(key) = &self.key {
@@ -138,7 +152,11 @@ impl PlainTextClient {
         }
         let value: Value =
             serde_json::from_slice(&body).map_err(|_| PlainTextError::InvalidJson)?;
-        decode_text(&value)
+        let reply = decode_text(&value)?;
+        Ok(match &self.privacy {
+            Some(layer) => layer.restore_text(&reply, &redactions),
+            None => reply,
+        })
     }
 }
 

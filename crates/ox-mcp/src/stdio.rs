@@ -157,7 +157,7 @@ impl StdioRpc {
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(&mut stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!(line = %line, "MCP server stderr");
+                tracing::debug!(line = %ox_context::redact::scrub_text(&line), "MCP server stderr");
             }
         });
 

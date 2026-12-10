@@ -140,7 +140,7 @@ impl Tool for McpTool {
                             "MCP tool \"{remote_name}\" on server \"{server}\" failed: {message}"
                         ),
                     };
-                    fail(message)
+                    fail(ox_context::redact::scrub_text(&message).into_owned())
                 }
             }
         })

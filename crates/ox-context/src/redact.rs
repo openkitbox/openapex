@@ -54,31 +54,32 @@ use regex::Regex;
 
 const REDACTED: &str = "[REDACTED_SECRET]";
 
+// Patterns come from `privacy::detect`, the single source of truth shared
+// with outbound masking. Replacements stay here because persistent scrubbing
+// is irreversible while outbound masking uses placeholders.
 static BEARER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i:(?-u:\b)Bearer)[ \t]+[A-Za-z0-9._~+/-]{16,}=*")
+    Regex::new(crate::privacy::SECRET_PATTERNS[0])
         .expect("the Bearer token pattern is a valid constant regex")
 });
 static SK_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b)sk-[A-Za-z0-9_-]{20,}")
+    Regex::new(crate::privacy::SECRET_PATTERNS[1])
         .expect("the sk- key pattern is a valid constant regex")
 });
 static AWS_ACCESS_KEY_ID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b)AKIA[0-9A-Z]{16}(?-u:\b)")
+    Regex::new(crate::privacy::SECRET_PATTERNS[2])
         .expect("the AWS access key id pattern is a valid constant regex")
 });
 static GITHUB_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b)gh[pousr]_[A-Za-z0-9]{20,}")
+    Regex::new(crate::privacy::SECRET_PATTERNS[3])
         .expect("the GitHub token pattern is a valid constant regex")
 });
 static SLACK_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b)xox[baprs]-[A-Za-z0-9-]{10,}")
+    Regex::new(crate::privacy::SECRET_PATTERNS[4])
         .expect("the Slack token pattern is a valid constant regex")
 });
 static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(?-u:\b)(api[_-]?key|token|secret|password)(?-u:\b)(\s*[:=]\s*)(["']?)[^\s"']{8,}"#,
-    )
-    .expect("the secret assignment pattern is a valid constant regex")
+    Regex::new(crate::privacy::SECRET_PATTERNS[5])
+        .expect("the secret assignment pattern is a valid constant regex")
 });
 
 /// `input` with credential-shaped substrings replaced by
@@ -108,4 +109,42 @@ fn replace<'a>(text: Cow<'a, str>, regex: &Regex, replacement: &str) -> Cow<'a, 
         Some(replaced) => Cow::Owned(replaced),
         None => text,
     }
+}
+
+/// Redact secret-shaped substrings in an error/tool text before it is logged,
+/// persisted or returned to a client.
+#[must_use]
+pub fn scrub_text(input: &str) -> Cow<'_, str> {
+    redact_secrets(input)
+}
+
+/// Recursively redact string values in a JSON tree. Keys and non-string values
+/// are left intact so structure stays usable.
+pub fn scrub_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let Cow::Owned(redacted) = redact_secrets(text) {
+                *text = redacted;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scrub_json(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                scrub_json(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Serialize a JSON value with every string value scrubbed.
+#[must_use]
+pub fn scrub_json_to_string(value: &serde_json::Value) -> String {
+    let mut copy = value.clone();
+    scrub_json(&mut copy);
+    copy.to_string()
 }

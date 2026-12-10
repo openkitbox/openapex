@@ -2,6 +2,7 @@
 
 pub mod budget;
 pub mod memory;
+pub mod privacy;
 pub mod redact;
 pub mod tokens;
 

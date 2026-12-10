@@ -173,7 +173,8 @@ fn input_failure_message(message: &str, arguments: &str) -> String {
         return message.to_owned();
     }
     let length = arguments.chars().count();
-    let text: String = arguments.chars().take(INPUT_EXCERPT_LIMIT).collect();
+    let excerpt: String = arguments.chars().take(INPUT_EXCERPT_LIMIT).collect();
+    let text = ox_context::redact::scrub_text(&excerpt).into_owned();
     let truncated = if length > INPUT_EXCERPT_LIMIT {
         "\n[truncated]"
     } else {

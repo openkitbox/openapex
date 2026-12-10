@@ -409,5 +409,5 @@ fn upstream_error(value: &Value, fallback: &str) -> ChatError {
         Some(code) => format!("{code}: {message}"),
         None => message.to_owned(),
     };
-    ChatError::Upstream(message)
+    ChatError::Upstream(ox_context::redact::scrub_text(&message).into_owned())
 }
