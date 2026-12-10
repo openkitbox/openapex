@@ -607,8 +607,10 @@ mod tests {
 
     #[test]
     fn async_cancelled_and_nonzero_never_verify() {
-        let mut history = History::default();
-        history.items = vec![item("objective", "completed", Some("cargo test"))];
+        let mut history = History {
+            items: vec![item("objective", "completed", Some("cargo test"))],
+            ..History::default()
+        };
         history.observe_shell_completion(
             &json!({
                 "description": "cargo test",

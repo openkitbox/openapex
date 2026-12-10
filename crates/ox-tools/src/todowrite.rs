@@ -185,10 +185,10 @@ async fn newest_completed_list(
             let raw: String = row.get(1)?;
             page_last_seq = Some(seq);
             page_rows += 1;
-            if let Ok(lists) = completed_lists(&raw) {
-                if let Some(list) = lists.into_iter().last() {
-                    return Ok(Some(list));
-                }
+            if let Ok(lists) = completed_lists(&raw)
+                && let Some(list) = lists.into_iter().last()
+            {
+                return Ok(Some(list));
             }
         }
         if page_rows < LATEST_LIST_SCAN_PAGE {
