@@ -464,8 +464,8 @@ async fn execute_progress_and_terminal_metadata_match_the_wire_shape() {
     assert_eq!(seen, code, "the model sees the scripted execute code");
     assert_eq!(
         requests.len(),
-        3,
-        "two tool-result steps plus one goal check this fixture cannot answer"
+        2,
+        "two tool-result steps; a natural stop now ends the turn without a goal check"
     );
 
     let progress = progress_events(&observed, "ses_execute");

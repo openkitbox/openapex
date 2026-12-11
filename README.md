@@ -143,7 +143,6 @@ Auxiliary requests can use their own logical models:
 ```toml
 [roles]
 title = "slim"        # default: the logical model `slim`
-# goal = "slim"       # default: the logical model `slim`
 # compaction = "big"  # default: the session's model (or a /slim turn's model)
 ```
 

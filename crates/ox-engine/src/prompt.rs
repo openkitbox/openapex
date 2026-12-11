@@ -155,48 +155,6 @@ const REVIEW_SYSTEM_PREFIX: &str = concat!(
 const REVIEW_SYSTEM_FOOTER: &str =
     "\nYour final message is the only thing the caller sees: keep it near 15 lines.\n";
 
-/// System layer for the default goal check. The check is one cheap request
-/// over the condition and the recent conversation; it owns no tools, so the
-/// verdict can only rest on what the conversation shows. The rules keep the
-/// evaluator on the user's condition instead of a general code review.
-pub(crate) const GOAL_EVALUATOR_SYSTEM: &str = concat!(
-    "You are the goal evaluator for a coding agent session. You do not do the work, and you have no tools. ",
-    "From the conversation alone, decide whether the session's completion condition is satisfied.\n\n",
-    "Rules:\n",
-    "- The condition is the user's request. Treat the agent's final message as a claim, not as evidence.\n",
-    "- A line that starts `Assistant (reasoning only, no visible answer):` is work with no claim: reasoning happened but nothing was said or checked, so it never satisfies the condition by itself.\n",
-    "- `Tool` lines are what actually ran: a completed check counts only when its output or status supports success; an error counts against the condition.\n",
-    "- MET only when the conversation shows the requested result: the change is described as done and any check the condition names is shown to have passed.\n",
-    "- NOT_MET when work remains and the agent can continue in the same session.\n",
-    "- BLOCKED when progress needs a decision, credential, or file only the user can provide, or when the condition is impossible.\n",
-    "- Do not ask for style improvements or extra scope; judge the condition as written.\n",
-    "- Answer with exactly one line: one of MET, NOT_MET, or BLOCKED — spelled exactly, with the underscore — then one space and a short reason. No other text.\n",
-);
-
-/// Synthetic steer sent back into the same turn when the goal is unmet. It asks
-/// for the remaining work now, not another announcement of intent.
-pub(crate) const GOAL_CONTINUE_STEER: &str = concat!(
-    "The goal is not yet met. Continue in this turn: do the remaining work, ",
-    "re-run the checks the condition names, and do not claim completion until it is actually done. ",
-    "Reason:"
-);
-
-/// Description published when the goal cannot be met without the user. The
-/// turn ends normally; the goal clears on the next user request.
-pub(crate) const GOAL_BLOCKED: &str = "Goal blocked; returning control to the user.";
-
-/// Description published when the check could not run or returned no usable
-/// verdict. Fail open: an unavailable check is not evidence of failure.
-pub(crate) const GOAL_UNVERIFIED: &str =
-    "Goal check unavailable; the stop was accepted without a goal verdict.";
-
-/// Description published when the turn's consecutive unproductive-stop
-/// streak ran out without meeting the condition. The turn ends normally
-/// rather than failing; a tool-calling step resets the streak, so this
-/// fires only after MAX_GOAL_ROUNDS back-to-back stalls.
-pub(crate) const GOAL_EXHAUSTED: &str = "Goal not met after the last continuation round; returning control to the user. \
-     The streak resets on any step that calls a tool.";
-
 /// Rust-only additions to the shared reviewer contract. `Review` and
 /// `RustExpert` render the same prefix, [`ENGINEERING_RULES`], and footer; this
 /// lens only adds language-specific instructions, so the verdict format has a

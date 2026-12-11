@@ -133,7 +133,6 @@ provider 的模型列表端点不可达时，仍可使用其内置种子模型�
 ```toml
 [roles]
 title = "slim"
-# goal = "slim"       # 默认使用逻辑模型 slim
 # compaction = "big"  # 默认跟随会话模型；/slim 那一轮使用该轮模型
 ```
 

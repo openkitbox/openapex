@@ -11,7 +11,6 @@
 //! | request      | order                                                              |
 //! |--------------|--------------------------------------------------------------------|
 //! | title        | `[roles].title` (default [`SLIM`]) → the session model on a miss    |
-//! | goal         | `[roles].goal` (default [`SLIM`]) → the session model on a miss     |
 //! | turn         | the one-turn override of this prompt → the session model            |
 //! | compaction   | `[roles].compaction` → this turn's snapshot → the session model     |
 //! | child session| an explicit model → the parent session model                        |
@@ -67,20 +66,6 @@ pub(crate) fn title_model(
         config.roles.title.as_deref(),
         session_model,
     )
-}
-
-/// The model for a default goal check: `[roles].goal`, defaulting to [`SLIM`],
-/// and the session's own model when that id is not in the catalogue.
-///
-/// The check is one short request over the conversation, so the cheap role is
-/// the intended default; the fallback keeps goal mode working on a catalogue
-/// that knows only the session model.
-pub(crate) fn goal_model(
-    config: &Config,
-    catalog: &ModelCatalog,
-    session_model: ModelRef,
-) -> ModelRef {
-    role_model(catalog, "goal", config.roles.goal.as_deref(), session_model)
 }
 
 /// Resolve one auxiliary role: the configured logical id (or the default) when

@@ -46,14 +46,12 @@ use ox_schema::inbox::{Delivery, Item, UNATTENDED_KEY, UNATTENDED_RULES_KEY};
 use ox_schema::message::{CompactionReason, Message};
 use ox_schema::permission::Rule;
 use ox_schema::support::{FinishReason, ModelRef, SessionError};
-use ox_tools::agent::{Agent, Mode};
+use ox_tools::agent::Agent;
 use ox_tools::execute;
 
 use super::ToolRegistry;
 use super::compaction;
-use super::completion_gate;
 use super::empty_input::{EmptyInputGuard, EmptyInputVerdict};
-use super::goal;
 use super::loop_guard::{LoopGuard, Verdict};
 use super::output_budget::ToolView;
 use super::resolve_selection;
@@ -511,12 +509,7 @@ fn overflow_failure_message(outcome: compaction::BudgetFold, error: &str) -> Str
 /// synthetic user prompt, giving up after three consecutive truncations
 /// (upstream `Outcome.OutputLimit`).
 ///
-/// A natural stop is accepted only after the default goal check: a separate,
-/// cheap model judges the newest user request against the recent
-/// conversation. `NOT_MET` is steered back into this turn as another round,
-/// at most [`completion_gate::MAX_GOAL_ROUNDS`] times; `BLOCKED`, an
-/// unavailable check, and a spent budget all end the turn normally with a
-/// note. Subagent sessions, final steps and cancellation never start a check.
+/// A natural stop ends the turn directly: the model's `done` is the verdict.
 ///
 /// The turn is bounded: after `[turn] max_steps` steps, or when the repeated
 /// tool-call detector asks for a wrap-up, the next step is a tool-less final
@@ -570,11 +563,6 @@ async fn run_turn(
     let mut wrap_up = false;
     // A turn-local breaker for steps whose tool calls carried no arguments.
     let mut empty_input_breaker = EmptyInputGuard::new();
-    // Consecutive unproductive NOT_MET continuations since the last step that
-    // called a tool; the completion gate caps the streak. A tool-calling step
-    // resets it immediately — the agent made progress, so the streak starts
-    // over instead of spending against the turn's whole budget.
-    let mut unproductive_streak: u32 = 0;
     loop {
         if token.is_cancelled() {
             return Ok(TurnOutcome::Interrupted);
@@ -620,10 +608,6 @@ async fn run_turn(
                     return Ok(TurnOutcome::Ended);
                 }
                 if !calls.is_empty() {
-                    // A step that called a tool made progress: the
-                    // unproductive-stop streak starts over now, not at the
-                    // turn boundary.
-                    unproductive_streak = 0;
                     match guard.observe(&calls) {
                         Verdict::Ok => {}
                         Verdict::Warn => {
@@ -647,93 +631,7 @@ async fn run_turn(
                     continue;
                 }
                 if finish != FinishReason::Length {
-                    // `steps` was incremented for the step that just ran, so
-                    // this is exactly the argument the next iteration hands
-                    // `is_final_step`.
-                    let next_step_is_final =
-                        is_final_step(steps, ctx.config.turn.max_steps, wrap_up);
-                    match completion_gate::stop_decision(completion_gate::Facts {
-                        finish,
-                        final_step,
-                        cancelled: token.is_cancelled(),
-                        next_step_is_final,
-                        streak: unproductive_streak,
-                    }) {
-                        completion_gate::StopDecision::Check => {
-                            let outcome = goal::check(ctx, &session_model, token).await;
-                            // A cancel that lands while the evaluator runs must
-                            // end the period as interrupted, not as an accepted
-                            // stop with a note.
-                            if token.is_cancelled() {
-                                return Ok(TurnOutcome::Interrupted);
-                            }
-                            match outcome {
-                                Ok(goal::GoalOutcome::Met | goal::GoalOutcome::NoGoal) => {
-                                    return Ok(TurnOutcome::Ended);
-                                }
-                                Ok(goal::GoalOutcome::NotMet(reason)) => {
-                                    let mut text = crate::prompt::GOAL_CONTINUE_STEER.to_owned();
-                                    text.push(' ');
-                                    text.push_str(&reason);
-                                    ctx.bus
-                                        .publish(SessionEventData::SessionSynthetic {
-                                            session_id: ctx.session_id.clone(),
-                                            text,
-                                            description: None,
-                                            metadata: None,
-                                        })
-                                        .await?;
-                                    // Same boundary as the tool-call continuation above: a
-                                    // steer that arrived while the check ran joins this
-                                    // turn instead of waiting for the next one.
-                                    deliver_pending_steers(ctx, token, &model).await?;
-                                    unproductive_streak += 1;
-                                    continue;
-                                }
-                                Ok(goal::GoalOutcome::Blocked(reason)) => {
-                                    publish_goal_note(
-                                        ctx,
-                                        format!("{} {reason}", crate::prompt::GOAL_BLOCKED),
-                                    )
-                                    .await?;
-                                    return Ok(TurnOutcome::Ended);
-                                }
-                                Ok(goal::GoalOutcome::Unavailable(reason)) => {
-                                    tracing::warn!(session = %ctx.session_id, %reason, "goal check unavailable");
-                                    publish_goal_note(
-                                        ctx,
-                                        format!("{} {reason}", crate::prompt::GOAL_UNVERIFIED),
-                                    )
-                                    .await?;
-                                    return Ok(TurnOutcome::Ended);
-                                }
-                                Err(error) => {
-                                    tracing::warn!(session = %ctx.session_id, %error, "goal check failed");
-                                    publish_goal_note(
-                                        ctx,
-                                        format!("{} {error}", crate::prompt::GOAL_UNVERIFIED),
-                                    )
-                                    .await?;
-                                    return Ok(TurnOutcome::Ended);
-                                }
-                            }
-                        }
-                        completion_gate::StopDecision::Exhausted => {
-                            // A subagent's exhausted streak must reach its
-                            // completion watcher: the marker rides the settle
-                            // tail so the parent's envelope reads incomplete,
-                            // not completed, and asks for one resume.
-                            let exhausted = statement_is_subagent(ctx);
-                            if exhausted {
-                                publish_goal_exhausted(ctx).await?;
-                            } else {
-                                publish_goal_note(ctx, crate::prompt::GOAL_EXHAUSTED.to_owned())
-                                    .await?;
-                            }
-                            return Ok(TurnOutcome::Ended);
-                        }
-                        completion_gate::StopDecision::End => return Ok(TurnOutcome::Ended),
-                    }
+                    return Ok(TurnOutcome::Ended);
                 }
                 // Upstream Outcome.OutputLimit (llm.ts): a tool-call length
                 // truncation continues without a prompt (`needsContinuation`).
@@ -803,45 +701,6 @@ async fn run_turn(
             super::step::StepOutcome::Failed(error) => return Ok(TurnOutcome::Failed(error)),
         }
     }
-}
-
-/// Publish a goal notification for the user only. The synthetic row carries a
-/// description and no text, so it renders as a notice without putting words
-/// into the model's conversation.
-async fn publish_goal_note(ctx: &DrainCtx, description: String) -> Result<()> {
-    ctx.bus
-        .publish(SessionEventData::SessionSynthetic {
-            session_id: ctx.session_id.clone(),
-            text: String::new(),
-            description: Some(description),
-            metadata: None,
-        })
-        .await
-}
-
-/// Whether this turn belongs to a subagent session.
-fn statement_is_subagent(ctx: &DrainCtx) -> bool {
-    ctx.agent.mode == Mode::Subagent
-}
-
-/// Publish the exhaustion marker for a subagent session: the description the
-/// user sees, plus `goal_exhausted` metadata the settle tail carries to the
-/// completion watcher. Text stays empty for the same reason as
-/// [`publish_goal_note`]: no words enter the conversation.
-async fn publish_goal_exhausted(ctx: &DrainCtx) -> Result<()> {
-    let mut metadata = ox_schema::support::Record::new();
-    metadata.insert(
-        goal::GOAL_EXHAUSTED_MARKER.to_owned(),
-        serde_json::Value::Bool(true),
-    );
-    ctx.bus
-        .publish(SessionEventData::SessionSynthetic {
-            session_id: ctx.session_id.clone(),
-            text: String::new(),
-            description: Some(crate::prompt::GOAL_EXHAUSTED.to_owned()),
-            metadata: Some(metadata),
-        })
-        .await
 }
 
 /// Whether the step about to start is the turn's final (tool-less) one:
