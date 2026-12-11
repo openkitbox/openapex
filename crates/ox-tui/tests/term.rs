@@ -3,8 +3,8 @@
 
 use ox_tui::term::osc::{ProgramStatus, ResumeReport, StatusError};
 use ox_tui::term::{
-    AltError, AltOwner, AltScreen, shutdown_reset, startup_modes,
-    startup_modes_no_optional_keyboard,
+    AltError, AltOwner, AltScreen, shutdown_reset, startup_modes, startup_modes_no_paste_events,
+    startup_modes_tmux,
 };
 
 #[test]
@@ -23,8 +23,11 @@ fn startup_modes_have_no_alt_screen_or_mouse() {
         s.contains("?2004h") && s.contains("?7l"),
         "paste+wrapoff: {s:?}"
     );
-    let minimal = startup_modes_no_optional_keyboard();
-    assert_eq!(minimal, b"\x1b[?2004h\x1b[?7l".to_vec());
+    assert!(s.contains("?5522h"), "paste events on: {s:?}");
+    let minimal = startup_modes_no_paste_events();
+    assert_eq!(minimal, b"\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l".to_vec());
+    let tmux = startup_modes_tmux();
+    assert_eq!(tmux, b"\x1b[>4;2m\x1b[?2004h\x1b[?7l".to_vec());
 }
 
 #[test]
@@ -65,10 +68,14 @@ fn alt_owner_exclusive_and_confirm_clears() {
 
 #[test]
 fn shutdown_reset_restores_everything() {
-    let s = String::from_utf8_lossy(shutdown_reset());
+    let bytes = shutdown_reset();
+    let s = String::from_utf8_lossy(&bytes);
     for needle in ["?1000l", "?1006l", "?1049l", "?2004l", "?7h", "?25h"] {
         assert!(s.contains(needle), "missing {needle} in {s:?}");
     }
+    assert!(s.contains("?2026l"), "sync update off: {s:?}");
+    assert!(s.contains("?5522l"), "paste events off: {s:?}");
+    assert!(s.contains(">4;0m"), "kitty keyboard reset: {s:?}");
 }
 
 #[test]
@@ -240,4 +247,62 @@ fn osc7577_rejects_bad_program_and_relative_cwd() {
         .to_bytes("t", 1)
         .is_ok()
     );
+}
+
+#[test]
+fn osc11_query_and_parse_light_and_dark() {
+    assert_eq!(
+        ox_tui::term::theme_probe_query(),
+        b"\x1b]11;?\x1b\\\x1b[c".to_vec()
+    );
+    let white = ox_tui::term::parse_osc11("11;rgb:ffff/ffff/ffff").expect("white parses");
+    assert!(white.light, "white background is light");
+    assert_eq!(white.rgb.r, 0xff);
+    let black = ox_tui::term::parse_osc11("11;rgb:0000/0000/0000").expect("black parses");
+    assert!(!black.light, "black background is dark");
+    let near_white = ox_tui::term::parse_osc11("11;rgb:f0f0/f0f0/f0f0").expect("parses");
+    assert!(near_white.light, "near-white is light");
+    // Short components scale to 16 bits: ff/ff/ff is white.
+    let short = ox_tui::term::parse_osc11("11;rgb:ff/ff/ff").expect("short parses");
+    assert!(
+        short.light
+            && short.rgb
+                == ox_tui::term::Rgb {
+                    r: 0xff,
+                    g: 0xff,
+                    b: 0xff
+                }
+    );
+    // Malformed replies are refused, not guessed.
+    assert!(ox_tui::term::parse_osc11("11;rgb:ffff/ffff").is_none());
+    assert!(ox_tui::term::parse_osc11("11;rgb:fffff/ffff/ffff").is_none());
+    assert!(ox_tui::term::parse_osc11("11;rgb:gggg/ffff/ffff").is_none());
+    assert!(ox_tui::term::parse_osc11("10;rgb:ffff/ffff/ffff").is_none());
+}
+
+#[test]
+fn colorfgbg_and_theme_override_match_fx() {
+    assert_eq!(ox_tui::term::colorfgbg_light("0;15"), Some(true));
+    assert_eq!(ox_tui::term::colorfgbg_light("0;8"), Some(true));
+    assert_eq!(ox_tui::term::colorfgbg_light("1;3;15"), Some(true));
+    assert_eq!(ox_tui::term::colorfgbg_light("15;0"), Some(false));
+    assert_eq!(ox_tui::term::colorfgbg_light("0;7"), Some(false));
+    assert_eq!(ox_tui::term::colorfgbg_light(""), None);
+    assert_eq!(ox_tui::term::colorfgbg_light("garbage"), None);
+    assert_eq!(ox_tui::term::colorfgbg_light("15;"), None);
+    assert_eq!(ox_tui::term::colorfgbg_light("15;300"), None);
+    assert_eq!(ox_tui::term::theme_override(Some("light")), Some(true));
+    assert_eq!(ox_tui::term::theme_override(Some("dark")), Some(false));
+    assert_eq!(ox_tui::term::theme_override(Some("auto")), None);
+    assert_eq!(ox_tui::term::theme_override(None), None);
+}
+
+#[test]
+fn osc52_clipboard_write_golden_and_empty_refused() {
+    // "hello" base64 = aGVsbG8=
+    assert_eq!(
+        ox_tui::term::clipboard_write("hello"),
+        Some(b"\x1b]52;c;aGVsbG8=\x1b\\".to_vec())
+    );
+    assert_eq!(ox_tui::term::clipboard_write(""), None);
 }

@@ -113,14 +113,48 @@ pub(crate) fn prepare(name: &str, params: &Map<String, Value>) -> Result<Prepare
         _ => return Err(RpcError::new(ErrorCode::InternalError)),
     };
     let path = substitute_path(spec.path, params)?;
-    let uri = path
+    // GET handlers read their parameters from the query string, not a body;
+    // splice every non-path parameter into the URI instead of sending a
+    // body those handlers never look at.
+    let mut uri_path = path;
+    if method == Method::GET {
+        let mut keys: Vec<&String> = params.keys().collect();
+        keys.sort();
+        let mut query = String::new();
+        for key in keys {
+            if is_path_param(name, key) {
+                continue;
+            }
+            let value = params
+                .get(key)
+                .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams))?;
+            let text = match value {
+                Value::String(text) => text.clone(),
+                Value::Number(number) => number.to_string(),
+                Value::Bool(flag) => flag.to_string(),
+                _ => return Err(RpcError::new(ErrorCode::InvalidParams).with_field(key)),
+            };
+            if !query.is_empty() {
+                query.push('&');
+            }
+            query.push_str(&percent_encode_query_component(key));
+            query.push('=');
+            query.push_str(&percent_encode_query_component(&text));
+        }
+        if !query.is_empty() {
+            uri_path = format!("{uri_path}?{query}");
+        }
+    }
+    let uri = uri_path
         .parse::<Uri>()
         .map_err(|_| RpcError::new(ErrorCode::InvalidParams))?;
 
     let mut body = Map::new();
-    for (key, value) in params {
-        if !is_path_param(name, key) {
-            body.insert(key.clone(), value.clone());
+    if method != Method::GET {
+        for (key, value) in params {
+            if !is_path_param(name, key) {
+                body.insert(key.clone(), value.clone());
+            }
         }
     }
     let body = (!body.is_empty())
@@ -255,6 +289,10 @@ pub(crate) async fn response_result(
     };
     if status.is_success() {
         return Ok(match value {
+            // Paged envelopes carry sibling fields callers need (message
+            // lists keep their cursor alongside `data`); unwrapping would
+            // drop the page itself.
+            Value::Object(object) if object.contains_key("cursor") => Value::Object(object),
             Value::Object(mut object) => object.remove("data").unwrap_or(Value::Object(object)),
             Value::Null => json!({}),
             value => value,
@@ -336,6 +374,15 @@ fn allowed_params(name: &str) -> Result<&'static [&'static str], RpcError> {
         "session.inbox.list" => SESSION,
         "session.inbox.cancel" => &["sessionID", "inboxID"],
         "session.interrupt" => SESSION,
+        "session.fork" => &["sessionID", "before"],
+        "session.compact" => &["sessionID", "id", "delivery"],
+        "skill.list" | "mcp.list" | "provider.list" => NONE,
+        "mcp.connect" | "mcp.disconnect" => &["server"],
+        "session.stats" => &["from", "to", "project", "timezone", "tools"],
+        "session.message.list" => &["sessionID", "cursor", "order", "limit", "type"],
+        "session.revert.stage" => &["sessionID", "messageID"],
+        "session.revert.commit" | "session.revert.clear" => SESSION,
+        "session.shell" => &["sessionID", "id", "command"],
         "permission.reply" => &["sessionID", "requestID", "decision", "message"],
         "form.reply" => &["sessionID", "formID", "answer"],
         "permission.saved.clear" => &["id"],
@@ -377,6 +424,20 @@ fn substitute_path(path: &str, params: &Map<String, Value>) -> Result<String, Rp
     }
     result.push_str(rest);
     Ok(result)
+}
+
+/// Percent-encode one query component so separators in a value cannot
+/// smuggle extra parameters into the URI.
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut encoded = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 /// The compat layer percent-decodes this header; encode before sending so a

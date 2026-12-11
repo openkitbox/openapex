@@ -127,3 +127,26 @@ fn gesture_windows_and_disarm_are_pinned() {
     // A fresh Ctrl-C after a quit arms again rather than quitting twice.
     assert_eq!(gestures.on_ctrl_c(3200), Gesture::None);
 }
+
+#[test]
+fn paste_event_packet_and_mode_report_are_consumed_replies() {
+    let mut decoder = Decoder::new();
+    decoder.feed_at(
+        b"\x1b]5522;status=DATA:mime=dGV4dC9wbGFpbg==;aGVsbG8\x1b\\",
+        0,
+    );
+    decoder.feed_at(b"\x1b[?5522;2$y", 1);
+    let replies = decoder.drain_replies();
+    let paste_events = replies
+        .iter()
+        .filter(|(_, kind)| matches!(kind, ReplyKind::PasteEvent))
+        .count();
+    assert_eq!(paste_events, 2, "packet + mode report: {replies:?}");
+    assert!(
+        decoder
+            .drain()
+            .iter()
+            .all(|a| !matches!(a, Action::Text(_))),
+        "paste-event bytes never leak into composer text"
+    );
+}

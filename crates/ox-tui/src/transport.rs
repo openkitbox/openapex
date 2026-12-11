@@ -303,6 +303,21 @@ impl RpcClient {
         })
     }
 
+    /// Unsubscribe `subscription_id` and clear the local event sink so a new
+    /// subscription can be installed immediately (session switch). The sink
+    /// is cleared even when the server call fails: the stream is being
+    /// abandoned either way.
+    pub async fn unsubscribe(&self, subscription_id: &str) -> Result<()> {
+        let result = self
+            .call(
+                "event.unsubscribe",
+                serde_json::json!({ "subscriptionID": subscription_id }),
+            )
+            .await;
+        self.events.lock().await.take();
+        result.map(|_| ())
+    }
+
     /// Send a request and wait for its matching response.
     async fn request(&self, method: &str, params: Value) -> Result<Result<Value, RpcError>> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;

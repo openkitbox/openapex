@@ -16,6 +16,8 @@ ox-tui [--session <id>] [--directory <dir>]
 - `--directory <dir>`：覆盖 hello 握手使用的目录；默认 cwd。服务端回显的
   `location.directory` 是后续调用的唯一目录来源。
 - 环境变量 `OX_SERVER_BIN`：显式指定要拉起的 `ox` 二进制路径。
+- 首帧即画出 footer：divider 行 + 输入行 + hint 行
+  （`type to reply · Ctrl-C twice to quit`），空 transcript / 空输入时也不空白。
 
 启动顺序：
 
@@ -38,6 +40,8 @@ server 永不重启，socket 永不 unlink。
 
 - 默认 inline：启动只发 `?2004h`（括号粘贴）、`?7l`（关自动换行）和可选
   键盘增强；**不发** `?1049h`，不开鼠标追踪。对话直接进 scrollback。
+- 退出：双击 Ctrl-C（3 秒内按两次；单按不退出）。窗口尺寸在启动时读取，
+  resize 时重读，footer 含 divider 与操作提示。
 - OSC 7501 程序状态：`working / blocked(kind=permission|question) / done /
   error / idle`，rex 会显示在 session picker 和 tab 状态上。
 - OSC 7577 程序恢复：上报 pid、时间、argv（含 `--session <id>`）和 MAC。

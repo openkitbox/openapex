@@ -60,19 +60,30 @@ pub struct ApprovalFacts {
     pub diff_visible: bool,
     /// Whether all decision controls are fully rendered.
     pub controls_visible: bool,
+    /// Review document lines (description, patch/diff/command text when the
+    /// request carries it, resources). The approval screen scrolls these.
+    pub document: Vec<String>,
+    /// First visible document line in the approval screen.
+    pub scroll: u64,
 }
 
 /// A pending question to answer, transported between `model` and `ui`.
 #[derive(Debug, Clone)]
 pub struct Question {
-    /// Stable id of the question.
+    /// Stable id of the form this question belongs to.
     pub id: String,
+    /// Owning session id the reply is addressed to.
+    pub session_id: String,
+    /// Answer-map key for this field (`q0`, `q1`, … from the question tool).
+    pub field_key: String,
     /// Prompt text.
     pub prompt: String,
-    /// Named options (empty for free-form).
+    /// Named option values (empty for free-form).
     pub options: Vec<String>,
     /// Free-form answer accepted when no option is chosen.
     pub freeform: bool,
+    /// Multiple selections are collected as one answer array.
+    pub multiple: bool,
 }
 
 /// One command invocation and its (possibly folded) output, projected

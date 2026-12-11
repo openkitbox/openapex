@@ -252,6 +252,137 @@ pub fn status_probe() -> Vec<u8> {
     b"\x1b]7501;?\x1b\\".to_vec()
 }
 
+/// OSC 11 background query with the primary device attributes fence after
+/// it (fx `theme_background_query_with_fence`): every terminal answers the
+/// fence, so a terminal that ignores OSC 11 costs one round trip instead
+/// of the whole timeout.
+#[must_use]
+pub fn theme_probe_query() -> Vec<u8> {
+    b"\x1b]11;?\x1b\\\x1b[c".to_vec()
+}
+
+/// One terminal background colour: normalised 16-bit channels plus the
+/// 8-bit values the themes shade with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgb {
+    /// Red channel, 0..=255.
+    pub r: u8,
+    /// Green channel, 0..=255.
+    pub g: u8,
+    /// Blue channel, 0..=255.
+    pub b: u8,
+}
+
+/// Terminal background parsed from an OSC 11 reply (fx `Background`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Background {
+    /// Luminance above the mid point counts as a light terminal.
+    pub light: bool,
+    /// The background colour itself.
+    pub rgb: Rgb,
+}
+
+/// Parse an OSC 11 reply body (`11;rgb:RR/GG/BB`, each component 1-4 hex
+/// digits) into a [`Background`]; the terminator is already stripped by
+/// the decoder. Verbatim port of fx `parseOsc11Response` minus the
+/// terminator handling: components are normalised to 16 bits by scaling
+/// `value * 0xffff / max`, luminance is `299/587/114` weighted and
+/// `light` is luminance above `32768`.
+#[must_use]
+pub fn parse_osc11(body: &str) -> Option<Background> {
+    let rgb = body.strip_prefix("11;rgb:")?;
+    let mut components = [0u32; 3];
+    let mut parts = rgb.split('/');
+    for component in &mut components {
+        let part = parts.next()?;
+        let (value, bits) = normalize_osc11_component(part)?;
+        let maximum = (1u32 << bits) - 1;
+        *component = value * 0xffff / maximum;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    let luminance = (components[0] * 299 + components[1] * 587 + components[2] * 114) / 1000;
+    Some(Background {
+        light: luminance > 32768,
+        rgb: Rgb {
+            r: (components[0] >> 8) as u8,
+            g: (components[1] >> 8) as u8,
+            b: (components[2] >> 8) as u8,
+        },
+    })
+}
+
+fn normalize_osc11_component(part: &str) -> Option<(u32, u32)> {
+    if part.is_empty() || part.len() > 4 {
+        return None;
+    }
+    let value = u32::from_str_radix(part, 16).ok()?;
+    Some((value, (part.len() * 4) as u32))
+}
+
+/// Whether the terminal supports truecolor for the given environment
+/// values (fx `truecolorSupportedForValues`): `COLORTERM` mentioning
+/// truecolor/24bit wins; inside Apple Terminal without it, colours are
+/// quantised and truecolor is refused.
+#[must_use]
+pub fn truecolor_supported(colorterm: Option<&str>, term_program: Option<&str>) -> bool {
+    if let Some(value) = colorterm
+        && (value.contains("truecolor") || value.contains("24bit"))
+    {
+        return true;
+    }
+    term_program != Some("Apple_Terminal")
+}
+
+/// The terminal mode `COLORFGBG` ("fg;bg", palette numbers) names:
+/// light when the background palette number is >= 8, dark below it,
+/// `None` when the value names no background. Verbatim port of fx
+/// `colorFgBgLight` (`src/core/shared/terminal_env.zig`).
+#[must_use]
+pub fn colorfgbg_light(value: &str) -> Option<bool> {
+    if !value.contains(';') {
+        return None;
+    }
+    let background = value.rsplit(';').next()?;
+    if background.is_empty() || !background.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let background: u32 = background.parse().ok()?;
+    if background > 255 {
+        return None;
+    }
+    Some(background >= 8)
+}
+
+/// Whether the environment pins a light/dark theme (`OX_THEME` /
+/// `FX_THEME` style override names are read by the caller); `Some(true)`
+/// is light, `Some(false)` is dark.
+#[must_use]
+pub fn theme_override(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("light") => Some(true),
+        Some("dark") => Some(false),
+        _ => None,
+    }
+}
+
+/// OSC 52 clipboard write (`ESC]52;c;<base64>ST`): copies `text` to the
+/// terminal clipboard selection `c`. Returns `None` for empty text —
+/// writing an empty clipboard is left to shutdown, which restores the
+/// terminal's own colours the same way.
+#[must_use]
+pub fn clipboard_write(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() * 4 / 3 + 16);
+    out.extend_from_slice(b"\x1b]52;c;");
+    out.extend_from_slice(b64(text.as_bytes()).as_bytes());
+    out.extend_from_slice(ST);
+    Some(out)
+}
+
 fn push_pair(out: &mut Vec<u8>, key: &str, value: &str, first: bool) {
     if !first {
         out.push(b':');

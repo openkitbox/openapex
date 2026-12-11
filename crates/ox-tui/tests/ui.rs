@@ -13,6 +13,8 @@ fn facts() -> ApprovalFacts {
         file: Some("src/main.rs".to_owned()),
         diff_visible: true,
         controls_visible: true,
+        document: vec!["approve? src/main.rs".to_owned()],
+        scroll: 0,
     }
 }
 
@@ -86,7 +88,10 @@ fn yes_choices_disabled_when_not_ready_but_no_always_allowed() {
     );
     assert!(!not_ready[0].enabled);
     assert!(!not_ready[1].enabled);
-    assert_eq!(not_ready[1].hint.as_deref(), Some("diff not fully visible"));
+    assert_eq!(
+        not_ready[1].hint.as_deref(),
+        Some("scroll to the end to review")
+    );
     assert!(not_ready[2].enabled, "reject must always be available");
     assert_eq!(not_ready[2].label, "No, reject");
 }
@@ -124,9 +129,12 @@ fn picker_navigation_and_visible_window_are_bounded() {
 fn question_card_shows_options_and_wait_state() {
     let question = Question {
         id: "q-1".to_owned(),
+        session_id: "s-1".to_owned(),
+        field_key: "q0".to_owned(),
         prompt: "Which plan?".to_owned(),
         options: vec!["A".to_owned(), "B".to_owned()],
         freeform: true,
+        multiple: false,
     };
     let idle = QuestionPresenter::lines(&question, false);
     assert_eq!(idle.first().map(String::as_str), Some("Which plan?"));

@@ -44,6 +44,13 @@ impl TranscriptStore {
         }
     }
 
+    /// Drop every entry and floor, back to the freshly-created state.
+    /// Used when the app switches sessions: the new session's transcript
+    /// must not inherit rows (or floors) from the previous one.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
     /// Append one streamed text chunk to the assistant tail (or start one).
     /// The chunk is copied exactly once into the tail's buffer; repeated
     /// chunks reuse the reserved capacity.

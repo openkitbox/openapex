@@ -17,7 +17,7 @@ fn viewport() -> Viewport {
 fn footer_sits_at_band_bottom_and_leaves_body() {
     let v = viewport();
     let height = FrameLayout::footer_height(&v, 0);
-    let (layout, solution) = FrameLayout::solve(&v, height);
+    let (layout, solution) = FrameLayout::solve(&v, 1, height, v.rows);
     assert_eq!(layout.band_bottom, 24);
     assert_eq!(solution.footer_top, 24_u16.saturating_sub(height) + 1);
     assert!(layout.footer_top > 1, "body must have at least one row");
@@ -67,6 +67,8 @@ fn fixed_point_converges_with_bounded_rounds() {
         (
             next,
             FrameSolution {
+                owned_top: 1,
+                band_bottom: vp.rows,
                 footer_top: vp.rows - next + 1,
                 scroll_rows: 0,
                 footer_height: next,
@@ -81,7 +83,8 @@ fn fixed_point_converges_with_bounded_rounds() {
 fn resize_goes_light_then_settles_with_probe_delta() {
     let mut driver = ResizeDriver::new();
     assert_eq!(driver.phase(), ResizePhase::Settled);
-    driver.on_winch(30, 120);
+    driver.on_winch(30, 120, 0, 100);
+    driver.set_expected_row(Some(10));
     assert_eq!(
         driver.phase(),
         ResizePhase::Light,
@@ -92,9 +95,10 @@ fn resize_goes_light_then_settles_with_probe_delta() {
     assert_eq!(driver.phase(), ResizePhase::Light);
     driver.on_probe_timeout();
     assert_eq!(driver.phase(), ResizePhase::Light, "timeout stays light");
-    let solution = driver.on_probe_settled(2);
+    // Expected row 10, actual 8: delta = 2 rows scroll into history.
+    let solution = driver.on_probe_settled(8);
     assert_eq!(driver.phase(), ResizePhase::Settled);
     assert_eq!(solution.scroll_rows, 2, "measured delta drives replay");
     // Negative delta means fewer reflow rows; never scroll backwards.
-    assert_eq!(driver.on_probe_settled(-3).scroll_rows, 0);
+    assert_eq!(driver.on_probe_settled(13).scroll_rows, 0);
 }

@@ -61,7 +61,7 @@ const fn synthetic(rpc: &'static str, note: &'static str) -> MethodSpec {
 }
 
 /// Exhaustive snapshot of the explicit routes: 83 API, 14 compat, 6 automation,
-/// plus the catch-all goal = 104. Synthetic methods have no HTTP path.
+/// plus the catch-all goal = 105. Synthetic methods have no HTTP path.
 pub(crate) static METHODS: &[MethodSpec] = &[
     // --- plan 3.1: handshake -------------------------------------------------
     synthetic(
@@ -141,19 +141,31 @@ pub(crate) static METHODS: &[MethodSpec] = &[
         "/api/rpc/{rpcID}/{method}",
         "not exposed (compat.rs:336)",
     ),
-    hidden("GET", "/api/mcp", "not exposed (compat.rs:337)"),
+    exposed(
+        "mcp.list",
+        "GET",
+        "/api/mcp",
+        "fx parity; compat.rs mcp_list",
+    ),
     hidden("GET", "/api/mcp/resource", "not exposed (compat.rs:338)"),
-    hidden(
+    exposed(
+        "mcp.connect",
         "POST",
         "/api/experimental/mcp/{server}/connect",
-        "not exposed (compat.rs:339-342)",
+        "fx parity; compat mount mcp_connect",
     ),
-    hidden(
+    exposed(
+        "mcp.disconnect",
         "POST",
         "/api/experimental/mcp/{server}/disconnect",
-        "not exposed (compat.rs:343-346)",
+        "fx parity; compat mount mcp_disconnect",
     ),
-    hidden("GET", "/api/provider", "not exposed (compat.rs:347)"),
+    exposed(
+        "provider.list",
+        "GET",
+        "/api/provider",
+        "fx parity; provider_list",
+    ),
     hidden("GET", "/api/reference", "not exposed (compat.rs:348)"),
     hidden("GET", "/api/plugin", "not exposed (compat.rs:349)"),
     hidden("GET", "/api/fs/list", "not exposed (compat.rs:350)"),
@@ -230,7 +242,12 @@ pub(crate) static METHODS: &[MethodSpec] = &[
         "/api/permission/saved/{id}",
         "not exposed (api.rs:1064)",
     ),
-    hidden("GET", "/api/skill", "not exposed (api.rs:1069)"),
+    exposed(
+        "skill.list",
+        "GET",
+        "/api/skill",
+        "fx parity; api.rs skill::list",
+    ),
     hidden("GET", "/api/experimental/job", "not exposed (api.rs:1072)"),
     hidden(
         "POST",
@@ -247,10 +264,11 @@ pub(crate) static METHODS: &[MethodSpec] = &[
         "/api/experimental/session/{sessionID}/wait",
         "not exposed (api.rs:1087-1089)",
     ),
-    hidden(
+    exposed(
+        "session.stats",
         "GET",
         "/api/experimental/session/stats",
-        "not exposed (api.rs:1090)",
+        "fx parity; stats handler reads query params",
     ),
     hidden(
         "POST",
@@ -289,10 +307,11 @@ pub(crate) static METHODS: &[MethodSpec] = &[
         "/api/session/{sessionID}",
         "plan 4.1",
     ),
-    hidden(
+    exposed(
+        "session.fork",
         "POST",
         "/api/session/{sessionID}/fork",
-        "not exposed (api.rs:1108)",
+        "fx parity; session::fork",
     ),
     hidden(
         "POST",
@@ -331,10 +350,11 @@ pub(crate) static METHODS: &[MethodSpec] = &[
         "/api/session/{sessionID}/memory/clear",
         "not exposed (api.rs:1120)",
     ),
-    hidden(
+    exposed(
+        "session.message.list",
         "GET",
         "/api/session/{sessionID}/message",
-        "not exposed (api.rs:1125)",
+        "fx parity; message_list reads query params",
     ),
     hidden(
         "GET",
@@ -347,15 +367,35 @@ pub(crate) static METHODS: &[MethodSpec] = &[
         "/api/session/{sessionID}/prompt",
         "plan 4.2; enqueue only, inboxID correlates delivery",
     ),
-    hidden(
+    exposed(
+        "session.compact",
         "POST",
         "/api/session/{sessionID}/compact",
-        "not exposed (api.rs:1132)",
+        "fx parity; session::compact",
     ),
-    hidden(
+    exposed(
+        "session.revert.stage",
+        "POST",
+        "/api/session/{sessionID}/revert/stage",
+        "fx parity; session::revert_stage",
+    ),
+    exposed(
+        "session.revert.commit",
+        "POST",
+        "/api/session/{sessionID}/revert/commit",
+        "fx parity; session::revert_commit",
+    ),
+    exposed(
+        "session.revert.clear",
+        "DELETE",
+        "/api/session/{sessionID}/revert",
+        "fx parity; session::revert_clear",
+    ),
+    exposed(
+        "session.shell",
         "POST",
         "/api/session/{sessionID}/shell",
-        "not exposed (api.rs:1133)",
+        "fx-adjacent; session::shell user command",
     ),
     hidden(
         "POST",

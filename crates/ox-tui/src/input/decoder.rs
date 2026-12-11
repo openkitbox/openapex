@@ -53,12 +53,19 @@ pub enum Action {
 pub enum ReplyKind {
     /// Cursor position report (`ESC[{row};{col}R`).
     Cpr { row: u16, col: u16 },
+    /// Private cursor position report (`ESC[?{row};{col}R`): the dialect
+    /// fx requests outside tmux for its resize probe.
+    PrivateCpr { row: u16, col: u16 },
     /// Device attributes (`ESC[?{...}c`).
     Da,
-    /// OSC 10/11 colour query answer.
-    Color,
+    /// OSC 10/11 colour query answer, body after `ESC]` without the
+    /// terminator (e.g. `11;rgb:0000/0000/0000`).
+    Color(String),
     /// Kitty keyboard / mode response.
     Mode,
+    /// Kitty paste-event packet (`OSC 5522;...`) or its `?5522;y` mode
+    /// report: consumed, never typed into the composer.
+    PasteEvent,
 }
 
 /// A finished action plus the delivery epoch it was completed in.
@@ -424,11 +431,23 @@ impl Decoder {
                 }
             }
             b'Z' => Some(Action::Key("shift+tab")),
-            b'R' if prefix != Some(b'?') && nums.len() >= 2 && first >= 1 && nums[1] >= 1 => {
-                Some(Action::Reply(ReplyKind::Cpr {
-                    row: clamp_u16(first),
-                    col: clamp_u16(nums[1]),
-                }))
+            b'R' if nums.len() >= 2
+                && first >= 1
+                && nums[1] >= 1
+                && (prefix == Some(b'?') || first > 1) =>
+            {
+                let reply = if prefix == Some(b'?') {
+                    ReplyKind::PrivateCpr {
+                        row: clamp_u16(first),
+                        col: clamp_u16(nums[1]),
+                    }
+                } else {
+                    ReplyKind::Cpr {
+                        row: clamp_u16(first),
+                        col: clamp_u16(nums[1]),
+                    }
+                };
+                Some(Action::Reply(reply))
             }
             // F3 (`ESC[R` and `ESC[1;{mod}R`) has no `;row;col` pair, so it
             // falls through to the F-key arm below; a CPR must have both
@@ -443,6 +462,9 @@ impl Decoder {
                 Some(Action::Key(name))
             }
             b'c' => Some(Action::Reply(ReplyKind::Da)),
+            b'y' if prefix == Some(b'?') && first == 5522 => {
+                Some(Action::Reply(ReplyKind::PasteEvent))
+            }
             b'u' => {
                 if prefix == Some(b'>') {
                     return Some(Action::Reply(ReplyKind::Mode));
@@ -537,7 +559,8 @@ fn ss3_action(final_byte: u8) -> Option<Action> {
 
 fn osc_reply_action(body: &[u8]) -> Option<Action> {
     // OSC 10/11 colour answers look like `10;rgb:...`; everything else is
-    // consumed silently (no composer leakage either way).
+    // consumed silently (no composer leakage either way). The theme probe
+    // needs the body itself, so it rides on the reply.
     let text = std::str::from_utf8(body).ok()?;
     let code = text
         .split([';', ':'])
@@ -545,8 +568,11 @@ fn osc_reply_action(body: &[u8]) -> Option<Action> {
         .unwrap_or("")
         .parse::<u64>()
         .ok()?;
+    if text.starts_with("5522;") {
+        return Some(Action::Reply(ReplyKind::PasteEvent));
+    }
     if code == 10 || code == 11 {
-        Some(Action::Reply(ReplyKind::Color))
+        Some(Action::Reply(ReplyKind::Color(text.to_owned())))
     } else {
         None
     }

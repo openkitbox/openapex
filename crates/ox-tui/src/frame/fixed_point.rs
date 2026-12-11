@@ -20,6 +20,8 @@ pub fn solve_fixed_point(
 ) -> FrameSolution {
     let mut height = initial_height.min(viewport.rows.max(1));
     let mut solution = FrameSolution {
+        owned_top: 1,
+        band_bottom: height,
         footer_top: 1,
         scroll_rows: 0,
         footer_height: height,

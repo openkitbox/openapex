@@ -406,6 +406,38 @@ impl Grid {
         self.cells.get(idx).copied().unwrap_or_default()
     }
 
+    /// Cross-check without cloning: feed `wire_bytes` into this grid in
+    /// place, then compare cell-by-cell and cursor-by-cursor against
+    /// `target`. On mismatch the grid is left advanced (fail closed: the
+    /// caller must not commit the frame or keep using the shadow).
+    pub fn verify_in_place(
+        &mut self,
+        wire_bytes: &[u8],
+        target: &Grid,
+    ) -> Result<(), CrossCheckError> {
+        self.feed(wire_bytes);
+        if self.cols != target.cols || self.rows != target.rows {
+            return Err(CrossCheckError::GeometryMismatch {
+                shadow: (self.cols, self.rows),
+                target: (target.cols, target.rows),
+            });
+        }
+        for (idx, (a, b)) in self.cells.iter().zip(&target.cells).enumerate() {
+            if a != b {
+                let col = (idx % usize::from(self.cols)) as u16 + 1;
+                let row = (idx / usize::from(self.cols)) as u16 + 1;
+                return Err(CrossCheckError::CellMismatch { col, row });
+            }
+        }
+        if (self.cursor_col, self.cursor_row) != (target.cursor_col, target.cursor_row) {
+            return Err(CrossCheckError::CursorMismatch {
+                shadow: (self.cursor_col, self.cursor_row),
+                target: (target.cursor_col, target.cursor_row),
+            });
+        }
+        Ok(())
+    }
+
     /// Cross-check: feed `wire_bytes` into a clone and compare cell-by-cell
     /// and cursor-by-cursor against `target`. Any difference is a hard error
     /// so the caller must not commit the frame.
