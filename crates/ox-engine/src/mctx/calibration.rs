@@ -27,86 +27,12 @@
 //! # Why it freezes
 //!
 //! A ratio that kept drifting would change which content fits between two passes
-//! that must replay identically, so the first [`SAMPLES_BEFORE_FREEZE`]
-//! observations form a running mean and the ratio is fixed from then on. A model
-//! switch inside one session starts over: a different model is a different
-//! tokenizer and a different chat template.
+//! that must replay identically, so the first four observations form a running
+//! mean and the ratio is fixed from then on. A model switch inside one session
+//! starts over: a different model is a different tokenizer and a different chat
+//! template.
 
-/// Observations folded into the running mean before the ratio freezes.
-const SAMPLES_BEFORE_FREEZE: u32 = 4;
-
-/// The band a single sample may land in. Below it the provider reported
-/// implausibly few tokens for the bytes we sent (a truncated request, a vendor
-/// that bills differently); above it, the same in the other direction. Both
-/// clamp instead of trusting one bad sample.
-const MIN_RATIO: f64 = 0.5;
-const MAX_RATIO: f64 = 2.0;
-
-/// One session's measured provider ÷ local ratio.
-///
-/// Pure state: [`observe`](Self::observe) is the whole decision, so it is tested
-/// without a session, a database or a clock.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Calibration {
-    /// The model the ratio belongs to; a switch invalidates it.
-    model: Option<String>,
-    ratio: f64,
-    samples: u32,
-}
-
-impl Calibration {
-    /// The ratio to scale local counts by: `1.0` until the first sample.
-    #[must_use]
-    pub fn ratio(&self, provider: &str, model: &str) -> f64 {
-        let identity = format!("{provider}/{model}");
-        if self.samples == 0 || self.model.as_deref() != Some(identity.as_str()) {
-            1.0
-        } else {
-            self.ratio
-        }
-    }
-
-    /// Whether one more observation would still move the ratio for `model`.
-    ///
-    /// The caller uses this to skip the measurement work entirely once the
-    /// ratio is frozen — the observation costs a serialization of the request.
-    /// A different model is a fresh measurement and always wants a sample.
-    #[must_use]
-    pub fn wants_sample(&self, provider: &str, model: &str) -> bool {
-        let identity = format!("{provider}/{model}");
-        self.samples < SAMPLES_BEFORE_FREEZE || self.model.as_deref() != Some(identity.as_str())
-    }
-
-    /// Fold one `(provider prompt_tokens, local estimate)` observation in.
-    ///
-    /// `model` identifies which model produced the sample. A different model in
-    /// the same session starts the measurement over rather than blending two
-    /// tokenizers. A zero on either side is not a measurement and is ignored.
-    pub fn observe(
-        &mut self,
-        provider: &str,
-        model: &str,
-        provider_tokens: u64,
-        local_tokens: usize,
-    ) {
-        let identity = format!("{provider}/{model}");
-        if self.model.as_deref() != Some(identity.as_str()) {
-            *self = Self {
-                model: Some(identity),
-                ..Self::default()
-            };
-            // …and fall through: the triggering observation is the first sample
-            // of the new model.
-        }
-        if self.samples >= SAMPLES_BEFORE_FREEZE || provider_tokens == 0 || local_tokens == 0 {
-            return;
-        }
-        let sample = (provider_tokens as f64 / local_tokens as f64).clamp(MIN_RATIO, MAX_RATIO);
-        let taken = f64::from(self.samples);
-        self.ratio = (self.ratio * taken + sample) / (taken + 1.0);
-        self.samples += 1;
-    }
-}
+pub use ox_context::calibration::Calibration;
 
 /// Process-wide session → calibration table, held by the runner.
 ///

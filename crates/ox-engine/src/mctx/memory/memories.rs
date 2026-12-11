@@ -5,10 +5,13 @@ use anyhow::{Context as _, Result};
 
 use crate::mctx::embed::BATCH_SIZE;
 use crate::mctx::redact;
+use ox_context::memory::MemoryCandidate;
 use ox_db::{Db, WriteTx, optional};
 use ox_schema::id::now_millis;
 
 use super::{MemorySource, USER_SCOPE, owner_for, owner_match};
+
+pub use ox_context::memory::{numeric_id, select_memories};
 
 /// One active memory as the pinboard render reads it.
 ///
@@ -55,6 +58,28 @@ impl MemoryRow {
     #[must_use]
     pub fn is_confirmed(&self) -> bool {
         self.source == MemorySource::Manual || self.seen_count >= PROMOTED_CONFIRMATION_SIGHTINGS
+    }
+}
+
+impl MemoryCandidate for MemoryRow {
+    fn is_confirmed(&self) -> bool {
+        self.is_confirmed()
+    }
+
+    fn importance(&self) -> f64 {
+        self.importance
+    }
+
+    fn last_touch(&self) -> i64 {
+        self.verified_at.max(self.updated_at).max(self.last_used_at)
+    }
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn content(&self) -> &str {
+        &self.content
     }
 }
 
@@ -601,80 +626,6 @@ pub(crate) async fn active_memories(db: &Db, owner: &str) -> Result<Vec<MemoryRo
 /// [`USER_SCOPE`], named so a caller cannot pass a directory by mistake.
 pub(crate) async fn user_profile(db: &Db) -> Result<Vec<MemoryRow>> {
     active_memories(db, USER_SCOPE).await
-}
-
-/// Choose which memories the pinboard carries under `budget_tokens`.
-///
-/// Order: [`MemoryRow::importance`] descending (the classify task's weight,
-/// `0` until it runs), then the last touch
-/// (`max(verified_at, updated_at, last_used_at)`) descending, then the numeric
-/// id ascending. The id tie-break is numeric, not lexicographic — handles are
-/// numbers (`#9` before `#10`).
-///
-/// A retrieval through `ctx_search` or `ctx_memory get` refreshes the touch
-/// ([`record_use`]), so a memory the model keeps finding stays on the
-/// pinboard. The rendered block orders by category and id, so the change is
-/// invisible until the selected *set* differs at the budget edge; when it
-/// does, only the m[1] bytes change — a `Soft` bust, never a rebuild of m[0].
-///
-/// A memory that does not fit is **skipped, not truncated**, and the walk
-/// continues: a short fact behind a long one still makes it in. The budget
-/// accounts for the fact text only; the framing (`#id: `, category tags) is a
-/// constant per included row and not what the budget exists to bound.
-///
-/// Unconfirmed rows ([`MemoryRow::is_confirmed`]) are not candidates at all:
-/// a fact one fold stated once waits for a second sighting before it costs
-/// every request of the project.
-///
-/// Pure: no IO, no DB, and no content copy — the selection is a list of
-/// borrows.
-pub(crate) fn select_memories<'a>(
-    memories: &'a [MemoryRow],
-    budget_tokens: usize,
-    count_tokens: &dyn Fn(&str) -> usize,
-) -> Vec<&'a MemoryRow> {
-    let mut ordered: Vec<&MemoryRow> = memories.iter().filter(|m| m.is_confirmed()).collect();
-    ordered.sort_by(|left, right| selection_order(left, right));
-
-    let mut used = 0usize;
-    let mut selected = Vec::new();
-    for memory in ordered {
-        let cost = count_tokens(&memory.content);
-        if used + cost > budget_tokens {
-            continue;
-        }
-        used += cost;
-        selected.push(memory);
-    }
-    selected
-}
-
-/// Selection order (see [`select_memories`]). `total_cmp` keeps the order
-/// total even if a row somehow carries a NaN weight.
-fn selection_order(left: &MemoryRow, right: &MemoryRow) -> std::cmp::Ordering {
-    right
-        .importance
-        .total_cmp(&left.importance)
-        .then_with(|| last_touch(right).cmp(&last_touch(left)))
-        .then_with(|| numeric_id(&left.id).cmp(&numeric_id(&right.id)))
-        // Ids are numeric today, but a non-numeric one must not make the
-        // selection depend on row order.
-        .then_with(|| left.id.cmp(&right.id))
-}
-
-/// The most recent of the three watermarks: a row is "fresh" when it was
-/// rewritten, its citations were re-verified, or a model retrieved it.
-fn last_touch(memory: &MemoryRow) -> i64 {
-    memory
-        .verified_at
-        .max(memory.updated_at)
-        .max(memory.last_used_at)
-}
-
-/// Sort key for a handle id: numeric ids order numerically, anything else
-/// sorts after them.
-pub(crate) fn numeric_id(id: &str) -> i64 {
-    id.parse().unwrap_or(i64::MAX)
 }
 
 /// One active memory as the dreamer's gate reads it: the render's shape plus
