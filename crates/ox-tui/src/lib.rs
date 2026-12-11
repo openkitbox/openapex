@@ -1,33 +1,13 @@
-//! ox-tui — fx-style inline/scrollback client for ox's local JSON-RPC.
-//!
-//! Default rendering is inline: conversation scrolls into the terminal's real
-//! scrollback instead of painting an alternate screen. There is a shadow
-//! terminal (`vt`) that is the single source of truth for what is on screen;
-//! `frame` owns the bottom band layout and `app` is the only module that
-//! wires transport, model, input and the tty together. `term` owns the exact
-//! emitted mode/OSC bytes (status reporting, resume hints, and the few modal
-//! surfaces that need the alternate screen).
+//! ox-tui — fullscreen terminal client for ox's local JSON-RPC, built on nsh.
 //!
 //! Module boundaries (dependencies point one way):
 //! - `transport`: NDJSON JSON-RPC over the local Unix socket; no display knowledge.
-//! - `vt`: shadow grid, ANSI byte parsing, cell diff, owed-bytes queue.
-//! - `model`: transcript entries, streaming append, publication floor.
-//! - `paint`: raw bytes -> `PaintEvent` (markdown, tool groups).
-//! - `frame`: geometry fixed point, footer band, resize state machine.
-//! - `input`: key bytes -> actions (ESC disambiguation, paste, epochs).
-//! - `ui`: picker / approval / question presentation and readiness logic.
-//! - `app`: event loop and the only mutable session state holder.
-//! - `term`: emitted bytes, OSC 7501/7577, alternate-screen ownership.
+//! - `host`: owns the RPC session and bridges server frames into nsh signals.
+//! - `components`: the fullscreen app definition, rendered by nsh's terminal backend.
 //!
-//! Cross-module contracts live in [`contracts`].
+//! `bin/ox-tui` owns the terminal lifecycle and event loop; it depends on all
+//! three but none of them know about the terminal.
 
-pub mod app;
-pub mod contracts;
-pub mod frame;
-pub mod input;
-pub mod model;
-pub mod paint;
-pub mod term;
+pub mod components;
+pub mod host;
 pub mod transport;
-pub mod ui;
-pub mod vt;

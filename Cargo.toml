@@ -40,6 +40,11 @@ ignore = "0.4"
 notify = "9.0"
 jiff = "1.0"
 libc = "0.2"
+nsh-core = { version = "0.9.0" }
+nsh-engine = { version = "0.9.0", default-features = false }
+nsh-platform-tui = { version = "0.9.0", default-features = false }
+ratatui-core = { version = "0.1.2", features = ["std", "layout-cache", "underline-color"] }
+ratatui-crossterm = "0.1.2"
 rquickjs = { package = "quickjs-jit", version = "0.14", default-features = false, features = ["std", "bindgen"] }
 # ox declares the global allocator itself (src/main.rs), so turso's default
 # "mimalloc" feature — which would install its own — stays disabled. The
