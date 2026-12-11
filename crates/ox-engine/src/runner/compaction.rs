@@ -1929,3 +1929,41 @@ async fn settle_quiet_outcome(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressure_fold_triggers_at_the_usage_threshold() {
+        assert_eq!(
+            fold_decision(FoldTrigger::Pressure, false, 0, 10, false, None),
+            FoldDecision::SkipUnderThreshold,
+            "no reported usage means no automatic fold"
+        );
+        assert_eq!(
+            fold_decision(FoldTrigger::Pressure, false, 0, 10, false, Some(59.9)),
+            FoldDecision::SkipUnderThreshold,
+            "below 60% usage stays below the fold threshold"
+        );
+        assert_eq!(
+            fold_decision(FoldTrigger::Pressure, false, 0, 10, false, Some(60.0)),
+            FoldDecision::Fold,
+            "60% usage is the fold trigger"
+        );
+    }
+
+    #[test]
+    fn budget_and_recovery_fold_without_usage() {
+        assert_eq!(
+            fold_decision(FoldTrigger::Budget, false, 0, 10, false, None),
+            FoldDecision::Fold,
+            "budget overflow folds regardless of usage"
+        );
+        assert_eq!(
+            fold_decision(FoldTrigger::Recovery, false, 0, 10, false, None),
+            FoldDecision::Fold,
+            "recovery after a failed compaction folds regardless of usage"
+        );
+    }
+}
