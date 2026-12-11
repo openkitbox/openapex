@@ -38,8 +38,15 @@ fn real_main() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(ox_tui::app::run(ox_tui::app::Options {
+    let result = runtime.block_on(ox_tui::app::run(ox_tui::app::Options {
         session,
         directory,
-    }))
+    }));
+    // `run()` owns every scoped guard (terminal reset and any server it
+    // spawned) and has already dropped them. The stdin reader blocks in
+    // `spawn_blocking` on an open tty; a normal Runtime drop waits for that
+    // task forever, so quit would emit the reset but never exit. Shut the
+    // runtime down without waiting for the detached reader.
+    runtime.shutdown_background();
+    result
 }
