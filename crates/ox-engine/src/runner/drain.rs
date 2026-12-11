@@ -22,10 +22,10 @@
 //!   Between steps, steer items that arrived mid-turn are delivered (a
 //!   compaction control at the steer head owns that boundary and runs
 //!   first). A 400 context-overflow before any output starts one quiet
-//!   background fold, waits for its checkpoint to land, and then retries the
-//!   step with a relief tool-output view; a second overflow fails the turn
-//!   without another fold or a visible compaction event. Manual `/compact`
-//!   still runs its visible compaction.
+//!   background fold (non-blocking: an in-flight fold reports busy), then
+//!   retries the step with a relief tool-output view; a second overflow fails
+//!   the turn without another fold or a visible compaction event. Manual
+//!   `/compact` still runs its visible compaction.
 //!   A mid-stream interrupted stream settles its partial row and continues
 //!   via a synthetic prompt (upstream `Outcome.Continue`).
 //! - Quiet inbox → the drain completes and the actor publishes the terminal.
@@ -148,10 +148,6 @@ pub(crate) struct DrainCtx {
     /// drain entry knows a running compaction row is alive, and so a manual
     /// compaction never runs beside a fold.
     pub fold_in_flight: Arc<std::sync::atomic::AtomicBool>,
-    /// Woken when the fold holding [`Self::fold_in_flight`] exits, so a
-    /// budget overflow can wait for that checkpoint instead of racing it.
-    /// The flag stays authoritative; this only carries the wake-up.
-    pub fold_done: Arc<tokio::sync::Notify>,
     pub(super) tasks: super::tasks::Tasks,
     /// The session directory's snapshot store, resolved once per busy
     /// period (`None` outside a git worktree). Steps capture against it and
@@ -180,6 +176,8 @@ impl DrainCtx {
     /// and the tools array — measured as the usage baseline. The static layer
     /// is rendered by the caller once for both assembly and measurement;
     /// the tools array's size is cached by the registry.
+    /// The fold window uses the compression model resolved from the same
+    /// config/catalog/model inputs the hidden completion resolves with.
     pub(crate) fn budget_for(
         &self,
         model: &ox_schema::support::ModelRef,
@@ -198,11 +196,14 @@ impl DrainCtx {
             &model.id,
         );
         let baseline = (local as f64 * ratio).ceil() as usize;
+        let compression =
+            super::model_roles::compression_model(&self.config, &self.model_catalog, model).ok();
         crate::mctx::budget_for(
             &self.config,
             &self.model_catalog,
             model.provider_id.as_str(),
             model.id.as_str(),
+            compression.as_ref(),
             u32::try_from(baseline).unwrap_or(u32::MAX),
         )
     }
@@ -461,8 +462,8 @@ enum TurnOutcome {
     Failed(SessionError),
 }
 
-/// One overflow per turn gets a quiet fold that is awaited before the retry;
-/// a second one fails closed.
+/// One overflow per turn may start a quiet, non-blocking fold; a second one
+/// fails closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverflowRecovery {
     FoldAndRetry,
@@ -478,31 +479,11 @@ fn overflow_recovery(fold_outcome: Option<compaction::BudgetFold>) -> OverflowRe
     }
 }
 
-/// The second overflow's detail: never claim a checkpoint the fold did not
-/// publish, and point the user at a fresh session or a manual compact when
-/// the fold skipped, failed or was cancelled.
-#[must_use]
-fn overflow_failure_message(outcome: compaction::BudgetFold, error: &str) -> String {
-    let status = match outcome {
-        compaction::BudgetFold::Published => {
-            return format!(
-                "context overflow persists after one quiet background fold and the relief tool-output view; refusing another fold: {error}"
-            );
-        }
-        compaction::BudgetFold::Skipped => "skipped",
-        compaction::BudgetFold::Failed => "failed",
-        compaction::BudgetFold::Cancelled => "cancelled",
-    };
-    format!(
-        "context overflow persists after quiet fold {status} and the relief tool-output view; refusing another fold. Start a new session or run /compact manually: {error}"
-    )
-}
-
 /// One turn: consecutive steps sharing one model snapshot (upstream `drain`
 /// step loop). A step that finished with tool calls
 /// continues into the next step after its tools settled; a step rejected as
-/// context overflow starts one quiet background fold, waits for it to land,
-/// and retries with an aggregate tool-output relief view; a second overflow
+/// context overflow starts one quiet, non-blocking background fold and
+/// retries with an aggregate tool-output relief view; a second overflow
 /// fails the turn explicitly instead of folding again. A length-truncated
 /// step continues via the tool-call boundary when the
 /// truncated response carried tool calls (`needsContinuation`), else via a
@@ -682,16 +663,17 @@ async fn run_turn(
                 match overflow_recovery(fold_outcome) {
                     OverflowRecovery::FoldAndRetry => {
                         tool_view = ToolView::Relief;
-                        // Quiet but awaited: no compaction events reach the
-                        // client, and the retry only starts once the fold
-                        // has released its slot (or cancellation ends it).
-                        // The gate runs again inside the fold.
+                        // Quiet and non-blocking: no compaction events reach
+                        // the client, and another fold already in flight is
+                        // reported instead of waited out. The gate runs again
+                        // inside a fold that wins the slot.
                         fold_outcome = Some(compaction::fold_for_budget(ctx, token).await);
                     }
                     OverflowRecovery::Fail(outcome) => {
                         // Relief did not fit either: fail closed instead of
                         // folding twice or falling back to visible compaction.
-                        error.message = overflow_failure_message(outcome, &error.message);
+                        error.message =
+                            compaction::overflow_failure_message(outcome, &error.message);
                         super::step::fail_step(ctx, &params, error.clone(), None, false).await?;
                         return Ok(TurnOutcome::Failed(error));
                     }

@@ -46,14 +46,19 @@ impl RunState {
     }
 }
 
-/// What one run needs from its host: the store, the config the model comes
-/// from, and the mockable chat seam (the same one the runner drives).
+/// What one run needs from its host: the store, the policy and catalogue its
+/// slices use, and the mockable chat seam (the same one the runner drives).
 pub struct RunCtx<'a, 'historian> {
     pub db: &'a ox_db::Db,
     pub config: &'a Config,
     pub chat: &'a Arc<dyn Chat>,
-    /// Default-model resolution for the hidden completion.
+    /// Catalogue used by routed checkpoint slices; the completion's primary
+    /// model is supplied by the caller, not resolved from here.
     pub catalog: &'a ox_llm::model_catalog::ModelCatalog,
+    /// The compression model resolved by the caller. It is both the primary
+    /// wire model and the anchor for the budget's fold window: no second
+    /// resolution and no catalogue default happens on this path.
+    pub primary_model: &'a ox_schema::support::ModelRef,
     /// The session's policy captured at trigger time; detached runs never
     /// re-read a mutable session selection.
     ///
@@ -62,17 +67,16 @@ pub struct RunCtx<'a, 'historian> {
     /// a per-fold copy of the string would buy nothing.
     pub reasoning_effort: Option<&'historian str>,
     /// The session's live model, the one the user is actually talking to.
-    /// A run whose historian model fails before producing output retries
-    /// once through it ([`ModelChain`]); `None` falls back to the default.
+    /// A run whose primary model fails before producing output retries once
+    /// through it ([`ModelChain`]); `None` leaves no transport fallback.
     pub(crate) session_model: Option<&'a ox_schema::support::ModelRef>,
 }
 
-/// The models a hidden completion may try, in order: the historian's own
-/// ([`historian_model`]) and, when it is a different one, the model the
-/// session actually runs with (the catalogue default when no session is
-/// involved). The fallback exists because the two are usually different
-/// deployments: a cheap summarizer behind one gateway going down must not
-/// stall every fold while the main model is answering fine.
+/// The models a hidden completion may try, in order: the caller's resolved
+/// primary and, when it is a different one, the model the session runs with.
+/// The fallback exists because the two are usually different deployments: a
+/// cheap summarizer behind one gateway going down must not stall every fold
+/// while the main model is answering fine.
 ///
 /// Only a failure *before any output* moves down the chain — a transport
 /// error, a timeout, an endpoint the router could not reach. A completion that
@@ -83,15 +87,14 @@ pub struct RunCtx<'a, 'historian> {
 /// the previous model is retried once on the current one when they differ.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ModelChain<'a> {
-    primary: ox_schema::support::ModelRef,
+    primary: std::borrow::Cow<'a, ox_schema::support::ModelRef>,
     fallback: Option<std::borrow::Cow<'a, ox_schema::support::ModelRef>>,
 }
 
 impl<'a> ModelChain<'a> {
-    /// Resolve the chain. `session_model` is the live model when the caller
-    /// has a session; otherwise the catalogue default stands in. A fallback
-    /// equal to the primary is dropped: the router already tried its
-    /// candidates, so the same id again would repeat the same failure.
+    /// Resolve a chain for a caller that has no model of its own (the dreamer
+    /// path). A missing session model falls back to the catalogue default here;
+    /// the compression path uses [`Self::from_primary`] instead.
     pub(crate) fn resolve(
         config: &Config,
         catalog: &ox_llm::model_catalog::ModelCatalog,
@@ -107,9 +110,30 @@ impl<'a> ModelChain<'a> {
                     variant: None,
                 })
             }),
-        }
-        .filter(|model| model.provider_id != primary.provider_id || model.id != primary.id);
-        Ok(Self { primary, fallback })
+        };
+        Ok(Self::new(std::borrow::Cow::Owned(primary), fallback))
+    }
+
+    /// Chain for a compression run: start on the model the caller resolved and
+    /// keep the session model as the one transport fallback when it differs.
+    /// No catalogue lookup and no default-model fallback on this path.
+    pub(crate) fn from_primary(
+        primary: &'a ox_schema::support::ModelRef,
+        session_model: Option<&'a ox_schema::support::ModelRef>,
+    ) -> Self {
+        Self::new(
+            std::borrow::Cow::Borrowed(primary),
+            session_model.map(std::borrow::Cow::Borrowed),
+        )
+    }
+
+    fn new(
+        primary: std::borrow::Cow<'a, ox_schema::support::ModelRef>,
+        fallback: Option<std::borrow::Cow<'a, ox_schema::support::ModelRef>>,
+    ) -> Self {
+        let fallback = fallback
+            .filter(|model| model.provider_id != primary.provider_id || model.id != primary.id);
+        Self { primary, fallback }
     }
 
     /// The model a completion starts with.
@@ -299,7 +323,7 @@ impl std::error::Error for ValidationFailure {}
 /// claim the slot: it has done nothing at all, and the winner's compartments are
 /// what the next pass picks up.
 pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunOutcome>> {
-    let chain = ModelChain::resolve(ctx.config, ctx.catalog, ctx.session_model)?;
+    let chain = ModelChain::from_primary(ctx.primary_model, ctx.session_model);
     let mut model = chain.primary();
     // Which task text this run sends. The prefix shape's instruction carries no
     // transcript (its ordinal index names the blocks instead), so the fail-open

@@ -98,16 +98,17 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
     // Step-boundary fold trigger (plan D2): the tail is already decoded
     // in memory, so the usage criterion costs no query — the newest
     // assistant row's provider-reported tokens against this attempt's
-    // budget, the same reading `fold_decision` recomputes inside. At or
-    // over the threshold a detached silent fold starts; it re-runs the
-    // full gate itself, so this site stays cheap and may double-fire
-    // harmlessly (single-flight CAS + the gate).
+    // budget. `fold_due` reads the same `budget.soft_pct` the tail gate
+    // reads, so the two boundaries cannot disagree. At or over the band a
+    // detached silent fold starts; it re-runs the full gate itself, so
+    // this site stays cheap and may double-fire harmlessly (single-flight
+    // CAS + the gate).
     let usage_pct = rows
         .iter()
         .rev()
         .find_map(assistant_tokens)
         .and_then(|tokens| budget.usage_percentage(tokens));
-    if usage_pct.is_some_and(|pct| pct >= super::super::compaction::FOLD_USAGE_THRESHOLD * 100.0) {
+    if super::super::compression::fold_due(&budget, usage_pct) {
         super::super::compaction::spawn_background_fold(ctx);
     }
     // Filesystem work (repository anchor, skills walk, AGENTS.md reads) runs

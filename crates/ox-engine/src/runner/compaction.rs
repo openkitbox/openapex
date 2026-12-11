@@ -17,9 +17,11 @@
 //!    `completed` with the summary (on failure `session.compaction.failed`
 //!    settles it `failed`).
 //!
-//! The background fold skips this lifecycle entirely (plan D4): no
-//! `started`, no deltas, no failure event — its checkpoint lands as a quiet
-//! `idle` row through `publish_quiet`, invisible to live subscribers.
+//! The background fold skips the compaction lifecycle entirely (plan D4): no
+//! `started`, no deltas, no failed compaction row — its checkpoint lands as a
+//! quiet `idle` row through `publish_quiet`, invisible to live subscribers. Its
+//! only failure surface is a `SessionSynthetic` notice carrying a unified
+//! compression description.
 //!
 //! Afterwards history selection starts at the completed row (upstream
 //! `SessionHistory` boundary), so later requests open with the checkpoint
@@ -28,14 +30,16 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
+use ox_context::budget::Budget;
 use ox_db::Db;
-use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest};
+use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest, UserContent, UserPart};
 use ox_schema::event::SessionEventData;
 use ox_schema::id::now_millis;
 use ox_schema::message::{Compaction, CompactionReason, Message, TimeCreated};
 use ox_schema::support::{ModelRef, Record, SessionError};
 use tokio_util::sync::CancellationToken;
 
+use super::compression::{failure_description, fold_due};
 use super::drain::DrainCtx;
 use super::fold_input;
 use super::historian_trigger::prompt_tokens;
@@ -64,6 +68,10 @@ pub fn responses_compaction_marker() -> Record {
     );
     marker
 }
+
+/// Media cannot be estimated by the local budget, so compaction requests
+/// carry a text stand-in instead of the original image data.
+const IMAGE_PLACEHOLDER: &str = "[image omitted for compaction]";
 
 /// Upstream `buildPrompt(false)` (compaction.ts:145) verbatim: the
 /// first-time summary instruction appended as the final user message.
@@ -239,14 +247,6 @@ fn carry_forward_sections(new_summary: &str, previous_summary: &str) -> String {
 // tail in the background
 // ---------------------------------------------------------------------------
 
-/// The fold trigger (plan D1): fold when the provider-reported context share
-/// of the newest assistant turn reaches 60% of the model window.
-/// Deliberately a constant, not a config knob. `usage_percentage` speaks
-/// percentages (0-100), so every comparison scales this share by 100 — the
-/// identical conversion at both trigger sites (the gate in `fold_decision`
-/// and the step-boundary check in step.rs) so the two cannot drift.
-pub(crate) const FOLD_USAGE_THRESHOLD: f64 = 0.60;
-
 /// Whether the session still has a compaction row `running` — the in-flight
 /// marker shared with `settle_stale_compactions` (plan D3): one fold per
 /// session at a time, so a running row means "skip".
@@ -392,6 +392,71 @@ fn apply_compaction_budget(
     Ok(())
 }
 
+/// Rebuild one transcript message without media. The request owns its
+/// messages, so text and tool fields must be copied; an image is replaced by a
+/// short text stand-in instead of copying its base64 URL into the request.
+fn without_media(message: &ChatMessage) -> ChatMessage {
+    match message {
+        ChatMessage::System { content } => ChatMessage::System {
+            content: content.clone(),
+        },
+        ChatMessage::User { content } => ChatMessage::User {
+            content: match content {
+                UserContent::Text(text) => UserContent::Text(text.clone()),
+                UserContent::Parts(parts) => UserContent::Parts(
+                    parts
+                        .iter()
+                        .map(|part| match part {
+                            UserPart::Text { text } => UserPart::Text { text: text.clone() },
+                            UserPart::Image { .. } => UserPart::Text {
+                                text: IMAGE_PLACEHOLDER.to_owned(),
+                            },
+                        })
+                        .collect(),
+                ),
+            },
+        },
+        ChatMessage::Assistant {
+            content,
+            tool_calls,
+            reasoning_content,
+            replay_state,
+        } => ChatMessage::Assistant {
+            content: content.clone(),
+            tool_calls: tool_calls.clone(),
+            reasoning_content: reasoning_content.clone(),
+            replay_state: replay_state.clone(),
+        },
+        ChatMessage::Tool {
+            tool_call_id,
+            content,
+        } => ChatMessage::Tool {
+            tool_call_id: tool_call_id.clone(),
+            content: content.clone(),
+        },
+    }
+}
+
+/// Strip media from the exact request admitted to the hidden completion.
+/// Replacing an image changes the bytes rendered from the live prefix, so a
+/// media-bearing request may lose its cache prefix; correctness wins here —
+/// local admission cannot estimate media and an unsupported image has no
+/// recoverable rung. Messages without images are left untouched, and the
+/// replacement reuses [`without_media`] rather than a second media policy.
+fn drop_media_before_admission(request: &mut ChatRequest) {
+    for message in &mut request.messages {
+        let has_image = matches!(
+            message,
+            ChatMessage::User {
+                content: UserContent::Parts(parts)
+            } if parts.iter().any(|part| matches!(part, UserPart::Image { .. }))
+        );
+        if has_image {
+            *message = without_media(&*message);
+        }
+    }
+}
+
 /// Build the summarization request: system prompt + transcript (no working
 /// system prompt, no tools) + the summary instruction as the last user
 /// turn. Upstream `summarize`: `prepared.request` + `Message.user(prompt)`.
@@ -405,7 +470,7 @@ pub(crate) fn summarization_request(model: &ModelRef, transcript: &[ChatMessage]
     let body: Vec<ChatMessage> = transcript
         .iter()
         .filter(|message| !matches!(message, ChatMessage::System { .. }))
-        .cloned()
+        .map(without_media)
         .collect();
     messages.extend(body);
     messages.push(ChatMessage::User {
@@ -595,6 +660,10 @@ async fn summarized_reply(
         response: None,
     };
     let mut ladder = OverflowLadder::new(request.max_tokens);
+    // Admission measures this exact request; strip media before it can reject
+    // an image as unsupported. Flat, prefixed and consolidation calls all
+    // converge here, so the media policy lives in one place.
+    drop_media_before_admission(&mut request);
     let mut summary =
         stream_until_fits(ctx, &mut request, provider, &mut ladder, emit_deltas).await?;
     // Upstream `send` (compaction.ts): a reply that ignores the summary
@@ -1043,10 +1112,11 @@ const RUNNING_GATED_TRIGGERS: [FoldTrigger; 2] = [FoldTrigger::Pressure, FoldTri
 /// over the gates (plan D1/D3/D6). Gate order is the contract: a running
 /// row wins first (someone else is compacting — D3), then mctx coverage
 /// (the historian already folded everything past the checkpoint — D6),
-/// then the usage threshold (D1). Pressure and Budget share the running and
-/// coverage gates; only Pressure has a usage threshold. Recovery skips the
-/// running and usage gates but keeps coverage, so it never re-summarizes
-/// folded history.
+/// then the usage band (D1). The band is the budget's own `soft_pct`, read
+/// through [`fold_due`] — the same predicate the step boundary uses. Pressure
+/// and Budget share the running and coverage gates; only Pressure has a usage
+/// gate. Recovery skips the running and usage gates but keeps coverage, so it
+/// never re-summarizes folded history.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FoldDecision {
     Fold,
@@ -1057,6 +1127,7 @@ pub(crate) enum FoldDecision {
 
 fn fold_decision(
     trigger: FoldTrigger,
+    budget: &Budget,
     mctx_enabled: bool,
     floor: i64,
     latest: i64,
@@ -1073,12 +1144,10 @@ fn fold_decision(
     if mctx_enabled && floor > 0 && floor >= latest {
         return FoldDecision::SkipCovered;
     }
-    // `usage_pct` is a percentage of the window (0-100, `usage_percentage`);
-    // the threshold is a share (0.60), so the comparison scales it by 100.
-    // Budget overflow is its own reason to fold: never gate it on usage.
-    if trigger == FoldTrigger::Pressure
-        && usage_pct.is_none_or(|pct| pct < FOLD_USAGE_THRESHOLD * 100.0)
-    {
+    // `usage_pct` is a percentage of the window (`usage_percentage`), the
+    // band is `budget.soft_pct`. Budget overflow is its own reason to fold:
+    // never gate it on usage.
+    if trigger == FoldTrigger::Pressure && !fold_due(budget, usage_pct) {
         return FoldDecision::SkipUnderThreshold;
     }
     FoldDecision::Fold
@@ -1446,12 +1515,10 @@ enum CheckpointPlan {
 /// (the step boundary's refresh in step.rs, and the actor's `Complete` at a
 /// busy period's end); a failed compaction uses [`spawn_recovery_fold`].
 /// Nothing here may assume a turn just ended.
-/// Detached on purpose: pressure and recovery callers are not the ones that
-/// must wait for the checkpoint — the next turn's transcript starts at
-/// whatever the fold published. Budget overflow instead waits through
-/// [`fold_for_budget`]. Every failure logs and is swallowed: the overflow
-/// path stays as the blocking backstop, so a dead fold must never take a
-/// turn with it.
+/// Detached on purpose: neither the pressure nor the overflow caller waits for
+/// the checkpoint — the next turn's transcript starts at whatever the fold
+/// published. Every failure surfaces as a synthetic notice, never as a
+/// compaction event, so a dead fold cannot take a turn with it.
 pub(crate) fn spawn_background_fold(ctx: &DrainCtx) {
     spawn_background_fold_for(ctx, FoldTrigger::Pressure);
 }
@@ -1465,37 +1532,33 @@ fn spawn_recovery_fold(ctx: &DrainCtx) {
 }
 
 /// Spawn a detached fold for Pressure or Recovery. Budget shares the same
-/// slot and quiet execution through [`fold_for_budget`], which waits for
-/// the checkpoint before the overflow retry.
+/// slot and quiet execution through [`fold_for_budget`]; a slot already held
+/// means the caller skips its own fold rather than waiting on this one.
 pub(crate) fn spawn_background_fold_for(ctx: &DrainCtx, trigger: FoldTrigger) {
-    if !try_acquire_fold_slot(&ctx.fold_in_flight) {
+    if !claim_fold_slot(&ctx.fold_in_flight) {
         tracing::debug!(session = %ctx.session_id, "background fold already in flight");
         return;
     }
     let tasks = ctx.tasks.clone();
     let flag = std::sync::Arc::clone(&ctx.fold_in_flight);
-    let done = std::sync::Arc::clone(&ctx.fold_done);
     let ctx = ctx.clone();
     if let Err(error) = tasks.spawn_auxiliary(async move {
         // Released on every exit path — including a panic unwind — so a dead
-        // fold can never wedge the gate shut or strand a waiting retry.
+        // fold can never wedge the gate shut.
         let _guard = FoldGuard {
             flag: &ctx.fold_in_flight,
-            done: &ctx.fold_done,
         };
-        let _ = log_background_fold(&ctx, run_background_fold(&ctx, trigger).await);
+        let _ = log_background_fold(&ctx, run_background_fold(&ctx, trigger).await).await;
     }) {
-        // The task never ran, so its guard never existed: release and wake
-        // waiters here rather than leaving the slot claimed forever.
+        // The task never ran, so its guard never existed: release the slot here
+        // rather than leaving it claimed forever.
         flag.store(false, std::sync::atomic::Ordering::Release);
-        done.notify_waiters();
         tracing::debug!(%error, "fold registration closed");
     }
 }
 
-/// Try to claim the session's one fold slot. The flag is the only authority;
-/// the guard's notification is just a wake-up, never stored state.
-fn try_acquire_fold_slot(flag: &std::sync::atomic::AtomicBool) -> bool {
+/// Try to claim the session's one fold slot. The flag is the only authority.
+fn claim_fold_slot(flag: &std::sync::atomic::AtomicBool) -> bool {
     flag.compare_exchange(
         false,
         true,
@@ -1505,61 +1568,61 @@ fn try_acquire_fold_slot(flag: &std::sync::atomic::AtomicBool) -> bool {
     .is_ok()
 }
 
-/// Claim the fold slot, waiting for the in-flight fold to release it. The
-/// notification is armed *before* rechecking the flag, so a release between
-/// the check and the wait cannot be lost. Cancellation returns `None` with
-/// the slot still owned by the running fold.
-async fn acquire_fold_slot<'a>(
-    flag: &'a std::sync::atomic::AtomicBool,
-    done: &'a tokio::sync::Notify,
+/// The budget fold's slot decision before any work starts. `None` means the
+/// turn owns the slot and runs the fold; `Some` is the result it reports
+/// instead. Busy is the fail-closed answer when another fold holds the slot:
+/// waiting would make this overflow depend on a checkpoint that may never
+/// arrive.
+#[must_use]
+fn budget_fold_slot(
+    flag: &std::sync::atomic::AtomicBool,
     token: &CancellationToken,
-) -> Option<FoldGuard<'a>> {
-    loop {
-        let mut notified = std::pin::pin!(done.notified());
-        notified.as_mut().enable();
-        if try_acquire_fold_slot(flag) {
-            return Some(FoldGuard { flag, done });
-        }
-        tokio::select! {
-            () = notified.as_mut() => {}
-            () = token.cancelled() => return None,
-        }
+) -> Option<BudgetFold> {
+    if token.is_cancelled() {
+        return Some(BudgetFold::Cancelled);
     }
+    if !claim_fold_slot(flag) {
+        return Some(BudgetFold::Busy);
+    }
+    None
 }
 
-/// What one awaited budget fold actually did. The overflow path reports this
-/// instead of assuming a checkpoint landed.
+/// What one budget fold actually did. The overflow path reports this instead
+/// of assuming a checkpoint landed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BudgetFold {
     Published,
     Skipped,
     Failed,
+    Busy,
     Cancelled,
 }
 
-/// A budget overflow folds silently but waits for the checkpoint to land
-/// before the retry. An already-running fold is waited out rather than
-/// duplicated; cancellation ends the wait and drops this fold future, which
-/// is never forced to publish a checkpoint.
+/// A budget overflow folds silently without blocking: another fold in flight
+/// reports [`BudgetFold::Busy`] immediately; cancellation drops this fold
+/// future, which is never forced to publish a checkpoint.
 pub(crate) async fn fold_for_budget(ctx: &DrainCtx, token: &CancellationToken) -> BudgetFold {
-    let Some(guard) = acquire_fold_slot(&ctx.fold_in_flight, &ctx.fold_done, token).await else {
-        return BudgetFold::Cancelled;
+    if let Some(result) = budget_fold_slot(&ctx.fold_in_flight, token) {
+        return result;
+    }
+    let guard = FoldGuard {
+        flag: &ctx.fold_in_flight,
     };
     let outcome = tokio::select! {
-        result = run_background_fold(ctx, FoldTrigger::Budget) => log_background_fold(ctx, result),
+        result = run_background_fold(ctx, FoldTrigger::Budget) => log_background_fold(ctx, result).await,
         () = token.cancelled() => {
             tracing::debug!(session = %ctx.session_id, "budget fold cancelled");
             BudgetFold::Cancelled
         }
     };
-    // The guard releases the slot (and wakes any other waiter) on the way out.
+    // The guard releases the slot on the way out.
     drop(guard);
     outcome
 }
 
-/// The fold's only failure surfaces are the log and a coarse `BudgetFold`
-/// status: no `compaction.failed` event and no detailed error in the turn.
-fn log_background_fold(ctx: &DrainCtx, result: Result<Option<FoldStats>>) -> BudgetFold {
+/// The fold's only failure surfaces are the log and a `SessionSynthetic`
+/// notice: no `compaction.failed` event and no failed compaction message.
+async fn log_background_fold(ctx: &DrainCtx, result: Result<Option<FoldStats>>) -> BudgetFold {
     match result {
         Ok(Some(stats)) => {
             tracing::info!(
@@ -1573,31 +1636,66 @@ fn log_background_fold(ctx: &DrainCtx, result: Result<Option<FoldStats>>) -> Bud
         }
         Ok(None) => BudgetFold::Skipped,
         Err(error) => {
-            tracing::warn!(session = %ctx.session_id, error = %error, "background fold failed");
+            let message = error.to_string();
+            tracing::warn!(session = %ctx.session_id, error = %message, "background fold failed");
+            let notice = SessionEventData::SessionSynthetic {
+                session_id: ctx.session_id.clone(),
+                text: String::new(),
+                description: Some(failure_description("fold", &message)),
+                metadata: None,
+            };
+            if let Err(publish) = ctx.bus.publish(notice).await {
+                tracing::warn!(
+                    session = %ctx.session_id,
+                    error = %publish,
+                    "publish the fold failure notice failed"
+                );
+            }
             BudgetFold::Failed
         }
     }
 }
 
-/// Releases the in-flight slot when the fold ends, unwinding included, and
-/// wakes a retry waiting on the same slot.
+/// The second overflow's detail: never claim a checkpoint the fold did not
+/// publish, and point the user at a fresh session or a manual compact when
+/// the fold skipped, failed, found another fold busy or was cancelled.
+#[must_use]
+pub(crate) fn overflow_failure_message(outcome: BudgetFold, error: &str) -> String {
+    let status = match outcome {
+        BudgetFold::Published => {
+            return format!(
+                "context overflow persists after one quiet background fold and the relief tool-output view; refusing another fold: {error}"
+            );
+        }
+        BudgetFold::Skipped => "skipped",
+        BudgetFold::Failed => "failed",
+        BudgetFold::Busy => {
+            "busy (another fold is already running; no checkpoint for this overflow)"
+        }
+        BudgetFold::Cancelled => "cancelled",
+    };
+    format!(
+        "context overflow persists after quiet fold {status} and the relief tool-output view; refusing another fold. Start a new session or run /compact manually: {error}"
+    )
+}
+
+/// Releases the in-flight slot when the fold ends, unwinding included.
 struct FoldGuard<'a> {
     flag: &'a std::sync::atomic::AtomicBool,
-    done: &'a tokio::sync::Notify,
 }
 
 impl Drop for FoldGuard<'_> {
     fn drop(&mut self) {
         self.flag.store(false, std::sync::atomic::Ordering::Release);
-        self.done.notify_waiters();
     }
 }
 
 /// The fold itself: gate, source selection (plan D6), then either the head
 /// fast path — the mctx baseline becomes the checkpoint verbatim, the tail
 /// rides `recent` — or the template summarization; settle the row. All
-/// silently (plan D4): no `started`, no deltas, no failure event; the
-/// checkpoint lands through [`settle_quiet_outcome`] as a quiet `idle` row.
+/// silently (plan D4): no `started`, no deltas, no compaction failure row —
+/// failures reach the user only as synthetic notices; the checkpoint lands
+/// through [`settle_quiet_outcome`] as a quiet `idle` row.
 /// A crash mid-fold loses only the fold itself — the next trigger re-runs
 /// the gate (plan D8).
 async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Option<FoldStats>> {
@@ -1607,6 +1705,10 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
         resolve_selection(&ctx.db, &ctx.session_id, &ctx.config, &ctx.model_catalog)
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    // One model for the budget's fold window, the historian patch and this
+    // checkpoint's wire identity: resolved here so none of them can drift.
+    let model =
+        super::model_roles::compression_model(&ctx.config, &ctx.model_catalog, &session_model)?;
     // One selection serves both the variant and the counter: re-resolving
     // either inside the fold could pair a model with another selection's
     // variant. The pressure gate, the mctx head and the historian patch all
@@ -1644,7 +1746,7 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
     // Cheap gate first: SkipInFlight and SkipUnderThreshold need no floor,
     // so neither may pay for a full mctx pass. Coverage is unknown until the
     // head exists, so that criterion is disabled here and re-checked below.
-    let cheap_decision = fold_decision(trigger, false, 0, latest, running, usage_pct);
+    let cheap_decision = fold_decision(trigger, &budget, false, 0, latest, running, usage_pct);
     if cheap_decision != FoldDecision::Fold {
         tracing::debug!(session = %ctx.session_id, ?cheap_decision, "background fold skipped before mctx pass");
         return Ok(None);
@@ -1663,6 +1765,7 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
     };
     let decision = fold_decision(
         trigger,
+        &budget,
         ctx.config.magic_context.enabled,
         head_floor,
         latest,
@@ -1680,15 +1783,9 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
         head_floor,
         &count_tokens,
         reasoning_effort,
-        &session_model,
+        &model,
     )
     .await?;
-    // Past the gate and the head patch, the summary is the only work left, and
-    // it is the only thing `[roles].compaction` is allowed to retarget. A
-    // background fold belongs to no user turn, so it has no turn snapshot to
-    // inherit: the role decides, else the session model.
-    let model =
-        super::model_roles::compaction_model(&ctx.config, &ctx.model_catalog, None, session_model);
     match plan {
         CheckpointPlan::Head { summary, floor } => {
             // D7: this is the SECOND tail read past the floor (the first was
@@ -1932,38 +2029,291 @@ async fn settle_quiet_outcome(
 
 #[cfg(test)]
 mod tests {
+    use ox_context::budget::BudgetConfig;
+    use ox_schema::support::{FileAttachment, FileSource, Prompt};
+
     use super::*;
 
+    fn test_model() -> ModelRef {
+        ModelRef {
+            id: "test-model".to_owned(),
+            provider_id: "test-provider".to_owned(),
+            variant: None,
+        }
+    }
+
+    /// A real transcript row whose image attachment the renderer lowers to an
+    /// image content part, instead of hand-building the wire part.
+    fn media_row() -> Message {
+        Message::User {
+            id: "media-row".to_owned(),
+            metadata: None,
+            time: TimeCreated { created: 0 },
+            prompt: Prompt {
+                text: "keep this text".to_owned(),
+                files: Some(vec![FileAttachment {
+                    data: "do-not-copy-me".into(),
+                    mime: "image/png".to_owned(),
+                    source: FileSource::Uri {
+                        uri: "file:///tmp/compaction.png".to_owned(),
+                    },
+                    name: Some("compaction.png".to_owned()),
+                    description: None,
+                    mention: None,
+                }]),
+                agents: None,
+                skills: None,
+            },
+        }
+    }
+
+    fn fold_budget() -> Budget {
+        Budget::derive(
+            BudgetConfig {
+                execute_threshold_percentage: 70.0,
+                ..BudgetConfig::default()
+            },
+            Some(200_000),
+            None,
+        )
+    }
+
     #[test]
-    fn pressure_fold_triggers_at_the_usage_threshold() {
+    fn pressure_fold_triggers_at_the_soft_band() {
+        let budget = fold_budget();
+        assert_eq!(budget.soft_pct, 68.0, "70% config derives a 68% soft band");
         assert_eq!(
-            fold_decision(FoldTrigger::Pressure, false, 0, 10, false, None),
+            fold_decision(FoldTrigger::Pressure, &budget, false, 0, 10, false, None),
             FoldDecision::SkipUnderThreshold,
             "no reported usage means no automatic fold"
         );
         assert_eq!(
-            fold_decision(FoldTrigger::Pressure, false, 0, 10, false, Some(59.9)),
+            fold_decision(
+                FoldTrigger::Pressure,
+                &budget,
+                false,
+                0,
+                10,
+                false,
+                Some(67.9)
+            ),
             FoldDecision::SkipUnderThreshold,
-            "below 60% usage stays below the fold threshold"
+            "just below the soft band the fold waits"
         );
         assert_eq!(
-            fold_decision(FoldTrigger::Pressure, false, 0, 10, false, Some(60.0)),
+            fold_decision(
+                FoldTrigger::Pressure,
+                &budget,
+                false,
+                0,
+                10,
+                false,
+                Some(68.0)
+            ),
             FoldDecision::Fold,
-            "60% usage is the fold trigger"
+            "usage at the soft band triggers the fold"
         );
     }
 
     #[test]
     fn budget_and_recovery_fold_without_usage() {
+        let budget = fold_budget();
         assert_eq!(
-            fold_decision(FoldTrigger::Budget, false, 0, 10, false, None),
+            fold_decision(FoldTrigger::Budget, &budget, false, 0, 10, false, Some(1.0)),
             FoldDecision::Fold,
-            "budget overflow folds regardless of usage"
+            "budget overflow folds regardless of low usage"
         );
         assert_eq!(
-            fold_decision(FoldTrigger::Recovery, false, 0, 10, false, None),
+            fold_decision(
+                FoldTrigger::Recovery,
+                &budget,
+                false,
+                0,
+                10,
+                false,
+                Some(1.0)
+            ),
             FoldDecision::Fold,
-            "recovery after a failed compaction folds regardless of usage"
+            "recovery after a failed compaction folds regardless of low usage"
+        );
+    }
+
+    #[test]
+    fn budget_fold_reports_busy_without_taking_the_slot() {
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let token = CancellationToken::new();
+        assert_eq!(
+            budget_fold_slot(&flag, &token),
+            Some(BudgetFold::Busy),
+            "a running fold makes this overflow report busy instead of waiting"
+        );
+        assert!(
+            flag.load(std::sync::atomic::Ordering::Acquire),
+            "the busy result must leave the running fold's slot alone"
+        );
+    }
+
+    #[test]
+    fn cancelled_budget_fold_never_claims_a_slot() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let token = CancellationToken::new();
+        token.cancel();
+        assert_eq!(
+            budget_fold_slot(&flag, &token),
+            Some(BudgetFold::Cancelled),
+            "cancellation wins before the slot is claimed"
+        );
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::Acquire),
+            "a cancelled fold must not leave the slot claimed"
+        );
+    }
+
+    #[test]
+    fn busy_overflow_fails_closed_without_a_checkpoint() {
+        let message = overflow_failure_message(BudgetFold::Busy, "context limit exceeded");
+        assert!(
+            message.contains("busy"),
+            "the status names the busy fold: {message}"
+        );
+        assert!(
+            message.contains("already running"),
+            "busy means another fold holds the slot: {message}"
+        );
+        assert!(
+            message.contains("no checkpoint"),
+            "busy must never claim a checkpoint: {message}"
+        );
+        assert!(
+            message.contains("refusing another fold"),
+            "busy fails closed instead of retrying: {message}"
+        );
+        assert!(
+            message.contains("/compact manually"),
+            "the user gets a manual recovery path: {message}"
+        );
+        assert!(
+            message.contains("context limit exceeded"),
+            "the original error stays in the message: {message}"
+        );
+    }
+
+    #[test]
+    fn summarization_request_replaces_media() {
+        let model = test_model();
+        let rows = [media_row()];
+        let transcript = super::super::step::build_chat_messages("", "", &[], &rows);
+        let image_url = "data:image/png;base64,do-not-copy-me";
+
+        let request = summarization_request(&model, &transcript);
+        let wire = serde_json::to_string(&request).expect("serialize request");
+        assert!(
+            !wire.contains("image_url"),
+            "no image part may reach the compaction request: {wire}"
+        );
+        assert!(
+            !wire.contains(image_url),
+            "the original image data must not be copied: {wire}"
+        );
+        assert!(
+            wire.contains(IMAGE_PLACEHOLDER),
+            "the image becomes a text placeholder: {wire}"
+        );
+        assert!(
+            wire.contains("keep this text"),
+            "text parts are preserved: {wire}"
+        );
+        assert!(
+            request.messages.iter().all(|message| {
+                !matches!(message, ChatMessage::User { content: UserContent::Parts(parts) }
+                    if parts.iter().any(|part| matches!(part, UserPart::Image { .. })))
+            }),
+            "the request has no image parts"
+        );
+        let bill = crate::runner::request_budget::measure(&request, 1.0).expect("measure request");
+        assert!(
+            !bill.unsupported_media,
+            "compaction requests must not carry unsupported media"
+        );
+    }
+
+    #[test]
+    fn summarized_reply_drops_media_before_admission() {
+        let model = test_model();
+        let rows = [media_row()];
+        let tools = std::sync::Arc::new(Vec::new());
+        let mut request = prefixed_request(PrefixRequest {
+            model: &model,
+            system_static: "",
+            instructions: "",
+            head: &[],
+            region: &rows,
+            tools: &tools,
+            role_prompt: COMPACTION_SYSTEM,
+            instruction: SUMMARY_PROMPT,
+            reasoning_effort: None,
+        });
+        let image_url = "data:image/png;base64,do-not-copy-me";
+        // Pin the production call site, not just the helper: summarized_reply
+        // must strip media before its first admission (the same call is reused
+        // for the nudge).
+        let source = include_str!("compaction.rs");
+        let start = source
+            .find("async fn summarized_reply(")
+            .expect("summarized_reply source");
+        let end = source[start..]
+            .find("async fn stream_until_fits(")
+            .expect("stream_until_fits source");
+        let body = &source[start..start + end];
+        let drop = body
+            .find("drop_media_before_admission(&mut request);")
+            .expect("summarized_reply strips media");
+        let admission = body
+            .find("stream_until_fits(ctx, &mut request")
+            .expect("summarized_reply admits the request");
+        assert!(
+            drop < admission,
+            "media must be dropped before summarized_reply admits the request"
+        );
+
+        let before =
+            crate::runner::request_budget::measure(&request, 1.0).expect("measure request");
+        assert!(
+            before.unsupported_media,
+            "the cache-safe builder really produced a media-bearing request"
+        );
+
+        // The single helper `summarized_reply` invokes before `stream_until_fits`.
+        drop_media_before_admission(&mut request);
+
+        let wire = serde_json::to_string(&request).expect("serialize request");
+        assert!(
+            !wire.contains("image_url"),
+            "no image part may reach admission: {wire}"
+        );
+        assert!(
+            !wire.contains(image_url),
+            "the original image data must not be copied: {wire}"
+        );
+        assert!(
+            wire.contains(IMAGE_PLACEHOLDER),
+            "the image becomes a text placeholder: {wire}"
+        );
+        assert!(
+            wire.contains("keep this text"),
+            "text parts are preserved: {wire}"
+        );
+        assert!(
+            request.messages.iter().all(|message| {
+                !matches!(message, ChatMessage::User { content: UserContent::Parts(parts) }
+                    if parts.iter().any(|part| matches!(part, UserPart::Image { .. })))
+            }),
+            "no image part survives before admission"
+        );
+        let after = crate::runner::request_budget::measure(&request, 1.0).expect("measure request");
+        assert!(
+            !after.unsupported_media,
+            "the admitted request has no unsupported media"
         );
     }
 }

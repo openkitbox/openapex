@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
+use super::model_roles::compression_model;
 use crate::mctx::budget::Budget;
 use crate::mctx::calibration;
 use crate::mctx::compartments::{self, Compartment};
@@ -297,8 +298,8 @@ pub(crate) struct PrefixContext {
 /// lives in [`request_shape`]: anything that cannot reuse the prefix byte for
 /// byte sends the flat shape instead.
 ///
-/// Every failure here is logged and swallowed: context assembly must never fail
-/// a turn (upstream's transform has the same contract).
+/// Every failure here is logged and surfaced as a synthetic notice, but never
+/// fails a turn (upstream's transform has the same contract).
 pub(crate) fn mctx_historian(
     ctx: &DrainCtx,
     budget: Budget,
@@ -317,6 +318,18 @@ pub(crate) fn mctx_historian(
     let calibrations = Arc::clone(&ctx.calibrations);
     let session_id = ctx.session_id.clone();
     let project = ctx.directory.to_string_lossy().into_owned();
+    let session_model = ModelRef {
+        id: live.model_id.clone(),
+        provider_id: live.provider_id.clone(),
+        variant: None,
+    };
+    let model = match compression_model(&ctx.config, &ctx.model_catalog, &session_model) {
+        Ok(model) => model,
+        Err(error) => {
+            tracing::warn!(session = %ctx.session_id, error = %error, "no model for the hidden historian fold");
+            return;
+        }
+    };
     // Resolved here, not inside the detached task: the measurement is the
     // session's current value at the step boundary that decided to fire.
     let ratio = calibration::ratio_for(
@@ -332,6 +345,7 @@ pub(crate) fn mctx_historian(
             chat: &chat,
             catalog: &catalog,
             calibrations: &calibrations,
+            model: &model,
             budget,
             session_id: &session_id,
             project: &project,
@@ -367,7 +381,26 @@ pub(crate) fn mctx_historian(
             }
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(session = %session_id, error = %error, "historian run failed");
+                // One owned message: the log and the user-facing description
+                // read the same text, and the description moves into the event.
+                let message = error.to_string();
+                tracing::warn!(session = %session_id, error = %message, "historian run failed");
+                let notice = ox_schema::event::SessionEventData::SessionSynthetic {
+                    session_id: session_id.clone(),
+                    text: String::new(),
+                    description: Some(super::compression::failure_description(
+                        "historian",
+                        &message,
+                    )),
+                    metadata: None,
+                };
+                if let Err(publish) = bus.publish(notice).await {
+                    tracing::warn!(
+                        session = %session_id,
+                        error = %publish,
+                        "publish the historian failure notice failed"
+                    );
+                }
             }
         }
     }) {
@@ -530,6 +563,7 @@ pub(crate) async fn patch_fold(
         chat: &ctx.chat,
         catalog: &ctx.model_catalog,
         calibrations: &ctx.calibrations,
+        model,
         budget,
         session_id: &ctx.session_id,
         project: &project,
@@ -728,6 +762,9 @@ struct Firing<'a> {
     config: &'a Config,
     chat: &'a Arc<dyn Chat>,
     catalog: &'a ox_llm::model_catalog::ModelCatalog,
+    /// The resolved primary model of the hidden completion. The caller owns it
+    /// for the whole firing; the budget's fold window was derived from it too.
+    model: &'a ModelRef,
     budget: Budget,
     session_id: &'a str,
     project: &'a str,
@@ -1145,6 +1182,7 @@ impl Firing<'_> {
             config,
             chat,
             catalog,
+            primary_model: self.model,
             // The policy is borrowed: `Firing` lives for the whole pressure
             // event and lends the same string to every run it executes, so
             // the field never outlives the event it came from.
@@ -1152,13 +1190,11 @@ impl Firing<'_> {
             session_model: session_model.as_ref(),
         };
         // The request shape, decided before the region is loaded because only a
-        // prefix-shaped run pays for it. `same_model` reads the same resolver the
-        // run itself uses, so the two can never disagree about the route.
+        // prefix-shaped run pays for it. `same_model` compares against the very
+        // model the run starts on, so the two can never disagree about the route.
         let switch_on = config.magic_context.historian_prefix_cache;
-        let same_model = live.is_some_and(|live| {
-            historian::historian_model(config, catalog)
-                .is_ok_and(|model| same_model(&live.provider_id, &live.model_id, &model))
-        });
+        let same_model =
+            live.is_some_and(|live| same_model(&live.provider_id, &live.model_id, self.model));
         let (region, fold_starts_before_live) = if switch_on && live.is_some() && same_model {
             // THE REGION MUST START WHERE THE LIVE RENDER STARTS. The loop's
             // current `floor` is not that point: after the first fold it has
@@ -1265,11 +1301,11 @@ impl Firing<'_> {
         row: &serde_json::Value,
         trigger: Option<historian::Trigger>,
     ) -> Result<Option<Executed>> {
-        // Refresh stale metadata before resolving the default historian model.
-        // Slice admission rechecks freshness and every routed candidate; any
-        // refresh failure is propagated before a run is claimed.
+        // Refresh stale metadata before slice admission: it rechecks freshness
+        // and every routed candidate, and a refresh failure must surface before
+        // a run is claimed.
         self.catalog.refresh_if_stale().await?;
-        let model = historian::historian_model(self.config, self.catalog)?;
+        let model = self.model;
         let prompt = historian::CompartmentPromptInputs {
             seed_examples: "",
             session_references: "",
@@ -1302,8 +1338,11 @@ impl Firing<'_> {
             config: self.config,
             chat: self.chat,
             catalog: self.catalog,
+            primary_model: model,
             reasoning_effort: self.reasoning_effort.as_deref(),
-            session_model: Some(&model),
+            // No live session model on the patch path: the chain has no
+            // transport fallback, exactly as when primary and session matched.
+            session_model: None,
         };
         let Some(outcome) = historian::run(&run_ctx, &plan).await? else {
             return Ok(None);

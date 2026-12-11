@@ -6,32 +6,34 @@
 //! module runs and the server behaves exactly as before.
 
 pub use ox_core::config::{EmbeddingConfig, EmbeddingProvider, MctxConfig};
+use ox_schema::support::ModelRef;
 
 /// The budgets for a session step running `model_id`.
 ///
 /// The session model's window comes from the catalogue; the fold's window from
-/// whichever model [`historian::historian_model`] resolves — the same route the
-/// run itself takes, so the chunk budget can never be anchored to a model the
-/// completion does not use. A model the catalogue does not know leaves its
-/// window unknown, which [`Budget::derive`] answers with the reference's
-/// assumed default.
+/// `compression`, the model the caller already resolved for its hidden
+/// completion. Passing it in rather than resolving a second time keeps the
+/// chunk budget anchored to the model the wire actually uses. A model the
+/// catalogue does not know leaves its window unknown, which [`Budget::derive`]
+/// answers with the reference's assumed default.
 ///
 /// `baseline_tokens` is what the request carries before any conversation
 /// (the static system layer and the tools array): the usage reading measures
 /// the conversation against the room left after it.
 ///
 /// Lives in `mctx` because it is the one place that knows both models; the
-/// runner passes what it has and reads the [`Budget`] fields.
+/// runner resolves the compression model once and passes it here and to the
+/// completion, then reads the [`Budget`] fields.
 pub(crate) fn budget_for(
     config: &ox_core::config::Config,
     catalog: &ox_llm::model_catalog::ModelCatalog,
     provider: &str,
     model_id: &str,
+    compression: Option<&ModelRef>,
     baseline_tokens: u32,
 ) -> budget::Budget {
-    let historian = historian::historian_model(config, catalog)
-        .ok()
-        .and_then(|model| catalog.window_of_for(&model.provider_id, &model.id));
+    let historian =
+        compression.and_then(|model| catalog.window_of_for(&model.provider_id, &model.id));
     budget::Budget::derive(
         &config.magic_context,
         catalog.window_of_for(provider, model_id),
@@ -133,3 +135,52 @@ pub mod dreamer;
 
 /// Registration of the `ctx_*` tools into the existing tool registry.
 pub mod tools;
+
+#[cfg(test)]
+mod budget_tests {
+    use ox_core::config::Config;
+    use ox_llm::model_catalog::{ModelCatalog, ModelEntry};
+
+    use super::*;
+
+    fn entry(provider: &str, id: &str, context: Option<i64>) -> ModelEntry {
+        ModelEntry {
+            provider: provider.to_owned(),
+            id: id.to_owned(),
+            name: None,
+            model_type: None,
+            context,
+            input: None,
+            output: None,
+            input_modalities: Vec::new(),
+            output_modalities: Vec::new(),
+            temperature: None,
+            reasoning: false,
+            supported_reasoning_levels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fold_window_comes_from_the_passed_compression_model() {
+        let catalog = ModelCatalog::from_entries(vec![
+            entry("session", "s", Some(200_000)),
+            entry("compress", "c", Some(64_000)),
+        ]);
+        let compression = ModelRef {
+            id: "c".to_owned(),
+            provider_id: "compress".to_owned(),
+            variant: None,
+        };
+        let config = Config::default();
+        let budget = budget_for(&config, &catalog, "session", "s", Some(&compression), 0);
+        assert_eq!(
+            budget.window(),
+            Some(200_000),
+            "the session window is unchanged"
+        );
+        assert_eq!(
+            budget.historian_chunk, 16_000,
+            "the fold window is the passed model's 64k window, not the session's 200k"
+        );
+    }
+}
