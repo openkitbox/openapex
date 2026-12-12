@@ -14,14 +14,8 @@
 //! The model writes the dialect of the selected shell; the tool description
 //! names it ([`sessions::ShellSessions::shell_name`]). Background children
 //! (`cmd &`) are real processes that outlive the call and are torn down by
-//! `stop`. Output compression is RTK's job, done BEFORE execution:
-//! [`RtkRewriter`] rewrites the command itself (`git status` →
-//! `rtk git status`), so the capture, the paged output and the model-facing
-//! text are all the same bytes — there is no second, minimized copy. RTK
-//! buffers a wrapped command's output until it exits, so a command that returns
-//! an owned session at once (`yield_time_ms=0`) is never rewritten; a rewritten
-//! foreground command that outlives its yield window
-//! says so in its "still running" notice. Commands run with stdin at
+//! `stop`. The capture, the paged output and the model-facing text are all the
+//! same bytes: there is no second, minimized copy. Commands run with stdin at
 //! `/dev/null`, so interactive commands fail fast on EOF instead of hanging.
 //!
 //! A foreground run with a completion sink also registers as a job in the
@@ -38,7 +32,6 @@ mod process;
 
 use crate::contract::{Tool, ToolContext, ToolOutput};
 use crate::jobs::Jobs;
-use crate::rtk::RtkRewriter;
 use ox_schema::support::Record;
 use ox_schema::wire::ToolDef;
 use serde_json::{Value, json};
@@ -81,8 +74,6 @@ pub struct ShellTool {
     sessions: Arc<sessions::ShellSessions>,
     /// Optional completion delivery; background runs fail closed without it.
     completion: Option<completion::SessionSink>,
-    /// Optional pre-execution RTK rewrite; a disabled rewriter is a no-op.
-    rtk: Arc<RtkRewriter>,
     /// Optional job registry a blocking foreground run registers in.
     jobs: Option<Arc<Jobs>>,
 }
@@ -93,7 +84,6 @@ impl ShellTool {
         Self {
             sessions: Arc::new(sessions::ShellSessions::new()),
             completion: None,
-            rtk: Arc::new(RtkRewriter::new()),
             jobs: None,
         }
     }
@@ -104,16 +94,8 @@ impl ShellTool {
         Self {
             sessions,
             completion: None,
-            rtk: Arc::new(RtkRewriter::new()),
             jobs: None,
         }
-    }
-
-    /// Swap the RTK rewriter. Tests inject [`RtkRewriter::disabled`] (host
-    /// independence) or [`RtkRewriter::with_binary`] (a mock rtk).
-    pub fn with_rewriter(mut self, rtk: RtkRewriter) -> Self {
-        self.rtk = Arc::new(rtk);
-        self
     }
 
     /// Install the sink background runs report their terminal state through.
@@ -388,22 +370,6 @@ async fn run_command(tool: &ShellTool, ctx: &ToolContext, input: &Value) -> Tool
             "Background shell completion notification is unavailable; run in the foreground or configure a completion sink.".to_owned(),
         );
     }
-    // RTK rewrites the command itself before execution; any failure leaves it
-    // unchanged. A command that returns an owned session at once
-    // (`yield_time_ms=0`) is exempt: its value is streaming output, which RTK
-    // would buffer until the command exits.
-    let mut rewritten = false;
-    let to_run = if yield_ms == 0 {
-        command.to_owned()
-    } else {
-        match tool.rtk.rewrite(command).await {
-            Some(text) => {
-                rewritten = true;
-                text
-            }
-            None => command.to_owned(),
-        }
-    };
     // Every owned run carries the sink. A run handed back at once is armed
     // from the start; a foreground run is gated until `hand_back`, so a
     // command that settles inside its window returns inline and never
@@ -415,7 +381,7 @@ async fn run_command(tool: &ShellTool, ctx: &ToolContext, input: &Value) -> Tool
     });
     let foreground = yield_ms > 0;
     let session = match tool.sessions.spawn(sessions::SpawnRequest {
-        command: to_run,
+        command: command.to_owned(),
         cwd: workdir,
         // Upstream keeps foreground model commands alive while the call's
         // timeout moves them to the background. The session deadline remains
@@ -444,7 +410,7 @@ async fn run_command(tool: &ShellTool, ctx: &ToolContext, input: &Value) -> Tool
     };
     // A foreground run that can be notified blocks its session as a job, so
     // `session.background` can end the window early (upstream `jobs.block`,
-    // titled with the command the model sent, before any RTK rewrite).
+    // titled with the command the model sent).
     let guard = match &tool.jobs {
         Some(jobs) if yield_ms > 0 && tool.completion.is_some() => {
             Some(jobs.block(&session.id, "shell", command, &ctx.session_id))
@@ -492,7 +458,7 @@ async fn run_command(tool: &ShellTool, ctx: &ToolContext, input: &Value) -> Tool
         // Handed back at once, whatever the process has done since: the
         // completion notice carries the outcome, so this response must not
         // also carry it (upstream `backgroundResult`).
-        return background_result(&session.id, false);
+        return background_result(&session.id);
     }
     // Past the window: settle the hand-back race under the session's gate. A
     // run that settled first is returned inline (and never notifies); one
@@ -503,7 +469,7 @@ async fn run_command(tool: &ShellTool, ctx: &ToolContext, input: &Value) -> Tool
         if let Some(jobs) = &tool.jobs {
             register_shell_job(jobs, &session, &ctx.session_id, command, &event_directory);
         }
-        return background_result(&session.id, rewritten);
+        return background_result(&session.id);
     }
     let (page, exit) = session.poll(0, usize::MAX);
     if let Some(generation) = job_generation
@@ -519,8 +485,7 @@ async fn run_command(tool: &ShellTool, ctx: &ToolContext, input: &Value) -> Tool
         .status
         .is_some_and(|status| status != sessions::Status::Running)
     {
-        // Settled: this is the ordinary one-shot result. Compression already
-        // happened upstream (RTK rewrote the command), so the model reads the
+        // Settled: this is the ordinary one-shot result; the model reads the
         // same capture the paged output serves.
         return settled_output(&session.id, timeout_ms, &page.output, exit).with_metadata(json!({
             "status": "completed",
@@ -543,12 +508,6 @@ async fn run_command(tool: &ShellTool, ctx: &ToolContext, input: &Value) -> Tool
          terminate it. Do not start the same command again.",
         session.id, session.id
     ));
-    if rewritten {
-        text.push_str(
-            "\n\nThis command runs through rtk, which buffers its output until it exits; \
-             interact returns that output once the command completes.",
-        );
-    }
     ok_text(text).with_metadata(json!({
         "status": "running",
         "shellID": session.id,
@@ -593,18 +552,11 @@ fn register_shell_job(
 }
 
 /// The `running` response of a run handed back to the background (upstream
-/// `backgroundResult`). `rewritten` adds the RTK buffering caveat: RTK emits a
-/// wrapped command's output only when it exits.
-fn background_result(session_id: &str, rewritten: bool) -> ToolOutput {
-    let mut text = format!(
+/// `backgroundResult`).
+fn background_result(session_id: &str) -> ToolOutput {
+    let text = format!(
         "Command moved to the background (shell ID: {session_id}).\n{BACKGROUND_INSTRUCTION}"
     );
-    if rewritten {
-        text.push_str(
-            "\n\nThis command runs through rtk, which buffers its output until it exits; \
-             the completion notification carries that output.",
-        );
-    }
     ok_text(text).with_metadata(json!({
         "status": "running",
         "shellID": session_id,

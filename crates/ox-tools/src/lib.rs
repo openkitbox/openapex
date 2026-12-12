@@ -39,7 +39,6 @@ pub mod live_tool_metadata;
 pub mod patch;
 pub mod question;
 pub mod read;
-pub mod rtk;
 pub mod shell;
 pub mod skill;
 pub mod skills;
