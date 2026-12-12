@@ -1541,18 +1541,22 @@ pub(crate) fn spawn_background_fold_for(ctx: &DrainCtx, trigger: FoldTrigger) {
     }
     let tasks = ctx.tasks.clone();
     let flag = std::sync::Arc::clone(&ctx.fold_in_flight);
+    let done = std::sync::Arc::clone(&ctx.fold_done);
     let ctx = ctx.clone();
     if let Err(error) = tasks.spawn_auxiliary(async move {
         // Released on every exit path — including a panic unwind — so a dead
         // fold can never wedge the gate shut.
         let _guard = FoldGuard {
             flag: &ctx.fold_in_flight,
+            done: &ctx.fold_done,
         };
         let _ = log_background_fold(&ctx, run_background_fold(&ctx, trigger).await).await;
     }) {
         // The task never ran, so its guard never existed: release the slot here
-        // rather than leaving it claimed forever.
+        // rather than leaving it claimed forever, and wake an overflow that
+        // waited for this fold.
         flag.store(false, std::sync::atomic::Ordering::Release);
+        done.notify_one();
         tracing::debug!(%error, "fold registration closed");
     }
 }
@@ -1568,25 +1572,6 @@ fn claim_fold_slot(flag: &std::sync::atomic::AtomicBool) -> bool {
     .is_ok()
 }
 
-/// The budget fold's slot decision before any work starts. `None` means the
-/// turn owns the slot and runs the fold; `Some` is the result it reports
-/// instead. Busy is the fail-closed answer when another fold holds the slot:
-/// waiting would make this overflow depend on a checkpoint that may never
-/// arrive.
-#[must_use]
-fn budget_fold_slot(
-    flag: &std::sync::atomic::AtomicBool,
-    token: &CancellationToken,
-) -> Option<BudgetFold> {
-    if token.is_cancelled() {
-        return Some(BudgetFold::Cancelled);
-    }
-    if !claim_fold_slot(flag) {
-        return Some(BudgetFold::Busy);
-    }
-    None
-}
-
 /// What one budget fold actually did. The overflow path reports this instead
 /// of assuming a checkpoint landed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1594,19 +1579,53 @@ pub(crate) enum BudgetFold {
     Published,
     Skipped,
     Failed,
-    Busy,
+    /// This turn owned no fold: it waited for the fold already in flight,
+    /// which finished without making the request fit.
+    Waited,
     Cancelled,
 }
 
-/// A budget overflow folds silently without blocking: another fold in flight
-/// reports [`BudgetFold::Busy`] immediately; cancellation drops this fold
-/// future, which is never forced to publish a checkpoint.
+/// Wait for the fold that holds the slot to finish. The overflow path needs
+/// exactly that fold's checkpoint, so a busy slot is something to wait out,
+/// not to fail closed on: the request cannot be admitted until the fold that
+/// is already running lands. The wait is cancellable, and the slot is
+/// re-checked after every wake-up so a stored `notify_one` permit from an
+/// earlier fold cannot end the wait while another fold runs.
+async fn wait_for_fold_slot(
+    flag: &std::sync::atomic::AtomicBool,
+    done: &tokio::sync::Notify,
+    token: &CancellationToken,
+) -> BudgetFold {
+    loop {
+        if token.is_cancelled() {
+            return BudgetFold::Cancelled;
+        }
+        // `notify_one` stores a permit when no waiter is registered yet, so a
+        // release that lands between this check and the await is not lost.
+        let released = done.notified();
+        if !flag.load(std::sync::atomic::Ordering::Acquire) {
+            return BudgetFold::Waited;
+        }
+        tokio::select! {
+            () = released => {}
+            () = token.cancelled() => return BudgetFold::Cancelled,
+        }
+    }
+}
+
+/// A budget overflow folds silently: another fold in flight is waited out
+/// (see [`wait_for_fold_slot`]); cancellation drops this fold future, which is
+/// never forced to publish a checkpoint.
 pub(crate) async fn fold_for_budget(ctx: &DrainCtx, token: &CancellationToken) -> BudgetFold {
-    if let Some(result) = budget_fold_slot(&ctx.fold_in_flight, token) {
-        return result;
+    if token.is_cancelled() {
+        return BudgetFold::Cancelled;
+    }
+    if !claim_fold_slot(&ctx.fold_in_flight) {
+        return wait_for_fold_slot(&ctx.fold_in_flight, &ctx.fold_done, token).await;
     }
     let guard = FoldGuard {
         flag: &ctx.fold_in_flight,
+        done: &ctx.fold_done,
     };
     let outcome = tokio::select! {
         result = run_background_fold(ctx, FoldTrigger::Budget) => log_background_fold(ctx, result).await,
@@ -1658,7 +1677,7 @@ async fn log_background_fold(ctx: &DrainCtx, result: Result<Option<FoldStats>>) 
 
 /// The second overflow's detail: never claim a checkpoint the fold did not
 /// publish, and point the user at a fresh session or a manual compact when
-/// the fold skipped, failed, found another fold busy or was cancelled.
+/// the fold skipped, failed, found another fold to wait for or was cancelled.
 #[must_use]
 pub(crate) fn overflow_failure_message(outcome: BudgetFold, error: &str) -> String {
     let status = match outcome {
@@ -1667,11 +1686,13 @@ pub(crate) fn overflow_failure_message(outcome: BudgetFold, error: &str) -> Stri
                 "context overflow persists after one quiet background fold and the relief tool-output view; refusing another fold: {error}"
             );
         }
+        BudgetFold::Waited => {
+            return format!(
+                "context overflow persists after the quiet background fold already in flight finished and the relief tool-output view; refusing another fold. Start a new session or run /compact manually: {error}"
+            );
+        }
         BudgetFold::Skipped => "skipped",
         BudgetFold::Failed => "failed",
-        BudgetFold::Busy => {
-            "busy (another fold is already running; no checkpoint for this overflow)"
-        }
         BudgetFold::Cancelled => "cancelled",
     };
     format!(
@@ -1679,14 +1700,17 @@ pub(crate) fn overflow_failure_message(outcome: BudgetFold, error: &str) -> Stri
     )
 }
 
-/// Releases the in-flight slot when the fold ends, unwinding included.
+/// Releases the in-flight slot when the fold ends — unwinding included — and
+/// wakes an overflow waiting on that fold.
 struct FoldGuard<'a> {
     flag: &'a std::sync::atomic::AtomicBool,
+    done: &'a tokio::sync::Notify,
 }
 
 impl Drop for FoldGuard<'_> {
     fn drop(&mut self) {
         self.flag.store(false, std::sync::atomic::Ordering::Release);
+        self.done.notify_one();
     }
 }
 
@@ -2138,55 +2162,81 @@ mod tests {
         );
     }
 
-    #[test]
-    fn budget_fold_reports_busy_without_taking_the_slot() {
-        let flag = std::sync::atomic::AtomicBool::new(true);
+    #[tokio::test]
+    async fn waiting_overflow_resumes_when_the_fold_releases() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let done = std::sync::Arc::new(tokio::sync::Notify::new());
         let token = CancellationToken::new();
-        assert_eq!(
-            budget_fold_slot(&flag, &token),
-            Some(BudgetFold::Busy),
-            "a running fold makes this overflow report busy instead of waiting"
-        );
+        let waiter = tokio::spawn({
+            let flag = std::sync::Arc::clone(&flag);
+            let done = std::sync::Arc::clone(&done);
+            let token = token.clone();
+            async move { wait_for_fold_slot(&flag, &done, &token).await }
+        });
+        tokio::task::yield_now().await;
         assert!(
-            flag.load(std::sync::atomic::Ordering::Acquire),
-            "the busy result must leave the running fold's slot alone"
+            !waiter.is_finished(),
+            "an overflow waits for the running fold instead of failing closed"
+        );
+        // The running fold releases the slot and wakes the waiter.
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        done.notify_one();
+        assert_eq!(
+            waiter.await.expect("waiter task"),
+            BudgetFold::Waited,
+            "the wait ends once the slot is free"
         );
     }
 
-    #[test]
-    fn cancelled_budget_fold_never_claims_a_slot() {
-        let flag = std::sync::atomic::AtomicBool::new(false);
+    #[tokio::test]
+    async fn a_stale_release_permit_does_not_skip_a_running_fold() {
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let done = tokio::sync::Notify::new();
+        let token = CancellationToken::new();
+        // A fold that ended before this wait left a stored permit behind.
+        done.notify_one();
+        let wait = wait_for_fold_slot(&flag, &done, &token);
+        tokio::pin!(wait);
+        tokio::select! {
+            result = &mut wait => panic!("the wait returned while the fold still ran: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        done.notify_one();
+        assert_eq!(
+            wait.as_mut().await,
+            BudgetFold::Waited,
+            "only a free slot ends the wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_overflow_stops_waiting() {
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let done = tokio::sync::Notify::new();
         let token = CancellationToken::new();
         token.cancel();
         assert_eq!(
-            budget_fold_slot(&flag, &token),
-            Some(BudgetFold::Cancelled),
-            "cancellation wins before the slot is claimed"
+            wait_for_fold_slot(&flag, &done, &token).await,
+            BudgetFold::Cancelled,
+            "cancellation wins over the wait"
         );
         assert!(
-            !flag.load(std::sync::atomic::Ordering::Acquire),
-            "a cancelled fold must not leave the slot claimed"
+            flag.load(std::sync::atomic::Ordering::Acquire),
+            "waiting must leave the running fold's slot alone"
         );
     }
 
     #[test]
-    fn busy_overflow_fails_closed_without_a_checkpoint() {
-        let message = overflow_failure_message(BudgetFold::Busy, "context limit exceeded");
+    fn waited_overflow_reports_the_fold_it_waited_for() {
+        let message = overflow_failure_message(BudgetFold::Waited, "context limit exceeded");
         assert!(
-            message.contains("busy"),
-            "the status names the busy fold: {message}"
-        );
-        assert!(
-            message.contains("already running"),
-            "busy means another fold holds the slot: {message}"
-        );
-        assert!(
-            message.contains("no checkpoint"),
-            "busy must never claim a checkpoint: {message}"
+            message.contains("already in flight finished"),
+            "the status names the fold this turn waited for: {message}"
         );
         assert!(
             message.contains("refusing another fold"),
-            "busy fails closed instead of retrying: {message}"
+            "the turn still refuses a second fold: {message}"
         );
         assert!(
             message.contains("/compact manually"),

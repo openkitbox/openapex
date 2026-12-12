@@ -76,6 +76,10 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
             Some(handle) => Arc::clone(&handle.fold_in_flight),
             None => Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
+        fold_done: match inner.sessions.get(session_id) {
+            Some(handle) => Arc::clone(&handle.fold_done),
+            None => Arc::new(tokio::sync::Notify::new()),
+        },
         snapshots: crate::snapshot::store_for(
             &super::session_directory(&inner.db, session_id, &inner.directory).await,
         )

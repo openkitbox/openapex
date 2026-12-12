@@ -492,18 +492,17 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
                 }));
             }
             Err(failure) => {
-                if failure.message == "Historian returned no usable compartments." {
-                    // The rejected text is not persisted anywhere; without it the
-                    // recurring "no usable compartments" failure is undebuggable.
-                    tracing::warn!(
-                        session = %plan.session_id,
-                        run = %run_id,
-                        attempt,
-                        chunk = %chunk_ref,
-                        raw = %text,
-                        "historian returned no usable compartments; raw completion"
-                    );
-                }
+                // The rejected text is not persisted anywhere; without it,
+                // recurring validation failures are undebuggable.
+                tracing::warn!(
+                    session = %plan.session_id,
+                    run = %run_id,
+                    attempt,
+                    chunk = %chunk_ref,
+                    error = %failure.message,
+                    raw = %text,
+                    "historian output failed validation; raw completion"
+                );
                 if attempt >= last_attempt {
                     let error = anyhow::Error::new(failure);
                     settle_failed(ctx.db, &run_id, &error).await;

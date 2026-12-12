@@ -95,22 +95,6 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
     } else {
         load_history_after(&ctx.db, &ctx.session_id, floor).await?
     };
-    // Step-boundary fold trigger (plan D2): the tail is already decoded
-    // in memory, so the usage criterion costs no query — the newest
-    // assistant row's provider-reported tokens against this attempt's
-    // budget. `fold_due` reads the same `budget.soft_pct` the tail gate
-    // reads, so the two boundaries cannot disagree. At or over the band a
-    // detached silent fold starts; it re-runs the full gate itself, so
-    // this site stays cheap and may double-fire harmlessly (single-flight
-    // CAS + the gate).
-    let usage_pct = rows
-        .iter()
-        .rev()
-        .find_map(assistant_tokens)
-        .and_then(|tokens| budget.usage_percentage(tokens));
-    if super::super::compression::fold_due(&budget, usage_pct) {
-        super::super::compaction::spawn_background_fold(ctx);
-    }
     // Filesystem work (repository anchor, skills walk, AGENTS.md reads) runs
     // off the executor; see `DrainCtx::observe_sources`.
     let tool_count = ctx.tools.guidances().count();
@@ -263,6 +247,26 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
     }
     let _bill =
         super::super::request_budget::apply(ctx, &mut request, &params.model.provider_id, layers)?;
+    // Step-boundary fold trigger (plan D2): the tail is already decoded in
+    // memory, so the usage criterion costs no query — the newest assistant
+    // row's provider-reported tokens against this attempt's budget.
+    // `fold_due` reads the same `budget.soft_pct` the tail gate reads, so the
+    // two boundaries cannot disagree. At or over the band a detached silent
+    // fold starts; it re-runs the full gate itself, so this site stays cheap
+    // and may double-fire harmlessly (single-flight CAS + the gate).
+    //
+    // Only an admitted request pays for this: a request over the window is the
+    // overflow path's to fold, and a fold started here would hold the very
+    // slot that path needs to shrink the request — the turn would then fail
+    // closed on a busy slot it claimed itself.
+    let usage_pct = rows
+        .iter()
+        .rev()
+        .find_map(assistant_tokens)
+        .and_then(|tokens| budget.usage_percentage(tokens));
+    if super::super::compression::fold_due(&budget, usage_pct) {
+        super::super::compaction::spawn_background_fold(ctx);
+    }
     Ok(request)
 }
 

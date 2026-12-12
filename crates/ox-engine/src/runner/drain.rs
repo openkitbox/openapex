@@ -22,10 +22,10 @@
 //!   Between steps, steer items that arrived mid-turn are delivered (a
 //!   compaction control at the steer head owns that boundary and runs
 //!   first). A 400 context-overflow before any output starts one quiet
-//!   background fold (non-blocking: an in-flight fold reports busy), then
-//!   retries the step with a relief tool-output view; a second overflow fails
-//!   the turn without another fold or a visible compaction event. Manual
-//!   `/compact` still runs its visible compaction.
+//!   background fold (a fold already in flight is waited out, not failed
+//!   closed on), then retries the step with a relief tool-output view; a
+//!   second overflow fails the turn without another fold or a visible
+//!   compaction event. Manual `/compact` still runs its visible compaction.
 //!   A mid-stream interrupted stream settles its partial row and continues
 //!   via a synthetic prompt (upstream `Outcome.Continue`).
 //! - Quiet inbox → the drain completes and the actor publishes the terminal.
@@ -148,6 +148,10 @@ pub(crate) struct DrainCtx {
     /// drain entry knows a running compaction row is alive, and so a manual
     /// compaction never runs beside a fold.
     pub fold_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// Woken when the fold holding [`Self::fold_in_flight`] ends: an overflow
+    /// waits on it instead of failing closed while the checkpoint it needs is
+    /// still being written.
+    pub fold_done: Arc<tokio::sync::Notify>,
     pub(super) tasks: super::tasks::Tasks,
     /// The session directory's snapshot store, resolved once per busy
     /// period (`None` outside a git worktree). Steps capture against it and
@@ -462,8 +466,8 @@ enum TurnOutcome {
     Failed(SessionError),
 }
 
-/// One overflow per turn may start a quiet, non-blocking fold; a second one
-/// fails closed.
+/// One overflow per turn may start a quiet, non-blocking fold, or wait for the
+/// one already in flight; a second one fails closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverflowRecovery {
     FoldAndRetry,
@@ -663,10 +667,10 @@ async fn run_turn(
                 match overflow_recovery(fold_outcome) {
                     OverflowRecovery::FoldAndRetry => {
                         tool_view = ToolView::Relief;
-                        // Quiet and non-blocking: no compaction events reach
-                        // the client, and another fold already in flight is
-                        // reported instead of waited out. The gate runs again
-                        // inside a fold that wins the slot.
+                        // Quiet: no compaction events reach the client. A fold
+                        // already in flight is waited out — its checkpoint is
+                        // exactly what this request is waiting for — and the
+                        // gate runs again inside a fold that wins the slot.
                         fold_outcome = Some(compaction::fold_for_budget(ctx, token).await);
                     }
                     OverflowRecovery::Fail(outcome) => {

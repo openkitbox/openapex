@@ -152,6 +152,11 @@ struct SessionHandle {
     /// at a time, and a running compaction row that belongs to it is not
     /// stale (drain entry must not settle it out from under the live task).
     fold_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// Woken when the fold holding [`Self::fold_in_flight`] ends, so an
+    /// overflow that needs that fold's checkpoint waits for it instead of
+    /// failing closed on a slot it does not own. The flag stays authoritative;
+    /// this only carries the wake-up.
+    fold_done: Arc<tokio::sync::Notify>,
     /// The last time dispatch or park touched this session (millis). The idle
     /// sweep's clock: an entry with no work in flight or scheduled that has
     /// been silent past [`RUNNER_IDLE_TTL_MS`] is reaped.
@@ -326,6 +331,7 @@ fn new_session_handle() -> SessionHandle {
         activity: Arc::new(Mutex::new(Activity::default())),
         instruction_root: InstructionRootCache::default(),
         fold_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        fold_done: Arc::new(tokio::sync::Notify::new()),
         last_used: Arc::new(std::sync::atomic::AtomicU64::new(
             ox_schema::id::now_millis() as u64,
         )),
@@ -993,6 +999,7 @@ impl ActorTask {
                 unattended: None,
                 instruction_root: self.handle.instruction_root.clone(),
                 fold_in_flight: Arc::clone(&self.handle.fold_in_flight),
+                fold_done: Arc::clone(&self.handle.fold_done),
                 tasks: self.inner.tasks.clone(),
                 snapshots: crate::snapshot::store_for(&self.session_directory().await).await,
             };
