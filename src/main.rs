@@ -44,25 +44,13 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 static LOG_GUARDS: OnceLock<Vec<WorkerGuard>> = OnceLock::new();
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 struct LogOutputs {
     stdout: bool,
     log_file: Option<PathBuf>,
     exit_when_idle: bool,
     service: bool,
     home: Option<PathBuf>,
-}
-
-impl Default for LogOutputs {
-    fn default() -> Self {
-        Self {
-            stdout: true,
-            log_file: None,
-            exit_when_idle: false,
-            service: false,
-            home: None,
-        }
-    }
 }
 
 /// What the command line asks `ox` to run.
@@ -200,7 +188,7 @@ fn split_log_path(path: &Path) -> (PathBuf, String) {
 fn rolling_log_writer(path: &Path) -> Result<(NonBlocking, WorkerGuard)> {
     let (directory, filename) = split_log_path(path);
     let appender = tracing_appender::rolling::Builder::new()
-        .rotation(tracing_appender::rolling::Rotation::HOURLY)
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
         .filename_prefix(filename)
         .build(&directory)
         .with_context(|| format!("failed to open log file `{}`", path.display()))?;
@@ -412,7 +400,13 @@ fn init_tracing(outputs: &LogOutputs, acp: bool) -> Result<()> {
         None
     };
 
-    if let Some(path) = &outputs.log_file {
+    // Server mode logs to ~/.ox/ox.log by default. ACP keeps stderr unless
+    // --log-file is explicit because its stdout is reserved for NDJSON.
+    let log_file = outputs
+        .log_file
+        .clone()
+        .or_else(|| (!acp).then(ox_schema::paths::server_log_path));
+    if let Some(path) = &log_file {
         let (file_writer, guard) = rolling_log_writer(path)?;
         guards.push(guard);
         let file_writer = BoxMakeWriter::new(file_writer);

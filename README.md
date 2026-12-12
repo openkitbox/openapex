@@ -74,7 +74,7 @@ The first argument selects the mode. No argument, or an argument beginning with
 |---|---|
 | `~/.ox/ox.toml` | Optional TOML configuration |
 | `~/.ox/ox.db` | Turso database (SQLite-compatible) |
-| `~/.ox/ox.log` | Log file for a detached server |
+| `~/.ox/ox.log.YYYY-MM-DD` | Daily server logs |
 | `~/.ox/run/ox.sock` | Private Unix socket (`0600`) |
 | `~/.ox/run/ox.lock` | Single-instance lock |
 | `~/.ox/tmp/` | Scratch files and other temporary working data |
@@ -273,13 +273,13 @@ routing.
 
 | Mode | Command | Behaviour |
 |---|---|---|
-| Server | `ox [flags]` or `ox serve [--stdout\|--no-stdout] [--log-file PATH] [--service] [--exit-when-idle]` | Runs the HTTP/SSE API and session engine. One server per home takes the instance lock and binds the private Unix socket. `--exit-when-idle` exits once no client holds a lease. |
+| Server | `ox [flags]` or `ox serve [--stdout\|--no-stdout] [--log-file PATH] [--service] [--exit-when-idle]` | Runs the HTTP/SSE API and session engine. Logs go to daily `~/.ox/ox.log` files by default; `--stdout` additionally enables stdout. One server per home takes the instance lock and binds the private Unix socket. `--exit-when-idle` exits once no client holds a lease. |
 | ACP agent | `ox acp [--server URL] [--log-file PATH] [--no-stdout]` | Speaks ACP v1 over stdio. Without `--server`, tries the local Unix socket, then the configured TCP address, then starts a server in-process. With `--server`, only that endpoint is used. Logs go to stderr or `--log-file`. |
 
 ### Dedicated development data directory
 
 `ox serve --home /absolute/dev-dir` selects a separate ordinary configuration
-root: `ox.toml`, `ox.db`, hourly `ox.log` files and `run/{ox.sock,ox-rpc.sock,ox.lock}`.
+root: `ox.toml`, `ox.db`, daily `ox.log` files and `run/{ox.sock,ox-rpc.sock,ox.lock}`.
 The database path and TCP listen address are forced to the selected root's
 `ox.db` and `127.0.0.1:0`, respectively, overriding config and environment values
 for those two settings. Other environment overrides still apply.

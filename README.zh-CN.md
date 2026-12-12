@@ -56,7 +56,7 @@ cargo build --release
 |---|---|
 | `~/.ox/ox.toml` | 可选配置文件 |
 | `~/.ox/ox.db` | 数据库（Turso，兼容 SQLite） |
-| `~/.ox/ox.log` | 后台服务端日志 |
+| `~/.ox/ox.log.YYYY-MM-DD` | 按天滚动的服务端日志 |
 | `~/.ox/run/ox.sock` | 私有 unix socket（0600） |
 | `~/.ox/run/ox.lock` | 单实例锁 |
 | `~/.ox/tmp/` | 临时工作目录；过期条目会按保留策略清理 |
@@ -215,13 +215,13 @@ provider 接入。
 
 | 模式 | 命令 | 行为 |
 |---|---|---|
-| 服务端 | `ox [flags]` 或 `ox serve [--stdout\|--no-stdout] [--log-file PATH] [--service] [--exit-when-idle]` | 运行 HTTP/SSE API 和会话引擎。每个 home 只允许一个服务端：它获取实例锁并绑定私有 unix socket。`--exit-when-idle` 让服务端在没有客户端持有 lease 后退出。 |
+| 服务端 | `ox [flags]` 或 `ox serve [--stdout\|--no-stdout] [--log-file PATH] [--service] [--exit-when-idle]` | 运行 HTTP/SSE API 和会话引擎。默认写入按天滚动的 `~/.ox/ox.log`，`--stdout` 可额外开启终端输出。每个 home 只允许一个服务端：它获取实例锁并绑定私有 unix socket。`--exit-when-idle` 让服务端在没有客户端持有 lease 后退出。 |
 | ACP agent | `ox acp [--server URL] [--log-file PATH] [--no-stdout]` | 通过 stdio 使用 ACP v1。不指定 `--server` 时，先尝试本地 unix socket，再尝试配置的 TCP 地址，最后在进程内启动服务端；指定后只连接该地址。日志走 stderr 或 `--log-file`。 |
 
 ### 专用开发数据目录
 
 `ox serve --home /absolute/dev-dir` 将普通配置 `ox.toml`、数据库 `ox.db`、
-按小时滚动的 `ox.log` 和 `run/{ox.sock,ox-rpc.sock,ox.lock}` 放在指定根目录。
+按天滚动的 `ox.log` 和 `run/{ox.sock,ox-rpc.sock,ox.lock}` 放在指定根目录。
 数据库路径及 TCP 监听地址强制为该目录的 `ox.db` 和 `127.0.0.1:0`，覆盖配置及对应环境变量；其他环境覆盖仍生效。
 父目录须存在；OX 创建私有目录，或复用当前用户拥有、权限为 0700 且带版本标记 `.ox-development-home` 的目录。
 拒绝未标记目录、与默认根重叠的目录及已有树中的符号链接和非目录硬链接。
