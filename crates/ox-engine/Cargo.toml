@@ -7,7 +7,7 @@ edition.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 dashmap.workspace = true
-git2.workspace = true
+git2 = { version = "0.21", default-features = false }
 jiff.workspace = true
 ox-context.workspace = true
 ox-core.workspace = true

@@ -9,7 +9,7 @@ ox 在原有 TCP HTTP/SSE 入口之外提供一个**本机** NDJSON JSON-RPC 2.0
 - 每次 accept 校验 **peer uid** 与服务端 euid 相同（macOS `getpeereid`，Linux `SO_PEERCRED`；其他平台拒绝绑定）。不同 uid 或拿不到凭据的连接直接关掉。
 - 帧：每行一个完整 JSON-RPC 2.0 对象，`\n` 分隔（行尾 `\r` 会剥掉）。半行不解析；支持一个 TCP/Unix chunk 内多行。单行上限 16 MiB；超限回一次 `-32700` 后关闭连接。不支持 batch（数组根回 `-32600`），非对象根回 `-32600`。
 - 响应按 `id` 匹配，不保证按请求顺序返回；同一连接上可并发处理多个请求，通知与响应共用一个 writer。writer 是有界通道（64 帧），逐帧 `write_all` + `\n` + `flush`。
-- 生命周期：`ox serve`（含 `--exit-when-idle`）随 HTTP 服务一起启动 RPC listener。退出顺序为停 accept → 给订阅发 `event.subscription.ended{reason:"shutdown"}` → 排空已接受连接（最多 2 秒 writer drain）→ unlink 本进程绑定的 socket。
+- 生命周期：`opencode-rs serve`（含 `--exit-when-idle`）随 HTTP 服务一起启动 RPC listener。退出顺序为停 accept → 给订阅发 `event.subscription.ended{reason:"shutdown"}` → 排空已接受连接（最多 2 秒 writer drain）→ unlink 本进程绑定的 socket。
 
 ## 2. 握手、版本与目录回显
 
@@ -173,12 +173,12 @@ HTTP → RPC 映射：400 → `-32602`，404 → `-32001`/`-32002`，409 → `-3
 `scripts/smoke-local-rpc.py` 在 `~/.ox/tmp/local-rpc-smoke-<pid>-<rand>/` 下创建全新 HOME、独立 `ox.db`、随机 HTTP 端口和随机 mock LLM 端口，并起一个进程内 mock OpenAI-compatible LLM；子进程用该 HOME 设置 `HOME`、`OX_DB_PATH`、`OX_LISTEN`。它**不会**碰生产 14090 端口、`~/.ox/ox.db` 或 `~/.ox/run/ox.sock`，退出时删除自己创建的临时 HOME。不要手动改成指向生产 HOME/端口/DB。
 
 ```bash
-cargo build -p ox                                      # 默认 bin: target/debug/ox
+cargo build -p ox --bin opencode-rs                    # 生成的二进制: target/debug/opencode-rs
 python3 scripts/smoke-local-rpc.py smoke-1             # chain: hello → submit → delivered → step.ended → succeeded
 python3 scripts/smoke-local-rpc.py --case=cancel smoke-2
 python3 scripts/smoke-local-rpc.py --case=permission-form smoke-3
 python3 scripts/smoke-local-rpc.py --case=generate smoke-4
-# 二进制不在默认位置时：OX_BIN=/path/to/ox python3 scripts/smoke-local-rpc.py --case=cancel smoke-2
+# 二进制不在默认位置时：OX_BIN=/path/to/opencode-rs python3 scripts/smoke-local-rpc.py --case=cancel smoke-2
 ```
 
 四个 case 都要求一个 sessionID 参数；`permission-form` 会配置 ask 权限并验证重复 reply 失败，`generate` 会验证调用前后 transcript 与消息事件数量不变。脚本使用 `SMOKE_DEBUG=1` 可打开调试输出。

@@ -1,0 +1,4 @@
+# The pinned OpenTUI static archive (`libopentui.a`) and header `opentui-sys`
+# links against. `task client:native` fills it; the directory is git-ignored.
+[env]
+OPENTUI_LIB_DIR = { value = ".opentui/v0.9.15/host", relative = true, force = false }

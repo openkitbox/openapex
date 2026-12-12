@@ -1,7 +1,7 @@
 target/
+.opentui/
 .DS_Store
 reference/
-Taskfile.yml
 node_modules/
 .worktrees/
 .alma-snapshots

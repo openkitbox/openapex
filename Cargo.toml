@@ -2,6 +2,7 @@
 members = [
   "crates/ox-acp",
   "crates/ox-automation",
+  "crates/ox-client",
   "crates/ox-codemode",
   "crates/ox-context",
   "crates/ox-core",
@@ -31,27 +32,13 @@ dashmap = "6.2.1"
 dirs = "7.0.0"
 futures-core = "0.3"
 futures-util = "0.3"
-git2 = { version = "0.21", default-features = false }
 globset = "0.4"
-grep-regex = "0.1"
-grep-searcher = "0.1"
 hmac = "0.13"
-ignore = "0.4"
-notify = "9.0"
 jiff = "1.0"
 libc = "0.2"
-nsh-core = { version = "0.9.0" }
-nsh-engine = { version = "0.9.0", default-features = false }
-nsh-platform-tui = { version = "0.9.0", default-features = false }
-ratatui-core = { version = "0.1.2", features = ["std", "layout-cache", "underline-color"] }
-ratatui-crossterm = "0.1.2"
-rquickjs = { package = "quickjs-jit", version = "0.14", default-features = false, features = ["std", "bindgen"] }
-# ox declares the global allocator itself (src/main.rs), so turso's default
-# "mimalloc" feature — which would install its own — stays disabled. The
-# no_thp feature rides on the same libmimalloc-sys build.
-rustfs-mimalloc = { version = "0.8", features = ["no_thp"] }
 ox-acp = { path = "crates/ox-acp" }
 ox-automation = { path = "crates/ox-automation" }
+ox-client = { path = "crates/ox-client" }
 ox-context = { path = "crates/ox-context" }
 ox-core = { path = "crates/ox-core" }
 ox-db = { path = "crates/ox-db" }
@@ -82,10 +69,26 @@ url = "2"
 name = "ox"
 version.workspace = true
 edition.workspace = true
+# A bare `cargo run` starts the server; the client is `--bin opencode`.
+default-run = "opencode-rs"
+
+# Two roles, one build: `opencode-rs` serves and speaks ACP, `opencode` attaches
+# to that service as the terminal client.
+[[bin]]
+name = "opencode-rs"
+path = "src/main.rs"
 
 [[bin]]
-name = "ox"
-path = "src/main.rs"
+name = "opencode"
+path = "src/bin/opencode.rs"
+required-features = ["client"]
+
+[features]
+# A normal build carries the terminal client. A server-only build turns this off
+# (`--no-default-features`), which is what drops the upstream TUI and the native
+# OpenTUI archive it links, so `opencode-rs` can be built without either.
+default = ["client"]
+client = ["dep:ox-client"]
 
 [dependencies]
 anyhow.workspace = true
@@ -101,13 +104,16 @@ ox-mcp.workspace = true
 ox-schema.workspace = true
 ox-server.workspace = true
 ox-tools.workspace = true
+# Only the `opencode` client binary uses this; the façade does not re-export it,
+# so `opencode-rs` never links the upstream TUI.
+ox-client = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "time"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-rustfs-mimalloc.workspace = true
+rustfs-mimalloc = { version = "0.8", features = ["no_thp"] }
 
 [dev-dependencies]
 tempfile = "3"

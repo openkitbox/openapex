@@ -1,8 +1,11 @@
 //! OpenCode-compatible background service configuration, registration, and
 //! ownership monitoring.
 //!
-//! The service module owns only the cold-path discovery contract. HTTP
-//! authentication and server orchestration remain in their respective modules.
+//! The discovery contract — channel paths and the registration file — lives in
+//! [`ox_schema::service`] so clients can read it without the server stack. This
+//! module re-exports it and owns config creation, registration writing, and
+//! ownership monitoring. HTTP authentication and server orchestration remain in
+//! their respective modules.
 
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -17,6 +20,11 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha1::Digest;
 
+pub use ox_schema::service::{
+    Registration, ServicePaths, read_registration, service_paths, service_paths_for_process,
+    service_paths_with_env,
+};
+
 /// The local service identity used by the native CLI's managed-service channel.
 pub const UPSTREAM_COMPAT_VERSION: &str = "local";
 /// OpenCode's default service port for the latest release channel (`0xc0de`).
@@ -24,14 +32,6 @@ pub const DEFAULT_PORT: u16 = 49_374;
 const DEFAULT_HOSTNAME: &str = "127.0.0.1";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static REGISTRATION_FILES: OnceLock<Mutex<()>> = OnceLock::new();
-
-/// Paths used by the OpenCode service contract.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServicePaths {
-    pub config_dir: PathBuf,
-    pub config_path: PathBuf,
-    pub registration_path: PathBuf,
-}
 
 /// Service connection settings persisted in the OpenCode config directory.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,29 +52,6 @@ impl std::fmt::Debug for ServiceConfig {
     }
 }
 
-/// The registration file read by OpenCode clients and the ownership watcher.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Registration {
-    pub id: String,
-    pub version: String,
-    pub url: String,
-    pub pid: u32,
-    pub password: String,
-}
-
-impl std::fmt::Debug for Registration {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Registration")
-            .field("id", &self.id)
-            .field("version", &self.version)
-            .field("url", &self.url)
-            .field("pid", &self.pid)
-            .field("password", &"[REDACTED]")
-            .finish()
-    }
-}
-
 /// The result of checking whether a registration is still owned by this server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchDecision {
@@ -87,112 +64,6 @@ pub enum WatchDecision {
 pub struct RegistrationGuard {
     path: PathBuf,
     registration: Registration,
-}
-
-/// Resolve OpenCode's config and state paths using the process XDG settings.
-#[must_use]
-pub fn service_paths(
-    home: &Path,
-    config_root: Option<&Path>,
-    state_root: Option<&Path>,
-    channel: &str,
-) -> ServicePaths {
-    let config_env = std::env::var_os("XDG_CONFIG_HOME");
-    let state_env = std::env::var_os("XDG_STATE_HOME");
-    service_paths_with_env(
-        home,
-        config_root,
-        state_root,
-        channel,
-        config_env.as_deref().map(Path::new),
-        state_env.as_deref().map(Path::new),
-    )
-}
-
-/// Resolve paths with explicit environment values; useful for isolated callers
-/// and tests that must not mutate process-global environment variables.
-#[must_use]
-pub fn service_paths_with_env(
-    home: &Path,
-    config_root: Option<&Path>,
-    state_root: Option<&Path>,
-    channel: &str,
-    xdg_config_home: Option<&Path>,
-    xdg_state_home: Option<&Path>,
-) -> ServicePaths {
-    let config_root = config_root
-        .or(xdg_config_home)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".config"));
-    let state_root = state_root
-        .or(xdg_state_home)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".local/state"));
-    let channel = safe_channel(channel);
-    let filename = if matches!(channel.as_str(), "latest" | "dev" | "beta" | "next") {
-        "service.json".to_owned()
-    } else {
-        format!("service-{channel}.json")
-    };
-    ServicePaths {
-        config_dir: config_root.join("opencode"),
-        config_path: config_root.join("opencode").join(&filename),
-        registration_path: state_root.join("opencode").join(filename),
-    }
-}
-
-/// Resolve paths from the environment names used by OpenCode itself.
-/// `OPENCODE_CONFIG_DIR` is already the `opencode` directory, unlike the XDG
-/// roots accepted by [`service_paths_with_env`].
-#[must_use]
-pub fn service_paths_for_process(
-    home: &Path,
-    opencode_config_dir: Option<&Path>,
-    xdg_config_home: Option<&Path>,
-    xdg_state_home: Option<&Path>,
-    channel: &str,
-) -> ServicePaths {
-    let config_dir = opencode_config_dir.map_or_else(
-        || xdg_config_home.unwrap_or_else(|| Path::new("")).to_owned(),
-        Path::to_path_buf,
-    );
-    let config_dir = if config_dir.as_os_str().is_empty() {
-        home.join(".config/opencode")
-    } else if opencode_config_dir.is_some() {
-        config_dir
-    } else {
-        config_dir.join("opencode")
-    };
-    let state_root = xdg_state_home
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".local/state"));
-    let channel = safe_channel(channel);
-    let filename = if matches!(channel.as_str(), "latest" | "dev" | "beta" | "next") {
-        "service.json".to_owned()
-    } else {
-        format!("service-{channel}.json")
-    };
-    ServicePaths {
-        config_dir: config_dir.clone(),
-        config_path: config_dir.join(&filename),
-        registration_path: state_root.join("opencode").join(filename),
-    }
-}
-
-fn safe_channel(channel: &str) -> String {
-    let mut result = String::with_capacity(channel.len());
-    for character in channel.chars() {
-        if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
-            result.push(character);
-        } else {
-            result.push('-');
-        }
-    }
-    if result.is_empty() {
-        "latest".to_owned()
-    } else {
-        result
-    }
 }
 
 #[must_use]
@@ -283,12 +154,6 @@ pub fn ownership_decision(expected: &Registration, found: Option<&Registration>)
     } else {
         WatchDecision::Shutdown
     }
-}
-
-/// Parse the registration file for a watcher tick.
-pub fn read_registration(path: &Path) -> io::Result<Registration> {
-    let bytes = fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
 /// Write a registration atomically with private-file permissions.

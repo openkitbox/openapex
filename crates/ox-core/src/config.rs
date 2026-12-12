@@ -809,10 +809,11 @@ impl Default for Config {
 ///
 /// This is the one home source for model-visible paths: injected text renders
 /// it as `~` and [`crate::home_paths::expand_tilde`] expands it back, so a
-/// redacted path stays resolvable.
+/// redacted path stays resolvable. The lookup itself lives in
+/// [`ox_schema::paths::user_home`], which clients share.
 #[must_use]
 pub fn user_home() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    ox_schema::paths::user_home()
 }
 
 /// The ox home directory (`~/.ox`), falling back to `./.ox` when the home

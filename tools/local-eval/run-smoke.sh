@@ -6,7 +6,7 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 RUNNER="$SCRIPT_DIR/ox_acp_runner.py"
 SCORER="$SCRIPT_DIR/score.py"
 TIMEOUT="${OX_SMOKE_TIMEOUT:-120}"
-BINARY="${OX_SMOKE_BINARY:-$REPO_ROOT/target/release/ox}"
+BINARY="${OX_SMOKE_BINARY:-$REPO_ROOT/target/release/opencode-rs}"
 CONFIG_FILE="${OX_CONFIG_FILE:-}"
 
 if [[ -n "${DEEPSEEK_API_KEY:-}" ]]; then
@@ -43,7 +43,7 @@ if [[ ! -x "$BINARY" ]]; then
     exit 127
   fi
   echo "release binary not found; building $BINARY" >&2
-  if ! cargo build --release --bin ox --manifest-path "$REPO_ROOT/Cargo.toml"; then
+  if ! cargo build --release --bin opencode-rs --manifest-path "$REPO_ROOT/Cargo.toml"; then
     echo "error: release binary is missing at $BINARY and the release build failed" >&2
     exit 127
   fi

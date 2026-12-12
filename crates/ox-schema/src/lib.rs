@@ -9,6 +9,7 @@ pub mod inbox;
 pub mod message;
 pub mod paths;
 pub mod permission;
+pub mod service;
 pub mod slug;
 pub mod support;
 pub mod wire;

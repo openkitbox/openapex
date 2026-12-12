@@ -1,8 +1,8 @@
 //! Filesystem locations shared by the server and its clients.
 //!
-//! Everything lives under `<home>/.ox/run`. The home lookup matches
-//! `ox_core::config::ox_home()` (`dirs::home_dir()`, falling back to `.`);
-//! a test in ox-core pins the two together.
+//! Everything lives under `<home>/.ox/run`. The user home lookup is
+//! [`user_home`] (`dirs::home_dir()`, falling back to `.`), which
+//! `ox_core::config::user_home()` delegates to, so both halves cannot drift.
 //!
 //! A unix socket path must fit `sun_path`: on macOS the whole path has to be
 //! shorter than 104 bytes. That is not checked at runtime here.
@@ -24,11 +24,18 @@ pub fn ox_home() -> PathBuf {
     OX_HOME.get().cloned().unwrap_or_else(default_ox_home)
 }
 
+/// The user's home directory, falling back to `.` when it cannot be determined.
+///
+/// This is the one home lookup for the server and its clients, so a path one
+/// side reports stays resolvable for the other.
+#[must_use]
+pub fn user_home() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
 #[must_use]
 pub fn default_ox_home() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".ox")
+    user_home().join(".ox")
 }
 
 /// Directory holding the socket and the start-up lock (`~/.ox/run`).

@@ -50,14 +50,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      # This workflow publishes only the server binary: the `opencode` client is
+      # built locally because it links a native TUI archive for the host target.
       - name: Build
-        run: cargo build --release --locked --bin ox --target ${{ matrix.target }}
+        run: cargo build --release --locked --no-default-features --bin opencode-rs --target ${{ matrix.target }}
       - name: Package
         id: package
         run: |
           version="${GITHUB_REF_NAME#v}"
           archive="ox-${version}-${{ matrix.target }}.tar.gz"
-          tar -C "target/${{ matrix.target }}/release" -czf "$GITHUB_WORKSPACE/$archive" ox
+          tar -C "target/${{ matrix.target }}/release" -czf "$GITHUB_WORKSPACE/$archive" opencode-rs
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:

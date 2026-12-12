@@ -7,15 +7,12 @@ edition.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 sha1.workspace = true
-dirs.workspace = true
 futures-core.workspace = true
 hmac.workspace = true
 jiff.workspace = true
 libc.workspace = true
-notify.workspace = true
 ox-core.workspace = true
 ox-automation.workspace = true
-ox-codemode = { path = "../ox-codemode" }
 ox-db.workspace = true
 ox-engine.workspace = true
 ox-llm.workspace = true
@@ -32,5 +29,11 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 url.workspace = true
 
+ox-codemode = { path = "../ox-codemode" }
+notify = "9.0"
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+dirs.workspace = true

@@ -30,7 +30,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BIN = ROOT / "target" / "debug" / "ox"
+DEFAULT_BIN = ROOT / "target" / "debug" / "opencode-rs"
 CASES = {"chain", "cancel", "permission-form", "generate"}
 
 

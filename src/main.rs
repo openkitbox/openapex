@@ -60,7 +60,8 @@ enum Command {
     Acp(Option<String>, LogOutputs),
 }
 
-const USAGE: &str = "usage: ox [flags] | ox serve [flags] | ox acp [flags]";
+const USAGE: &str =
+    "usage: opencode-rs [flags] | opencode-rs serve [flags] | opencode-rs acp [flags]";
 
 fn parse_command<I, S>(args: I) -> Result<Command>
 where
@@ -204,17 +205,8 @@ fn load_service() -> Result<(
     ox_server::service::ServiceConfig,
     ox_server::service::ServicePaths,
 )> {
-    let home = ox_core::config::user_home();
-    let config_dir = std::env::var_os("OPENCODE_CONFIG_DIR");
-    let config_dir = config_dir.as_deref().map(Path::new);
-    let xdg_config = std::env::var_os("XDG_CONFIG_HOME");
-    let xdg_config = xdg_config.as_deref().map(Path::new);
-    let xdg_state = std::env::var_os("XDG_STATE_HOME");
-    let xdg_state = xdg_state.as_deref().map(Path::new);
-    let channel = std::env::var("OPENCODE_CHANNEL").unwrap_or_else(|_| "latest".to_owned());
-    let paths = ox_server::service::service_paths_for_process(
-        &home, config_dir, xdg_config, xdg_state, &channel,
-    );
+    let channel = ox_schema::service::channel_from_env();
+    let paths = ox_schema::service::service_paths_from_env(&channel);
     let config = ox_server::service::load_or_create_config(
         &paths.config_path,
         ox_server::service::default_port(&channel),

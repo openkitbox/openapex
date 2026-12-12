@@ -6,8 +6,8 @@ is a local harness, not the FrontierHarness benchmark implementation.
 ## Prerequisites
 
 - Python 3 (the runner and tests use only the standard library).
-- A built ox binary, or Rust/Cargo so `run-smoke.sh` can build
-  `target/release/ox`.
+- A built server binary, or Rust/Cargo so `run-smoke.sh` can build
+  `target/release/opencode-rs`.
 - A configured provider for a real model turn.
 
 The smoke script accepts either a non-empty `DEEPSEEK_API_KEY` or an
@@ -71,14 +71,14 @@ trial's `HOME` is isolated, so a provider configured only in your own
 ## ACP runner
 
 Run one prompt from the repository root. The runner does not create `--cwd`,
-so create the workspace first; `acp` is an argument to the ox binary:
+so create the workspace first; `acp` is an argument to the `opencode-rs` binary:
 
 ```bash
 WORKSPACE="$PWD/task-workspace"
 OUTPUT="$PWD/.ox/local-eval/trial-001"
 mkdir -p "$WORKSPACE"
 python3 tools/local-eval/ox_acp_runner.py \
-  --binary ./target/release/ox \
+  --binary ./target/release/opencode-rs \
   --arg acp \
   --prompt 'Complete the task in the current working directory.' \
   --cwd "$WORKSPACE" \

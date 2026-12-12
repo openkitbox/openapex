@@ -378,7 +378,7 @@ pub(crate) async fn move_session(req: &mut Request, depot: &mut Depot, res: &mut
         invalid_request(res, "Missing directory");
         return;
     }
-    let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let home = ox_schema::paths::user_home();
     let expanded = match raw {
         "~" => home,
         _ => match raw.strip_prefix("~/") {

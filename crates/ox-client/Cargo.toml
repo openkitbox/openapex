@@ -1,0 +1,25 @@
+[package]
+name = "ox-client"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ox-schema.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"] }
+
+# The upstream `cli-rs` client crates the embedded TUI is built from, taken
+# from the public repository's `dev` branch. `Cargo.lock` fixes the commit that
+# was resolved, so a build is reproducible until `task client:update` moves it
+# forward. `default-features = false` drops the `ts` and `script` plugin hosts
+# and the `psychoscript` git dependency behind them; only `ox-client` depends
+# on any of these.
+opencode-api = { git = "https://github.com/anomalyco/opencode", branch = "dev" }
+opencode-latex = { git = "https://github.com/anomalyco/opencode", branch = "dev" }
+opencode-local = { git = "https://github.com/anomalyco/opencode", branch = "dev" }
+opencode-mermaid = { git = "https://github.com/anomalyco/opencode", branch = "dev" }
+opencode-store = { git = "https://github.com/anomalyco/opencode", branch = "dev" }
+opencode-tui = { git = "https://github.com/anomalyco/opencode", branch = "dev", default-features = false }

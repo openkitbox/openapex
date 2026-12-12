@@ -5,15 +5,16 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-nsh-core.workspace = true
-nsh-engine.workspace = true
-nsh-platform-tui = { workspace = true, features = ["run-app"] }
-ratatui-core.workspace = true
-ratatui-crossterm.workspace = true
 ox-schema.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["full", "signal"] }
+
+nsh-core = { version = "0.9.0" }
+nsh-engine = { version = "0.9.0", default-features = false }
+nsh-platform-tui = { version = "0.9.0", default-features = false, features = ["run-app"] }
+ratatui-core = { version = "0.1.2", features = ["std", "layout-cache", "underline-color"] }
+ratatui-crossterm = "0.1.2"
 
 [lints]
 workspace = true

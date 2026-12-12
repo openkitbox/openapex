@@ -8,7 +8,14 @@ ox 是一个独立的纯 Rust opencode v2 兼容 agent runtime。它实现 openc
 使用 OpenCode 作为 UI：OpenCode 负责面向用户的交互，ox 负责 agent 执行、会话、
 工具和 provider 接入。
 
-一个二进制提供两种模式：HTTP/SSE **服务端**，以及供编辑器集成的 **ACP agent**。
+根包（root package）会构建两个二进制：
+
+- `opencode`：终端客户端，仍在接线中；
+- `opencode-rs`：运行时，既提供 HTTP/SSE **服务端**（默认监听 `127.0.0.1:8787`），
+  也提供供编辑器集成的 **ACP agent**（stdio）。
+
+`ox-tui` 是另一个 workspace crate 中的独立二进制，目前仍然存在。
+
 ox 使用自己的数据库和配置，默认都位于 `~/.ox`；它不读取或写入 Bun 实现的那套文件。
 
 ## 功能
@@ -35,12 +42,24 @@ ox 使用自己的数据库和配置，默认都位于 `~/.ox`；它不读取或
 ## 快速开始
 
 ```bash
-cargo build --release
+cargo build --release   # 同时构建 `opencode` 与 `opencode-rs`
 
-./target/release/ox          # HTTP/SSE 服务端，默认监听 127.0.0.1:8787
-./target/release/ox serve    # HTTP/SSE 服务端，默认监听 127.0.0.1:8787
-./target/release/ox acp      # 通过 stdio 提供 ACP agent，供编辑器使用
+./target/release/opencode-rs        # HTTP/SSE 服务端，默认监听 127.0.0.1:8787
+./target/release/opencode-rs serve  # HTTP/SSE 服务端，默认监听 127.0.0.1:8787
+./target/release/opencode-rs acp    # 通过 stdio 提供 ACP agent，供编辑器使用
+
+./target/release/opencode           # 终端客户端：附加到本地服务，没有则自动拉起
+./target/release/opencode --server http://127.0.0.1:8787   # 需要 OPENCODE_PASSWORD
 ```
+
+构建客户端会链接固定版本的 OpenTUI 原生归档；`opentui-sys` 不会自己下载它，它必须位于
+`.opentui/v0.9.15/host`（`libopentui.a` 与 `opentui.h`）。Taskfile 负责取这份归档：
+`task build` 会先从 OpenTUI 的 release 安装该归档（sha256 校验，缓存在
+`$XDG_CACHE_HOME/opencode/opentui-native`），再构建两个二进制；`task client:native`
+单独刷新该目录。上游 `cli-rs` 的 crate 以 git 依赖跟随仓库的 `dev` 分支，
+`Cargo.lock` 固定实际解析到的 commit，`task client:update` 将它前移。
+只构建服务端则完全跳过归档：
+`cargo build --release --no-default-features --bin opencode-rs`（或 `task build:server`）。
 
 可将 [ox.example.toml](ox.example.toml) 复制为 `~/.ox/ox.toml`，替换 provider
 占位值并选择模型。配置文件可缺省启动，但真实模型调用至少需要已配置的 provider
@@ -209,18 +228,18 @@ session ID 加 `metadata.parentID` 呈现给父会话。300 秒未答复、中�
 
 ## OpenCode 集成
 
-ox 使用 OpenCode 作为 UI。启动 ox HTTP/SSE 服务端后，将 OpenCode 指向兼容的
-API endpoint。OpenCode 负责会话交互和展示，ox 负责 agent 执行、会话、工具和
-provider 接入。
+ox 使用 OpenCode 作为 UI。启动 ox HTTP/SSE 服务端后，把 OpenCode 兼容客户端指向
+`http://127.0.0.1:8787`（默认监听地址；改过 `listen` 时用实际配置的地址）。
+OpenCode 负责会话交互和展示，ox 负责 agent 执行、会话、工具和 provider 接入。
 
 | 模式 | 命令 | 行为 |
 |---|---|---|
-| 服务端 | `ox [flags]` 或 `ox serve [--stdout\|--no-stdout] [--log-file PATH] [--service] [--exit-when-idle]` | 运行 HTTP/SSE API 和会话引擎。默认写入按天滚动的 `~/.ox/ox.log`，`--stdout` 可额外开启终端输出。每个 home 只允许一个服务端：它获取实例锁并绑定私有 unix socket。`--exit-when-idle` 让服务端在没有客户端持有 lease 后退出。 |
-| ACP agent | `ox acp [--server URL] [--log-file PATH] [--no-stdout]` | 通过 stdio 使用 ACP v1。不指定 `--server` 时，先尝试本地 unix socket，再尝试配置的 TCP 地址，最后在进程内启动服务端；指定后只连接该地址。日志走 stderr 或 `--log-file`。 |
+| 服务端 | `opencode-rs [flags]` 或 `opencode-rs serve [--stdout\|--no-stdout] [--log-file PATH] [--service] [--exit-when-idle]` | 运行 HTTP/SSE API 和会话引擎。默认写入按天滚动的 `~/.ox/ox.log`，`--stdout` 可额外开启终端输出。每个 home 只允许一个服务端：它获取实例锁并绑定私有 unix socket。`--exit-when-idle` 让服务端在没有客户端持有 lease 后退出。 |
+| ACP agent | `opencode-rs acp [--server URL] [--log-file PATH] [--no-stdout]` | 通过 stdio 使用 ACP v1。不指定 `--server` 时，先尝试本地 unix socket，再尝试配置的 TCP 地址，最后在进程内启动服务端；指定后只连接该地址。日志走 stderr 或 `--log-file`。 |
 
 ### 专用开发数据目录
 
-`ox serve --home /absolute/dev-dir` 将普通配置 `ox.toml`、数据库 `ox.db`、
+`opencode-rs serve --home /absolute/dev-dir` 将普通配置 `ox.toml`、数据库 `ox.db`、
 按天滚动的 `ox.log` 和 `run/{ox.sock,ox-rpc.sock,ox.lock}` 放在指定根目录。
 数据库路径及 TCP 监听地址强制为该目录的 `ox.db` 和 `127.0.0.1:0`，覆盖配置及对应环境变量；其他环境覆盖仍生效。
 父目录须存在；OX 创建私有目录，或复用当前用户拥有、权限为 0700 且带版本标记 `.ox-development-home` 的目录。
@@ -232,7 +251,7 @@ provider 接入。
 
 ## ACP 集成
 
-把支持 ACP 的编辑器（Zed、JetBrains 等）的 agent 命令指向 `ox acp`。工作目录由
+把支持 ACP 的编辑器（Zed、JetBrains 等）的 agent 命令指向 `opencode-rs acp`。工作目录由
 编辑器按会话给出；ox 把 ACP 会话一对一映射到 ox 会话，把自己的 agent 作为 ACP
 模式暴露，并把助手正文、思考内容和工具调用作为 session update 流式推回去。
 
@@ -244,7 +263,7 @@ MCP 服务器统一配在 `~/.ox/ox.toml` 的 `[mcp.servers.<名字>]` 中，属
 
 ### ACP v1 稳定能力矩阵
 
-`ox acp` 是通过 stdio 通信的 ACP v1 agent。它的稳定 wire 面有意小于完整 SDK
+`opencode-rs acp` 是通过 stdio 通信的 ACP v1 agent。它的稳定 wire 面有意小于完整 SDK
 schema。ox 不启用、不协商任何 `unstable` ACP 能力；SDK 自身传递的
 `unstable_proxy_chains` schema feature 不代表 ox 支持该能力。
 
@@ -275,7 +294,7 @@ schema。ox 不启用、不协商任何 `unstable` ACP 能力；SDK 自身传递
   set_title、status 等）。
 - MCP-over-ACP 与 HTTP/SSE MCP；不声明 `mcpCapabilities.http`/`sse`/`acp`。
   `~/.ox/ox.toml` 中配置的 MCP 仅是进程级能力。
-- HTTP/SSE ACP transport：`ox acp` 后端的 HTTP/SSE 服务是实现细节，不是 ACP transport。
+- HTTP/SSE ACP transport：`opencode-rs acp` 后端的 HTTP/SSE 服务是实现细节，不是 ACP transport。
 - provider/connect。
 - 二进制 embedded resource、音频和 resource-link prompt 会被拒绝，不会隐式下载。
 
@@ -336,7 +355,7 @@ MCP Events 实现 MCP Events beta 扩展。服务器必须声明该扩展，ox �
 
 | Crate | 职责 |
 |---|---|
-| `ox`（根） | `ox` 二进制，以及对外暴露已装配模块的 library façade |
+| `ox`（根） | `opencode` 客户端与 `opencode-rs` 运行时两个二进制，以及对外暴露已装配模块的 library façade |
 | `ox-schema` | opencode v2 协议的 serde 模型与共享路径 |
 | `ox-db` | Turso 连接、PRAGMA、版本化 schema、单写者闸门与持久化存储 |
 | `ox-llm` | 端点、凭据、模型目录、原生路由、两套聊天协议和 SSE 分帧 |

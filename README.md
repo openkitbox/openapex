@@ -9,11 +9,17 @@ implements the API OpenCode uses rather than reusing the Bun implementation:
 OpenCode provides the user-facing conversation, while ox owns the agent
 runtime, sessions, tools and provider access.
 
-One binary provides both:
+The root package builds two binaries:
 
-- an **HTTP/SSE server** for OpenCode-compatible clients, listening on
-  `127.0.0.1:8787` by default; and
-- an **ACP agent** over stdio for editor integrations.
+- `opencode` — the terminal client: it attaches to the service the server
+  registered, starts `opencode-rs serve --service` when nothing answers, and
+  runs the embedded upstream TUI; and
+- `opencode-rs` — the runtime: an **HTTP/SSE server** for OpenCode-compatible
+  clients, listening on `127.0.0.1:8787` by default, plus an **ACP agent**
+  over stdio for editor integrations.
+
+`ox-tui` is a separate binary from another workspace crate; it still exists
+alongside them.
 
 ox keeps its database and configuration under `~/.ox`; it does not read or write
 the Bun implementation's files.
@@ -53,12 +59,27 @@ the Bun implementation's files.
 ## Quick start
 
 ```bash
-cargo build --release
+cargo build --release   # builds both `opencode` and `opencode-rs`
 
-./target/release/ox          # HTTP/SSE server on 127.0.0.1:8787 by default
-./target/release/ox serve    # explicit server mode, same default
-./target/release/ox acp      # ACP v1 agent over stdio
+./target/release/opencode-rs        # HTTP/SSE server on 127.0.0.1:8787 by default
+./target/release/opencode-rs serve  # explicit server mode, same default
+./target/release/opencode-rs acp    # ACP v1 agent over stdio
+
+./target/release/opencode           # terminal client: attaches to (or starts) the local service
+./target/release/opencode --server http://127.0.0.1:8787   # needs OPENCODE_PASSWORD
 ```
+
+Building the client links the pinned OpenTUI native archive, which `opentui-sys`
+never downloads: it has to sit in `.opentui/v0.9.15/host` (`libopentui.a` and
+`opentui.h`). The Taskfile fetches it for you: `task build` installs the archive
+from OpenTUI's release (sha256-checked, cached under
+`$XDG_CACHE_HOME/opencode/opentui-native`) and then builds both binaries, and
+`task client:native` refreshes that directory on its own. The upstream `cli-rs`
+crates are git dependencies on the repository's `dev` branch; `Cargo.lock` fixes
+the resolved commit, and `task client:update` moves it forward. A server-only
+build skips the archive entirely:
+`cargo build --release --no-default-features --bin opencode-rs` (or
+`task build:server`).
 
 Copy [ox.example.toml](ox.example.toml) to `~/.ox/ox.toml`, replace the provider
 placeholders and select a model before starting the server. The config file is
@@ -273,12 +294,12 @@ routing.
 
 | Mode | Command | Behaviour |
 |---|---|---|
-| Server | `ox [flags]` or `ox serve [--stdout\|--no-stdout] [--log-file PATH] [--service] [--exit-when-idle]` | Runs the HTTP/SSE API and session engine. Logs go to daily `~/.ox/ox.log` files by default; `--stdout` additionally enables stdout. One server per home takes the instance lock and binds the private Unix socket. `--exit-when-idle` exits once no client holds a lease. |
-| ACP agent | `ox acp [--server URL] [--log-file PATH] [--no-stdout]` | Speaks ACP v1 over stdio. Without `--server`, tries the local Unix socket, then the configured TCP address, then starts a server in-process. With `--server`, only that endpoint is used. Logs go to stderr or `--log-file`. |
+| Server | `opencode-rs [flags]` or `opencode-rs serve [--stdout\|--no-stdout] [--log-file PATH] [--service] [--exit-when-idle]` | Runs the HTTP/SSE API and session engine. Logs go to daily `~/.ox/ox.log` files by default; `--stdout` additionally enables stdout. One server per home takes the instance lock and binds the private Unix socket. `--exit-when-idle` exits once no client holds a lease. |
+| ACP agent | `opencode-rs acp [--server URL] [--log-file PATH] [--no-stdout]` | Speaks ACP v1 over stdio. Without `--server`, tries the local Unix socket, then the configured TCP address, then starts a server in-process. With `--server`, only that endpoint is used. Logs go to stderr or `--log-file`. |
 
 ### Dedicated development data directory
 
-`ox serve --home /absolute/dev-dir` selects a separate ordinary configuration
+`opencode-rs serve --home /absolute/dev-dir` selects a separate ordinary configuration
 root: `ox.toml`, `ox.db`, daily `ox.log` files and `run/{ox.sock,ox-rpc.sock,ox.lock}`.
 The database path and TCP listen address are forced to the selected root's
 `ox.db` and `127.0.0.1:0`, respectively, overriding config and environment values
@@ -297,7 +318,7 @@ been verified by the path tests.
 
 ## ACP integration
 
-Point an ACP-capable editor (Zed, JetBrains, …) at `ox acp` as its agent command.
+Point an ACP-capable editor (Zed, JetBrains, …) at `opencode-rs acp` as its agent command.
 The editor supplies the working directory per session; ox maps ACP sessions
 one-to-one onto ox sessions, exposes its agents as ACP modes, and streams
 assistant text, reasoning and tool calls back as session updates.
@@ -309,7 +330,7 @@ actually saw. MCP servers are configured process-wide under
 
 ### ACP v1 stable capability matrix
 
-`ox acp` is a stdio ACP v1 agent. Its stable wire surface is deliberately
+`opencode-rs acp` is a stdio ACP v1 agent. Its stable wire surface is deliberately
 smaller than the full SDK schema. No `unstable` ACP feature is enabled or
 negotiated; the SDK's own transitive `unstable_proxy_chains` schema feature is
 not an ox capability.
@@ -341,7 +362,7 @@ not an ox capability.
   archive/unarchive, set_title, status, …).
 - MCP-over-ACP and HTTP/SSE MCP; `mcpCapabilities.http`/`sse`/`acp` are not
   advertised. MCP configured in `~/.ox/ox.toml` is process-wide only.
-- HTTP/SSE ACP transports: the HTTP/SSE server behind `ox acp` is an
+- HTTP/SSE ACP transports: the HTTP/SSE server behind `opencode-rs acp` is an
   implementation detail, not an ACP transport.
 - provider/connect.
 - Binary embedded resources, audio and resource-link prompts are rejected,
@@ -417,7 +438,7 @@ a sandbox.
 
 | Crate | Responsibility |
 |---|---|
-| `ox` (root) | The `ox` binary and an integration-test façade re-exporting the assembled runtime. |
+| `ox` (root) | The `opencode` client and `opencode-rs` runtime binaries, plus an integration-test façade re-exporting the assembled runtime. |
 | `ox-schema` | Serde models for the opencode v2 wire protocol and shared paths. |
 | `ox-db` | Turso storage, pragmas, versioned schema and the single-writer gate. |
 | `ox-llm` | Provider configuration, endpoints, credentials, model catalogue, Chat Completions/Messages clients and SSE framing. |

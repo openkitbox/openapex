@@ -1,0 +1,128 @@
+version: '3'
+
+vars:
+  # The cargo target directory, wherever `~/.cargo/config.toml` points it.
+  TARGET_DIR:
+    sh: cargo metadata --no-deps --format-version 1 | jq -r .target_directory
+  CLIENT: '{{.TARGET_DIR}}/release/opencode'
+  SERVER: '{{.TARGET_DIR}}/release/opencode-rs'
+
+tasks:
+  default:
+    desc: Print all tasks
+    cmd: task --list
+
+  version:
+    desc: set the workspace package version (e.g. task version -- v0.2.0)
+    env:
+      VERSION_ARG: '{{.CLI_ARGS | default ""}}'
+    cmds:
+      - |
+        set -eu
+        case "$VERSION_ARG" in
+          v*) version="${VERSION_ARG#v}" ;;
+          *) echo 'usage: task version -- vX.Y.Z' >&2; exit 1 ;;
+        esac
+        if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+          echo 'usage: task version -- vX.Y.Z' >&2
+          exit 1
+        fi
+        awk -v version="$version" '
+          /^\[workspace\.package\]$/ { in_workspace_package = 1; print; next }
+          /^\[/ { in_workspace_package = 0 }
+          in_workspace_package && /^version = "/ {
+            sub(/^version = "[^"]*"/, "version = \"" version "\"")
+            replaced++
+            print
+            next
+          }
+          { print }
+          END {
+            if (replaced != 1) {
+              print "expected exactly one [workspace.package] version in Cargo.toml" > "/dev/stderr"
+              exit 2
+            }
+          }
+        ' Cargo.toml > Cargo.toml.tmp
+        mv Cargo.toml.tmp Cargo.toml
+        cargo metadata --format-version 1 > /dev/null
+
+  client:update:
+    desc: move the cli-rs git dependencies to the latest dev commit
+    cmds:
+      - cargo update -p opencode-api -p opencode-latex -p opencode-local -p opencode-mermaid -p opencode-store -p opencode-tui
+      # A new cli-rs manifest can re-pin OpenTUI; refresh the lock before
+      # client:native reads the pinned version from it.
+      - cargo metadata --format-version 1 > /dev/null
+
+  client:native:
+    desc: install the OpenTUI archive the client links (cache, sha256, --force to reinstall)
+    cmds:
+      - sh scripts/opentui-native.sh {{.CLI_ARGS}}
+
+  build:
+    desc: install OpenTUI, build both binaries
+    cmds:
+      - task: client:native
+      - cargo build --release
+      - '{{.CLIENT}} --version'
+
+  build:server:
+    desc: build only the server (no OpenTUI archive needed)
+    cmds:
+      - cargo build --release --no-default-features --bin opencode-rs
+
+  prod-build:
+    desc: release build tuned for this machine
+    env:
+      RUSTFLAGS: "-C target-cpu=native"
+    cmds:
+      - cargo build --release
+
+  prod:
+    desc: build and install the release binaries to /opt/bin
+    cmds:
+      - task: client:native
+      - task: prod-build
+      - install -m 0755 {{.SERVER}} /opt/bin/opencode-rs
+      - install -m 0755 {{.CLIENT}} /opt/bin/opencode
+
+  run:
+    desc: run the release server with logging
+    vars:
+      LOG_FILE: '{{.LOG_FILE | default "$HOME/.ox/ox.log"}}'
+      STDOUT_LOG: '{{.STDOUT_LOG | default "false"}}'
+      # Memory attribution: MallocStackLogging lets `heap`/`malloc_history`
+      # list live allocations by call stack. It slows the process and writes
+      # stack logs under /tmp; turn it off with `task run MALLOC_STACK=0`.
+      MALLOC_STACK: '{{.MALLOC_STACK | default "1"}}'
+    env:
+      RUST_LOG: '{{.RUST_LOG | default "info,turso_core::index_method::fts=debug"}}'
+      # Logs OX_RUNNER_STATS (runner sessions/baselines) every N ms; 0 disables.
+      OX_MEMORY_STATS_MS: '{{.OX_MEMORY_STATS_MS | default "60000"}}'
+    cmds:
+      # Build first, without stack logging, so rustc is not slowed down. The
+      # server needs no OpenTUI archive, so the client feature stays off.
+      - cargo build --release --no-default-features --bin opencode-rs
+      - '{{if eq .MALLOC_STACK "1"}}MallocStackLogging=1 {{end}}{{.SERVER}} serve {{if eq .STDOUT_LOG "true"}}--stdout{{else}}--no-stdout{{end}}{{if .LOG_FILE}} --log-file "{{.LOG_FILE}}"{{end}}'
+
+  clippy:
+    desc: run cargo fmt and clippy
+    cmds:
+      # The root package is the bin + façade; every crate lives in
+      # crates/, so --workspace is what checks them all.
+      - cargo fmt --all
+      - cargo clippy --workspace --all-targets
+
+  arch-lint:
+    desc: check architecture with the in-tree ox-archlint gate
+    cmds:
+      - ./tools/arch-lint.sh
+
+  tui:
+    desc: run the fx-style inline TUI (native local JSON-RPC)
+    # Extra args are forwarded: task tui -- --session <id> [--directory <dir>].
+    # With no args the TUI creates a new session in the current directory and
+    # attaches to (or starts) the local ox server automatically.
+    cmds:
+      - cargo run -p ox-tui --bin ox-tui -- {{.CLI_ARGS | default ""}}
