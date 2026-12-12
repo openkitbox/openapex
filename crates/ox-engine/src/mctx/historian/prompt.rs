@@ -63,7 +63,7 @@ const PREFIX_INPUT_STATEMENT: &str = "The conversation above is the segment to f
 /// request's head boundary, which may sit below `chunk.start_ordinal` because
 /// already-folded rows are part of the live conversation too), and citing one of
 /// those rows is a range validation rejects.
-const PREFIX_ORDINAL_INDEX_RULE: &str = "Each line above is one block of the conversation to fold, written `[first-last] role` with absolute raw message ordinals, and the blocks are listed in order. Earlier messages above may already be folded and are deliberately not listed: these ordinals are the only ones this fold covers, so a `<compartment start=\"FIRST\" end=\"LAST\">` must begin and end on ordinals these lines show, the compartments must follow one another in this order, and together they must cover every line with no gap and no overlap.";
+const PREFIX_ORDINAL_INDEX_RULE: &str = "Each line above is one block of the conversation to fold, written `[first-last] role` with absolute raw message ordinals, and the blocks are listed in order. Earlier messages above may already be folded and are deliberately not listed: these ordinals are the only ones this fold covers, so a `<compartment start=\"FIRST\" end=\"LAST\">` must begin and end on ordinals these lines show. FIRST and LAST must each be one single ordinal, never a first-last range: a compartment covering all of block [16087-16160] has start=\"16087\" and end=\"16160\", not start=\"16087-16160\". The compartments must follow one another in this order, and together they must cover every line with no gap and no overlap.";
 /// The output envelope the prefix shape's instruction restates. The system
 /// prompt's `## Output` section stays the authority for shape and detail; this
 /// only names the elements an answer must contain, so the tail ask cannot drift
@@ -816,4 +816,35 @@ pub fn build_historian_repair_prompt(
         previous_output,
     ]
     .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixed_instruction_forbids_range_valued_compartment_endpoints() {
+        let inputs = CompartmentPromptInputs {
+            seed_examples: "",
+            session_references: "",
+            project_memory: "",
+            user_profile: "",
+            input_source: "",
+            memory_enabled: false,
+            user_observations_requested: false,
+            extraction_free: false,
+        };
+        let instruction = build_prefixed_instruction(
+            &inputs,
+            &[ChunkBlock {
+                start_ordinal: 16087,
+                end_ordinal: 16160,
+                role: "user",
+            }],
+        );
+        assert!(
+            instruction.contains("FIRST and LAST must each be one single ordinal"),
+            "the prefix instruction must forbid copying a block range into start/end: {instruction}"
+        );
+    }
 }

@@ -1951,13 +1951,18 @@ fn compartment_close_follower_regex() -> Regex {
 
 fn attr_start_regex() -> Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"\bstart="(\d+)""#).expect("attr start regex"))
+    // A model sometimes copies the first block's whole `[N-M]` header into
+    // `start`. Normalize that unambiguous form to N; range validation still
+    // decides whether the resulting boundary is present and contiguous.
+    RE.get_or_init(|| Regex::new(r#"\bstart="(\d+)(?:-\d+)?""#).expect("attr start regex"))
         .clone()
 }
 
 fn attr_end_regex() -> Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"\bend="(\d+)""#).expect("attr end regex"))
+    // The matching form for `end`: a copied `[N-M]` block header normalizes to
+    // M, the final ordinal of the compartment's last block.
+    RE.get_or_init(|| Regex::new(r#"\bend="(?:\d+-)?(\d+)""#).expect("attr end regex"))
         .clone()
 }
 
@@ -2115,4 +2120,30 @@ fn checkpoint_fact_anchor_regex() -> Regex {
             .expect("checkpoint fact anchor regex")
     })
     .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_model_copied_block_ranges_as_compartment_endpoints() {
+        let text = r#"<output>
+<compartments>
+<compartment start="16087-16160" end="16655-16662" title="first"><p1>one</p1></compartment>
+<compartment start="16663-16666" end="17219-18058" title="second"><p1>two</p1></compartment>
+</compartments>
+</output>"#;
+        let parsed = parse_compartment_output(text).expect("range-valued endpoints should parse");
+        let ranges: Vec<(i64, i64)> = parsed
+            .compartments
+            .iter()
+            .map(|compartment| (compartment.start_message, compartment.end_message))
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![(16087, 16662), (16663, 18058)],
+            "start uses the first block's first ordinal; end uses the last block's last ordinal"
+        );
+    }
 }
