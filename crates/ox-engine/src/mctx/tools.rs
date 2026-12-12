@@ -31,8 +31,9 @@ use ox_tools::{object_param, ok_text};
 use super::tagger::{DropState, QueueOutcome, Recovered, queue_drop_outcome, recover};
 
 /// The maximum number of tag numbers one range — or the whole drop list —
-/// may expand to; mirrors the reference `parseRangeString` cap.
-const MAX_RANGE_ELEMENTS: u64 = 1000;
+/// may expand to. The reference uses 1000; ox allows larger batches because
+/// a single cleanup pass legitimately covers more than 1000 transcript tags.
+const MAX_RANGE_ELEMENTS: u64 = 5000;
 
 /// The reason recorded on every drop row. `ctx_reduce` no longer takes a
 /// model-supplied reason (the reference drops it from the interface too);
