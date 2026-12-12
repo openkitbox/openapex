@@ -587,18 +587,15 @@ pub async fn compose_with_service_password(
     service_password: Option<String>,
 ) -> Result<(AppState, Router)> {
     let mut tools = runner::ToolRegistry::with_builtins();
-    // The todowrite tool needs the DB (it resets the todo reminder budget and
-    // the reminder scans the transcript), so it joins here at the composition
-    // root rather than in `with_builtins`.
     // Tests that inject their own registry keep a deterministic toolset.
-    // `subagent` joins the same way below: it needs the runner, which only
+    // `subagent` joins at the composition root: it needs the runner, which only
     // exists after `build_state_on`, so `run` registers it through the
     // runner's handle slot and the registry here.
     let db = Db::open(&config.db_path).await?;
     let mut config = config;
     apply_credentials(&db, &mut config).await?;
     let bus = EventBus::new(db.clone());
-    tools.register_todowrite(db.clone());
+    tools.register_todowrite();
     tools.register_subagent(
         db.clone(),
         bus.clone(),

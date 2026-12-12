@@ -55,7 +55,6 @@ use serde_json::{Value, json};
 
 pub use crate::contract::Attachment;
 use crate::contract::{Tool, ToolOutput, ToolRegistry};
-use ox_db::Db;
 
 /// The eight built-in tools, registered under their upstream names.
 impl ToolRegistry {
@@ -93,14 +92,12 @@ impl ToolRegistry {
 
 /// The `todowrite` tool, registered ON TOP of `with_builtins` at app-wiring time.
 impl ToolRegistry {
-    /// Register the session todowrite tool. Separate from
-    /// [`ToolRegistry::with_builtins`] because it holds a [`Db`] handle (the
-    /// reminder budget reset and the reminder's transcript scan), which only
-    /// exists once the database is open. Always advertised: upstream gates it
-    /// behind `experimental.todo`, a config surface ox does not have.
-    pub fn register_todowrite(&mut self, db: Db) {
+    /// Register the stateless session todowrite tool. The model owns the list;
+    /// the tool only validates and echoes it. Always advertised: upstream gates
+    /// it behind `experimental.todo`, a config surface ox does not have.
+    pub fn register_todowrite(&mut self) {
         self.register_all(vec![
-            Arc::new(crate::todowrite::TodoWriteTool::new(db)) as Arc<dyn Tool>
+            Arc::new(crate::todowrite::TodoWriteTool) as Arc<dyn Tool>
         ]);
     }
 }
