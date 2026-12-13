@@ -476,7 +476,8 @@ impl Jobs {
     }
 
     /// Settle the current generation, used by completion sinks that only carry
-    /// the job id across the asynchronous process boundary.
+    /// the job id across the asynchronous process boundary, and by a settled
+    /// subagent round reclaiming the shells it silenced.
     pub fn complete_current(&self, id: &str, status: JobStatus, error: Option<&str>) {
         let generation = self
             .lock()

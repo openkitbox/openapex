@@ -638,18 +638,22 @@ impl ShellSession {
     }
 
     /// Never deliver a completion for this run: an `Armed` or `Held` gate
-    /// becomes `Quiet`. Used before stopping the shells of a session that is
-    /// being deleted, or every shell when ox exits, whose completion would
-    /// otherwise wake a turn. A later `hand_back` reports `Settled`; only a
-    /// cancelled turn can reach it, and that turn stops the run itself.
-    fn silence(&self) {
+    /// becomes `Quiet`, and the answer is whether this call made that change.
+    /// Used before stopping the shells of a session that is being deleted or a
+    /// subagent round that ended, or every shell when ox exits, whose
+    /// completion would otherwise wake a turn. A later `hand_back` reports
+    /// `Settled`; only a cancelled turn can reach it, and that turn stops the
+    /// run itself.
+    fn silence(&self) -> bool {
         let mut gate = self
             .gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(*gate, Gate::Armed | Gate::Held) {
             *gate = Gate::Quiet;
+            return true;
         }
+        false
     }
 
     /// Whether the completion gate still owes durable notification.
@@ -1150,13 +1154,24 @@ impl ShellSessions {
     /// Stop every session owned by one of `session_ids`, then remove them
     /// (each removal announces `deleted`). Used when a session tree is
     /// deleted, as upstream `Session.remove` → `jobs.cancelSession` →
-    /// `shell.remove`.
+    /// `shell.remove`, and when a subagent round that owns background runs
+    /// ends.
     /// Their completions are silenced first: the owner still exists while
     /// they settle, and a delivered completion would wake a turn on a session
-    /// that is being deleted.
+    /// that is being deleted, or on a round that already ended.
+    ///
+    /// Answers the ids of the runs it actually silenced, in the table's
+    /// iteration order (unspecified: the table is a `HashMap`). A silenced run
+    /// never reaches the completion sink, so the caller owns settling its
+    /// durable job row; a run that was already delivering is not silenced and
+    /// settles through its own sink. A run whose exit had not been observed
+    /// when it is silenced is settled as cancelled by the caller even if the
+    /// process had already finished: the round ended before its completion
+    /// could be delivered.
     /// The stops run concurrently, so the whole call is bounded by one
     /// [`STOP_GRACE`] rather than growing with the number of shells.
-    pub async fn stop_owned(&self, session_ids: &[String]) {
+    #[must_use]
+    pub async fn stop_owned(&self, session_ids: &[String]) -> Vec<String> {
         let owned: Vec<Arc<ShellSession>> = self
             .sessions
             .lock()
@@ -1170,13 +1185,17 @@ impl ShellSessions {
             })
             .cloned()
             .collect();
+        let mut silenced: Vec<String> = Vec::new();
         for session in &owned {
-            session.silence();
+            if session.silence() {
+                silenced.push(session.id.clone());
+            }
         }
         stop_concurrently(&owned).await;
         for session in &owned {
             self.remove(&session.id);
         }
+        silenced
     }
 
     /// Stop every session that may still have processes: the running ones
@@ -1187,6 +1206,8 @@ impl ShellSessions {
     /// paid for and cut off. Sessions stay in the table. The stops run
     /// concurrently, so the whole call is bounded by one [`STOP_GRACE`].
     /// Close process admission and silence only notifications not yet started.
+    /// Silencing here does not settle job rows: shutdown is not a round
+    /// boundary (pre-existing gap, tracked separately).
     pub fn close(&self) {
         let mut closed = self.closed.lock().unwrap_or_else(|p| p.into_inner());
         *closed = true;

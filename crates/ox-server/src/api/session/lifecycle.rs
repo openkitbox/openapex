@@ -426,7 +426,9 @@ pub(crate) async fn delete_session_tree(app: &crate::api::AppState, root: &str) 
         let _ = app.runner.interrupt(target);
     }
     let shells = Arc::clone(&app.services().tools.shells);
-    shells.stop_owned(&order).await;
+    // A deleted tree does not settle the job rows of the runs it silenced; that
+    // existing orphan-row defect is out of scope here.
+    let _ = shells.stop_owned(&order).await;
     for target in &order {
         shells.clear_environment(target);
     }

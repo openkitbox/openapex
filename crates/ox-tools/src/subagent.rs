@@ -116,8 +116,11 @@ const MAX_DEPTH_WALK: usize = 32;
 /// performed (oh-my-pi: "workers don't verify"), no polling or sleeping
 /// while blocked (dimcode/opencode subagent discipline), and stay inside the
 /// assigned task's files (twelve-repo convergence line; surveys under
-/// `.ox/reference/agents/surveys/`).
-const SPAWN_PREFIX: &str = "You are a subagent spawned by another session.\nDo not call the question tool; the user cannot see forms from a subagent.\nYour final message is the only thing the parent session receives; make it self-contained.\nBegin the final message with the outcome, then the evidence for it, then open questions or caveats.\nReport only verification you actually performed; state explicitly what you did not verify.\nDo not poll or sleep; when blocked on a background task, say so in the final message and end the turn.\nWork only within the assigned task; do not modify files outside it.\n";
+/// `.ox/reference/agents/surveys/`). The closing sentence states the
+/// round-scoped background-command contract (the shell tool's wake-up notice
+/// does not reach a subagent, and a settled child's shells are reclaimed), so
+/// a long command belongs in the foreground.
+const SPAWN_PREFIX: &str = "You are a subagent spawned by another session.\nDo not call the question tool; the user cannot see forms from a subagent.\nYour final message is the only thing the parent session receives; make it self-contained.\nBegin the final message with the outcome, then the evidence for it, then open questions or caveats.\nReport only verification you actually performed; state explicitly what you did not verify.\nDo not poll or sleep; when blocked on a background task, say so in the final message and end the turn.\nWork only within the assigned task; do not modify files outside it.\nBackground commands are stopped when your round ends; run long commands in the foreground. The shell tool's automatic wake-up notice does not apply to subagents.\n";
 
 /// The engine capabilities a child session needs. Implemented by the
 /// runner; the tool only ever sees this trait, which is what breaks the
@@ -139,6 +142,17 @@ pub trait SubagentSpawner: Send + Sync {
     fn wait_idle<'a>(&'a self, session_id: &'a str) -> WaitIdle<'a>;
     /// Cancel the session's busy period.
     fn interrupt(&self, session_id: &str) -> bool;
+    /// Stop the background shells the session owns, so nothing it started
+    /// outlives the round that started it. The subagent module calls it for a
+    /// settled child when no new round is active, and unconditionally after
+    /// interrupting a cancelled or closing round.
+    ///
+    /// This call settles only the job rows of the runs its stop silenced. A
+    /// shell whose job row is registered by a hand-off still in flight when
+    /// the stop returns is therefore not settled here and stays a `Running`
+    /// row; session deletion and shutdown share that pre-existing orphan-row
+    /// gap, which is tracked separately.
+    fn reclaim<'a>(&'a self, session_id: &'a str) -> Reclaim<'a>;
     /// The rows a settled child is judged by: its newest idle row and its
     /// newest [`is_final_reply`] assistant row, each optional. Never the
     /// whole transcript: several children settling together must not hold
@@ -150,6 +164,9 @@ pub trait SubagentSpawner: Send + Sync {
 
 /// The boxed future [`SubagentSpawner::wait_idle`] answers with.
 pub type WaitIdle<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+
+/// The boxed future [`SubagentSpawner::reclaim`] answers with.
+pub type Reclaim<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
 
 /// The boxed future [`SubagentSpawner::settled_tail`] answers with.
 pub type SettledTail<'a> = std::pin::Pin<
@@ -376,6 +393,9 @@ impl SubagentHandle {
     /// nesting depth is deliberately not applied here: a child session's own
     /// stop must be reviewable. Slot and execution admission still bound
     /// concurrency, and the harness gate excludes reviewer sessions themselves.
+    /// The child's background shells are reclaimed when its round ends: on the
+    /// settled path when no new round is already active for the child, and
+    /// unconditionally after a cancellation or a runner close.
     pub async fn run_child(
         &self,
         parent_session_id: &str,
@@ -430,18 +450,39 @@ impl SubagentHandle {
             () = spawner.wait_idle(&child_id) => {}
             () = cancellation.cancelled() => {
                 spawner.interrupt(&child_id);
+                // The round is over however the child got there, so nothing it
+                // started outlives it; a cancelled round has no successor to
+                // hand the shells to.
+                spawner.reclaim(&child_id).await;
                 return Err(format!("Child session {child_id} interrupted by cancellation"));
             }
             () = stop.cancelled() => {
                 spawner.interrupt(&child_id);
+                spawner.reclaim(&child_id).await;
                 return Err(format!("Subagent runner is closing; child {child_id} interrupted"));
             }
         }
+        // A cancellation that lands after the settle check terminates the
+        // round, so it reclaims there without the activity guard below: a
+        // cancelled round has no successor to hand its shells to. This is a
+        // deliberate assumption rather than a certainty — a successor round
+        // that began in the same instant loses the shells it started, and that
+        // is accepted, because the alternative is leaving this round's shells
+        // running. Reclaiming once here also keeps the guarded path below from
+        // reclaiming a second time.
         if cancellation.is_cancelled() {
             spawner.interrupt(&child_id);
+            spawner.reclaim(&child_id).await;
             return Err(format!(
                 "Child session {child_id} interrupted by cancellation"
             ));
+        }
+        // Guarded like the completion watcher: a round already queued for this
+        // child owns whatever shell it starts, so only a settled child is
+        // reclaimed. It runs before the transcript read, so the report cannot
+        // describe a round whose background work is still alive.
+        if !spawner.is_active(&child_id) {
+            spawner.reclaim(&child_id).await;
         }
         let tail = spawner
             .settled_tail(&child_id)
@@ -501,7 +542,7 @@ impl Tool for SubagentTool {
         &self,
         ctx: ToolContext,
         input: Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = ToolOutput> + Send + '_>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolOutput> + Send + '_>> {
         Box::pin(async move { run(self, &ctx, &input).await })
     }
 }
@@ -1080,6 +1121,16 @@ enum WatcherStart {
 /// parent as a synthetic message — which also wakes the parent for a new turn
 /// (or steers it if it is already busy; `Runner::dispatch` coalesces).
 ///
+/// A settled child's background shells are stopped first, unless a new round
+/// for that child is already active (it owns those shells then). Reclaim runs
+/// before delivery, so the parent cannot have based a follow-up on this round
+/// yet.
+///
+/// Two residual limits are deliberate. A round woken by a shell completion or
+/// a steer has no watcher, so it is only reclaimed at the next watcher-visible
+/// settle. A shell started in the instant between the activity guard and
+/// `stop_owned` is stopped with the round.
+///
 /// Detached on purpose: the parent's turn is over, the child keeps working.
 /// Nothing here is persisted, so a restart loses a notification that was still
 /// in flight; [`SubagentHandle::backfill_completions`] replays exactly those at
@@ -1169,6 +1220,13 @@ fn spawn_completion_watcher(
             // Park on the runner's settle notification — the DB is not
             // touched until the child has settled.
             spawner.wait_idle(&child_id).await;
+            // A new round already active for this child (a follow-up prompt or
+            // a steer landed while it settled) owns the shells it started, so
+            // only a settled child is reclaimed. Reclaim precedes delivery so
+            // the parent cannot have based a follow-up on this round.
+            if !spawner.is_active(&child_id) {
+                spawner.reclaim(&child_id).await;
+            }
             let Ok(tail) = spawner.settled_tail(&child_id).await else {
                 tracing::warn!(child = %child_id, "subagent finished but its transcript is unreadable; dropping notification");
                 handle.jobs.complete(
@@ -2110,6 +2168,7 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -2129,8 +2188,10 @@ mod tests {
         admit: bool,
         never_idles: bool,
         cancel_on_idle: Option<CancellationToken>,
+        active: AtomicBool,
         dispatches: AtomicUsize,
         interrupts: AtomicUsize,
+        reclaims: AtomicUsize,
         tail: Vec<Message>,
     }
 
@@ -2140,8 +2201,10 @@ mod tests {
                 admit,
                 never_idles: false,
                 cancel_on_idle: None,
+                active: AtomicBool::new(false),
                 dispatches: AtomicUsize::new(0),
                 interrupts: AtomicUsize::new(0),
+                reclaims: AtomicUsize::new(0),
                 tail,
             })
         }
@@ -2151,10 +2214,18 @@ mod tests {
                 admit,
                 never_idles: true,
                 cancel_on_idle: Some(cancel_on_idle),
+                active: AtomicBool::new(false),
                 dispatches: AtomicUsize::new(0),
                 interrupts: AtomicUsize::new(0),
+                reclaims: AtomicUsize::new(0),
                 tail: settled_review("APPROVED"),
             })
+        }
+
+        /// Make the stub report a new round for every session, the way a
+        /// follow-up prompt or a steer landing while the child settles does.
+        fn set_active(&self, active: bool) {
+            self.active.store(active, Ordering::Relaxed);
         }
     }
 
@@ -2181,7 +2252,7 @@ mod tests {
         }
 
         fn is_active(&self, _session_id: &str) -> bool {
-            false
+            self.active.load(Ordering::Relaxed)
         }
 
         fn wait_idle<'a>(&'a self, _session_id: &'a str) -> WaitIdle<'a> {
@@ -2198,6 +2269,12 @@ mod tests {
         fn interrupt(&self, _session_id: &str) -> bool {
             self.interrupts.fetch_add(1, Ordering::Relaxed);
             false
+        }
+
+        fn reclaim<'a>(&'a self, _session_id: &'a str) -> Reclaim<'a> {
+            Box::pin(async move {
+                self.reclaims.fetch_add(1, Ordering::Relaxed);
+            })
         }
 
         fn settled_tail<'a>(&'a self, _session_id: &'a str) -> SettledTail<'a> {
@@ -2416,6 +2493,11 @@ mod tests {
 
         assert_eq!(text, verdict);
         assert_eq!(spawner.dispatches.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            spawner.reclaims.load(Ordering::Relaxed),
+            1,
+            "a settled child's background work is reclaimed exactly once"
+        );
         assert_eq!(child_count(&db, "ses_root").await, 1);
         let mut saw_prompt = false;
         while let Ok(event) = events.try_recv() {
@@ -2439,6 +2521,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_child_skips_reclaim_while_a_new_round_is_active() {
+        let db = ox_db::Db::open_in_memory().await.expect("in-memory db");
+        let bus = EventBus::new(db.clone());
+        seed_session(&bus, "ses_root", None).await;
+        let handle = SubagentHandle::new(db.clone(), bus, 1, Arc::new(Jobs::default()));
+        let verdict = "APPROVED\nPASS: criterion one";
+        let spawner = StubSpawner::new(true, settled_review(verdict));
+        spawner.set_active(true);
+        let attached: Arc<dyn SubagentSpawner> = spawner.clone();
+        handle.attach(attached);
+
+        let text = handle
+            .run_child(
+                "ses_root",
+                review_agent(),
+                "review",
+                "brief",
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("a settled review is still returned");
+
+        assert_eq!(text, verdict);
+        assert_eq!(
+            spawner.reclaims.load(Ordering::Relaxed),
+            0,
+            "a new round owns the shells it started, so the settle reclaim must not stop them"
+        );
+    }
+
+    #[tokio::test]
     async fn run_child_interrupts_the_child_on_cancellation() {
         let db = ox_db::Db::open_in_memory().await.expect("in-memory db");
         let bus = EventBus::new(db.clone());
@@ -2456,6 +2569,60 @@ mod tests {
 
         assert!(error.contains("cancellation"), "{error}");
         assert_eq!(spawner.interrupts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            spawner.reclaims.load(Ordering::Relaxed),
+            1,
+            "a cancelled round reclaims its background work unconditionally"
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_watcher_reclaims_the_childs_background_work() {
+        let db = ox_db::Db::open_in_memory().await.expect("in-memory db");
+        let bus = EventBus::new(db.clone());
+        seed_session(&bus, "ses_root", None).await;
+        seed_session(&bus, "ses_child", Some("ses_root")).await;
+        let mut events = bus.subscribe();
+        let jobs = Arc::new(Jobs::default());
+        let generation =
+            jobs.register_running("ses_child", "ses_child", "subagent", "review", None);
+        let handle = Arc::new(SubagentHandle::new(db.clone(), bus, 1, Arc::clone(&jobs)));
+        let spawner = StubSpawner::new(true, settled_review("APPROVED"));
+        let attached: Arc<dyn SubagentSpawner> = spawner.clone();
+        handle.attach(attached);
+
+        spawn_completion_watcher(
+            Arc::clone(&handle),
+            "ses_root".to_owned(),
+            "ses_child".to_owned(),
+            "review".to_owned(),
+            WatcherStart::Running(None),
+            generation,
+        );
+
+        // Bounded wait on the bus, not polling: the notice the parent reads is
+        // the last thing the watcher does, so seeing it proves reclaim already
+        // ran.
+        let noticed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let Ok(event) = events.recv().await else {
+                    return false;
+                };
+                if let SessionEventData::InboxEnqueued { session_id, .. } = event.parse_typed().data
+                    && session_id == "ses_root"
+                {
+                    return true;
+                }
+            }
+        })
+        .await
+        .expect("the parent is told the child settled");
+        assert!(noticed, "the completion reached the parent's inbox");
+        assert_eq!(
+            spawner.reclaims.load(Ordering::Relaxed),
+            1,
+            "the watcher reclaims a settled child before it delivers"
+        );
     }
 
     fn exhausted_tail(text: &str) -> Vec<Message> {

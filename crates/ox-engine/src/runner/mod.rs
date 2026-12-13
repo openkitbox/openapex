@@ -1406,6 +1406,16 @@ impl ox_tools::subagent::SubagentSpawner for WeakRunner {
         self.runner()
             .is_ok_and(|runner| runner.interrupt(session_id))
     }
+    /// Reclaim through the live runner. After shutdown there is nothing to
+    /// reclaim per round: the shell domain's own shutdown stops every group.
+    fn reclaim<'a>(&'a self, session_id: &'a str) -> ox_tools::subagent::Reclaim<'a> {
+        Box::pin(async move {
+            let Ok(runner) = self.runner() else {
+                return;
+            };
+            <Runner as ox_tools::subagent::SubagentSpawner>::reclaim(&runner, session_id).await;
+        })
+    }
     /// Block until the child is no longer active. Capture its handle before
     /// returning the future so a later forget cannot turn an active wait idle.
     fn wait_idle<'a>(&'a self, session_id: &'a str) -> ox_tools::subagent::WaitIdle<'a> {
@@ -1487,6 +1497,30 @@ impl ox_tools::subagent::SubagentSpawner for Runner {
 
     fn interrupt(&self, session_id: &str) -> bool {
         Runner::interrupt(self, session_id)
+    }
+
+    /// Stop the child's background shells, then settle the job rows of the runs
+    /// that were silenced: their completion sink never runs, so nobody else
+    /// would settle them. A run already delivering settles through its own
+    /// sink and is not in `silenced`. A run whose exit had not been observed
+    /// when it was silenced is settled as cancelled here even if the process
+    /// had already finished.
+    fn reclaim<'a>(&'a self, session_id: &'a str) -> ox_tools::subagent::Reclaim<'a> {
+        Box::pin(async move {
+            let services = self.inner.live.current();
+            let silenced = services
+                .tools
+                .shells
+                .stop_owned(&[session_id.to_owned()])
+                .await;
+            for id in &silenced {
+                services.tools.jobs.complete_current(
+                    id,
+                    ox_tools::jobs::JobStatus::Cancelled,
+                    Some("stopped with the subagent round"),
+                );
+            }
+        })
     }
 
     fn settled_tail<'a>(&'a self, session_id: &'a str) -> ox_tools::subagent::SettledTail<'a> {
