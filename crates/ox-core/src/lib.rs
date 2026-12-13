@@ -6,6 +6,7 @@
 //! LLM-endpoint (`ox-llm`) crates — everything engine-shaped (runner, tools,
 //! mctx) sits above it.
 
+pub mod checkpoint_window;
 pub mod config;
 pub mod copied_tags;
 pub mod credential;

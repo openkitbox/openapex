@@ -12,6 +12,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use crate::checkpoint_window::CheckpointWindow;
 use crate::projector::{PostCommit, project};
 use ox_db::Db;
 use ox_schema::event::{DurableEnvelope, EventEnvelope, SessionEventData};
@@ -394,13 +395,23 @@ impl EventBus {
             .map(|_| ())
     }
 
-    /// Publish an idle checkpoint only if history has not changed since its
-    /// input was read and no blocking compaction owns a running row. The guard,
-    /// projection and event append share the existing write transaction.
+    /// Publish an idle checkpoint only if the rows it stands in for are still
+    /// the rows it read. `window` names them — up to two adjacent intervals,
+    /// each fingerprinted by the read that produced it — and its end is the
+    /// last row the fold read (summarized, or carried verbatim in `recent`).
+    ///
+    /// Three conditions fail closed. A rewrite or deletion inside the window:
+    /// the checkpoint would summarize history that no longer exists. A row
+    /// past the window's end: it would be in neither the summary nor `recent`,
+    /// and requests render from the checkpoint row onward, so it would vanish
+    /// from the conversation. Intervals that are not adjacent: a gap would hide
+    /// rows nothing verified. A missing session or a running compaction row
+    /// discards as well. The guard, projection and event append share the
+    /// existing write transaction.
     pub async fn publish_quiet_checkpoint(
         &self,
         data: SessionEventData,
-        history_version: i64,
+        window: &CheckpointWindow,
     ) -> Result<bool> {
         if !matches!(
             &data,
@@ -415,8 +426,7 @@ impl EventBus {
                 "quiet checkpoint requires an idle compaction without usage"
             ));
         }
-        self.publish_durable(data, false, None, Some(history_version))
-            .await
+        self.publish_durable(data, false, None, Some(window)).await
     }
 
     /// Shared publish path. `fanout == false` suppresses only the post-commit
@@ -429,7 +439,7 @@ impl EventBus {
         data: SessionEventData,
         fanout: bool,
         event_id: Option<String>,
-        checkpoint_version: Option<i64>,
+        checkpoint_window: Option<&CheckpointWindow>,
     ) -> Result<bool> {
         let kind = data.kind().to_string();
         let created = now_millis();
@@ -470,26 +480,29 @@ impl EventBus {
         // model it feeds must not be able to disagree.
         let tx = self.db.begin().await?;
 
-        if let Some(expected) = checkpoint_version {
-            let unchanged = {
-                let mut rows = tx.query(
-                    "SELECT COALESCE((SELECT seq FROM event_sequence WHERE aggregate_id = ?1), -1) = ?2
-                       AND EXISTS (SELECT 1 FROM session_v2 WHERE id = ?1)
+        if let Some(window) = checkpoint_window {
+            let session_offers_publish = {
+                let mut rows = tx
+                    .query(
+                        "SELECT EXISTS (SELECT 1 FROM session_v2 WHERE id = ?1)
                        AND NOT EXISTS (SELECT 1 FROM session_message
                          WHERE session_id = ?1 AND type = 'compaction'
                            AND json_extract(data, '$.status') = 'running')",
-                    (aggregate_id.as_str(), expected),
-                ).await?;
+                        [aggregate_id.as_str()],
+                    )
+                    .await?;
                 rows.next()
                     .await?
                     .context("checkpoint guard returned no row")?
                     .get::<i64>(0)?
                     != 0
             };
-            if !unchanged {
+            let summarized_rows_unchanged =
+                session_offers_publish && window.matches(&tx, &aggregate_id).await?;
+            if !summarized_rows_unchanged {
                 tx.rollback()
                     .await
-                    .context("discard stale quiet checkpoint")?;
+                    .context("discard quiet checkpoint whose summarized rows changed")?;
                 return Ok(false);
             }
         }

@@ -31,6 +31,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use ox_context::budget::Budget;
+use ox_core::checkpoint_window::CheckpointWindow;
 use ox_db::Db;
 use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest, UserContent, UserPart};
 use ox_schema::event::SessionEventData;
@@ -1170,24 +1171,6 @@ async fn latest_seq(db: &Db, session_id: &str) -> Result<i64> {
     Ok(row.get::<i64>(0)?)
 }
 
-/// Capture the authoritative event watermark before reading checkpoint input.
-/// Any durable change after this read invalidates the quiet publication, even
-/// if it updates an existing row rather than appending a new message.
-async fn history_version(db: &Db, session_id: &str) -> Result<i64> {
-    let conn = db.acquire().await?;
-    let mut rows = conn
-        .query(
-            "SELECT COALESCE((SELECT seq FROM event_sequence WHERE aggregate_id = ?1), -1)",
-            [session_id],
-        )
-        .await?;
-    Ok(rows
-        .next()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no history watermark"))?
-        .get(0)?)
-}
-
 /// The ordinal of the newest settled checkpoint — the row a later compaction
 /// resumes from — or the negative sentinel when none exists.
 async fn last_checkpoint_seq(db: &Db, session_id: &str) -> Result<i64> {
@@ -1525,8 +1508,8 @@ pub(crate) fn spawn_background_fold(ctx: &DrainCtx) {
 
 /// Land a quiet checkpoint after a failed blocking compaction. The fold is
 /// detached and single-flight for the same reason as the pressure path; the
-/// caller's failed row is already settled, so the fold's version guard sees
-/// the post-failure watermark.
+/// caller's failed row is already settled before the fold reads its input, so
+/// it falls inside the window rather than landing past it.
 fn spawn_recovery_fold(ctx: &DrainCtx) {
     spawn_background_fold_for(ctx, FoldTrigger::Recovery);
 }
@@ -1719,12 +1702,11 @@ impl Drop for FoldGuard<'_> {
 /// rides `recent` — or the template summarization; settle the row. All
 /// silently (plan D4): no `started`, no deltas, no compaction failure row —
 /// failures reach the user only as synthetic notices; the checkpoint lands
-/// through [`settle_quiet_outcome`] as a quiet `idle` row.
+/// through [`settle_quiet_summary`] as a quiet `idle` row.
 /// A crash mid-fold loses only the fold itself — the next trigger re-runs
 /// the gate (plan D8).
 async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Option<FoldStats>> {
     let started_at = std::time::Instant::now();
-    let version = history_version(&ctx.db, &ctx.session_id).await?;
     let (_, session_model) =
         resolve_selection(&ctx.db, &ctx.session_id, &ctx.config, &ctx.model_catalog)
             .await
@@ -1812,52 +1794,40 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
     .await?;
     match plan {
         CheckpointPlan::Head { summary, floor } => {
-            // D7: this is the SECOND tail read past the floor (the first was
-            // the gate's fit check in `select_checkpoint_source`) — semantic,
-            // not waste: `recent` must carry the tail as of the publish, so
-            // rows that landed since the gate read stay covered. The baseline
-            // saw none of the tail, so the checkpoint must carry every row
-            // past the floor verbatim.
-            let tail = super::step::rows_after_with_seq(&ctx.db, &ctx.session_id, floor).await?;
+            // D7: this read is the tail `recent` carries, so it is also the
+            // window's end — and it fingerprints those rows as it reads them,
+            // so nothing can rewrite them between the read and the guard. A row
+            // that lands after it is refused by the publication guard instead
+            // of being dropped: later requests render from the checkpoint row
+            // onward, so a row between this read and the commit would be in
+            // neither the summary nor `recent`. The baseline saw none of the
+            // tail, so the checkpoint must carry every row past the floor
+            // verbatim.
+            let (window, tail) =
+                CheckpointWindow::read_to_end(&ctx.db, &ctx.session_id, floor).await?;
             if let Some(recent) = head_recent(&tail, &count_tokens) {
                 let stats = FoldStats {
                     source: FoldSource::Head,
                     rows_before: floor.saturating_sub(checkpoint),
                     duration_ms: started_at.elapsed().as_millis(),
                 };
-                let settled =
-                    settle_quiet_outcome(ctx, model, Ok(summary), recent, version).await?;
+                let settled = settle_quiet_summary(ctx, model, summary, recent, &window).await?;
                 return Ok(settled.then_some(stats));
             }
             // Mid-fold growth busted the budget between the gate read and
-            // this one: summarize instead of dropping rows (plan D6/D7).
+            // this one: summarize instead of dropping rows (plan D6/D7). The
+            // tail is the template's input too, so release it before the
+            // completion runs rather than hold it across the await.
+            drop(tail);
             tracing::info!(
                 session = %ctx.session_id,
                 floor,
                 "background fold tail outgrew the recent budget mid-fold; template fallback"
             );
-            template_fold(
-                ctx,
-                &model,
-                latest,
-                checkpoint,
-                started_at,
-                &count_tokens,
-                version,
-            )
-            .await
+            template_fold(ctx, &model, latest, checkpoint, started_at, &count_tokens).await
         }
         CheckpointPlan::Template => {
-            template_fold(
-                ctx,
-                &model,
-                latest,
-                checkpoint,
-                started_at,
-                &count_tokens,
-                version,
-            )
-            .await
+            template_fold(ctx, &model, latest, checkpoint, started_at, &count_tokens).await
         }
     }
 }
@@ -1965,79 +1935,18 @@ async fn template_fold(
     checkpoint: i64,
     started_at: std::time::Instant,
     count_tokens: &(impl Fn(&str) -> usize + Sync),
-    version: i64,
 ) -> Result<Option<FoldStats>> {
-    // Cover the summary input as well as the final tail read: a concurrent
-    // blocking checkpoint or edit must not become an unseen summary baseline.
-    // D4: snapshot. The summary describes only rows that existed now; rows
+    // `checkpoint - 1` keeps the previous checkpoint row itself in the input
+    // (`checkpoint` is the negative sentinel when the session has none, and
+    // the subtraction stays exact for any real ordinal); `snapshot` ends it,
+    // because D4 says the summary describes only rows that existed now — rows
     // that land while it streams are carried verbatim in `recent` (I5).
-    // Loaded raw with seqs: the hierarchical summarizer chunks over the raw
-    // rows (its budget walk reads the same text the request will render) and
-    // decodes per chunk. `checkpoint` is the negative sentinel when the
-    // session has none, and the subtraction stays exact for any real ordinal.
-    let rows: Vec<(i64, serde_json::Value)> =
-        super::step::rows_after_with_seq(&ctx.db, &ctx.session_id, checkpoint - 1)
-            .await?
-            .into_iter()
-            .filter(|(seq, _)| *seq <= snapshot)
-            .collect();
+    let (summarized, rows) =
+        CheckpointWindow::read(&ctx.db, &ctx.session_id, checkpoint - 1, snapshot).await?;
     let run = summarize_hierarchical(ctx, model, &rows, count_tokens).await;
-    let stats = FoldStats {
-        source: FoldSource::Template,
-        rows_before: snapshot.saturating_sub(checkpoint),
-        duration_ms: started_at.elapsed().as_millis(),
-    };
-    let recent = if run.is_ok() {
-        let tail = super::step::rows_after_with_seq(&ctx.db, &ctx.session_id, snapshot).await?;
-        let Some(recent) = head_recent(&tail, count_tokens) else {
-            tracing::info!(session = %ctx.session_id, "background fold discarded: unseen tail exceeds recent budget");
-            return Ok(None);
-        };
-        recent
-    } else {
-        String::new()
-    };
-    let settled = settle_quiet_outcome(ctx, model.clone(), run, recent, version).await?;
-    Ok(settled.then_some(stats))
-}
-
-/// The quiet settlement of one background fold (plan D4): unlike
-/// [`publish_outcome`] there is no failed event — the summary either lands
-/// as a quiet `idle` checkpoint row or the whole result is discarded.
-/// Coalescing comes first: a running compaction row means a blocking
-/// compaction owns the session's compaction state, so the result is dropped
-/// wholesale. The event bus checks both ownership and the captured history
-/// watermark in the event/projection transaction; a changed history is discarded.
-/// Returns whether a checkpoint row landed.
-async fn settle_quiet_outcome(
-    ctx: &DrainCtx,
-    model: ModelRef,
-    run: std::result::Result<String, SessionError>,
-    recent: String,
-    version: i64,
-) -> Result<bool> {
-    match run {
-        Ok(summary) => {
-            let previous = previous_summary(ctx).await?;
-            let summary = carry_forward_sections(&summary, &previous);
-            ctx.bus
-                .publish_quiet_checkpoint(
-                    SessionEventData::CompactionEnded {
-                        session_id: ctx.session_id.clone(),
-                        reason: CompactionReason::Idle,
-                        model: Some(model),
-                        provider_state: Some(responses_compaction_marker()),
-                        provider_context: None,
-                        text: summary,
-                        recent,
-                        cost: None,
-                        tokens: None,
-                    },
-                    version,
-                )
-                .await
-                .map_err(|error| anyhow::anyhow!(error.to_string()))
-        }
+    drop(rows);
+    let summary = match run {
+        Ok(summary) => summary,
         Err(error) => {
             // Silent by design (plan D4): no `compaction.failed` event — the
             // log line is the failure's only trace.
@@ -2046,9 +1955,94 @@ async fn settle_quiet_outcome(
                 error = %error.message,
                 "background fold summary failed"
             );
-            Ok(false)
+            return Ok(None);
+        }
+    };
+    // The tail read fingerprints its own rows, so joining it to the summary
+    // input's interval gives one window ending at the last row this fold read:
+    // `recent` carries the tail verbatim, and the guard refuses a publish if
+    // anything lands past that end — such a row would be in neither the summary
+    // nor `recent`.
+    let (carried, tail) = CheckpointWindow::read_to_end(&ctx.db, &ctx.session_id, snapshot).await?;
+    let Some(recent) = head_recent(&tail, count_tokens) else {
+        tracing::info!(session = %ctx.session_id, "background fold discarded: unseen tail exceeds recent budget");
+        return Ok(None);
+    };
+    drop(tail);
+    let window = summarized.followed_by(carried);
+    let stats = FoldStats {
+        source: FoldSource::Template,
+        rows_before: snapshot.saturating_sub(checkpoint),
+        duration_ms: started_at.elapsed().as_millis(),
+    };
+    let settled = settle_quiet_summary(ctx, model.clone(), summary, recent, &window).await?;
+    Ok(settled.then_some(stats))
+}
+
+/// Land one quiet checkpoint (plan D4): unlike [`publish_outcome`] there is no
+/// failed event — the summary either becomes a quiet `idle` checkpoint row or
+/// the whole result is discarded.
+///
+/// Coalescing comes first: a running compaction row means a blocking
+/// compaction owns the session's compaction state, so the result is dropped
+/// wholesale. The event bus re-checks both ownership and `window` — the rows
+/// this checkpoint stands in for — inside the event/projection transaction; a
+/// rewrite inside that window, or any row past its end, discards the result.
+/// Returns whether a checkpoint row landed.
+async fn settle_quiet_summary(
+    ctx: &DrainCtx,
+    model: ModelRef,
+    summary: String,
+    recent: String,
+    window: &CheckpointWindow,
+) -> Result<bool> {
+    let previous = previous_summary(ctx).await?;
+    let summary = carry_forward_sections(&summary, &previous);
+    let settled = ctx
+        .bus
+        .publish_quiet_checkpoint(
+            SessionEventData::CompactionEnded {
+                session_id: ctx.session_id.clone(),
+                reason: CompactionReason::Idle,
+                model: Some(model),
+                provider_state: Some(responses_compaction_marker()),
+                provider_context: None,
+                text: summary,
+                recent,
+                cost: None,
+                tokens: None,
+            },
+            window,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    if !settled {
+        // The publish's bool cannot say why it refused: a compaction owning the
+        // session, an interval rewritten underneath the fold, a row landing
+        // past the window, or a session row that is gone. Pay one query to
+        // separate the ownership case — the common one — and let the rest share
+        // one line, because the guard reports them alike on purpose. The
+        // re-query can race a compaction that ended in between, so treat the
+        // answer as a hint, not a verdict.
+        let owned = matches!(
+            has_running_compaction(&ctx.db, &ctx.session_id).await,
+            Ok(true)
+        );
+        if owned {
+            tracing::info!(
+                session = %ctx.session_id,
+                "background fold discarded: a compaction owns the session"
+            );
+        } else {
+            tracing::info!(
+                session = %ctx.session_id,
+                from = window.range().0,
+                to = window.range().1,
+                "background fold discarded: its window was rewritten, a row landed past it, or the session is gone"
+            );
         }
     }
+    Ok(settled)
 }
 
 #[cfg(test)]
