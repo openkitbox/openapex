@@ -129,6 +129,10 @@ pub(crate) struct DrainCtx {
     pub instruction_baselines: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, super::instructions::Baseline>>,
     >,
+    /// Per-session historian shrink ladder, shared by every actor of the
+    /// process: where a pressure event's block ceiling starts after a failed
+    /// fold ([`super::historian_trigger::LadderStore`]).
+    pub historian_ladder: super::historian_trigger::LadderStore,
     /// Per-session provider ÷ local token ratio (see
     /// [`crate::mctx::calibration`]): the unit every budget walk is measured in.
     pub calibrations: crate::mctx::calibration::Store,

@@ -255,6 +255,11 @@ pub const HISTORIAN_LEASE: Duration = Duration::from_secs(2 * 5 * 60 + 60);
 /// Longest failure string persisted to `mc_historian_run.error` (bytes).
 const MAX_FAILURE_DETAIL_BYTES: usize = 500;
 
+/// Longest head of a rejected completion the validation-failure WARN carries
+/// (characters). A completion is worth reading where the parser stopped and how
+/// the model opened, not in full: one line per attempt must stay bounded.
+const REJECTED_HEAD_CHARS: usize = 1500;
+
 /// [`collect_text`] under [`HISTORIAN_COMPLETION_TIMEOUT`]. The
 /// timeout is an error like any transport failure: the run settles `failed`
 /// and the caller decides whether to retry.
@@ -300,6 +305,64 @@ impl std::fmt::Display for ValidationFailure {
 
 impl std::error::Error for ValidationFailure {}
 
+/// The request shape one attempt sends, carrying that shape's task text.
+///
+/// The two shapes differ only in what the model is asked to read: the prefixed
+/// one continues the live conversation the provider already holds and states its
+/// task after it ([`prefixed_request`]); the flat one formats the whole chunk as
+/// the prompt's own transcript ([`historian_request_with_prompt`]). The prefixed
+/// shape is the normal path because it hits the provider's cached prefix; the
+/// flat one is the fallback for a model that answered the live conversation
+/// instead of the chunk ([`needs_flat_retry`]).
+#[derive(Debug, Clone, Copy)]
+enum AttemptShape<'a> {
+    /// The live prefix, with the instruction naming the chunk's blocks.
+    Prefixed(&'a str),
+    /// The chunk formatted as the prompt itself.
+    Flat,
+}
+
+impl AttemptShape<'_> {
+    /// The shape's name in logs.
+    fn as_str(self) -> &'static str {
+        match self {
+            AttemptShape::Prefixed(_) => "prefixed",
+            AttemptShape::Flat => "flat",
+        }
+    }
+}
+
+/// Whether a reply is a non-answer the other request shape should be tried on:
+/// a completion carrying no compartment at all.
+///
+/// The observed failure is a completion that is the bare `<output>` tag — the
+/// model wrote the envelope and nothing inside it — while the same historian
+/// answers other sessions. That is a shape failure: the prefixed request
+/// continues an unrelated live conversation, and the model answered that
+/// conversation. The test is the structural marker the contract asks for, the
+/// opening `<compartment start=` of a compartment element: a reply that merely
+/// mentions the tag in prose ("the model wrote `<compartment>` here") is not a
+/// document and is retried too, while a reply that does open a compartment,
+/// however wrong its ranges, is a content answer and is repaired in the same
+/// shape instead.
+#[must_use]
+fn needs_flat_retry(text: &str) -> bool {
+    let text = text.trim();
+    text.is_empty() || !text.contains("<compartment start=")
+}
+
+/// The flat shape's task text, built at the first flat attempt and kept for any
+/// later one: the whole chunk rendered as the prompt's transcript. A prefixed
+/// run pays this cost only when it falls back — the normal path never builds it.
+fn flat_prompt_for<'prompt>(
+    plan: &RunPlan<'_>,
+    cache: &'prompt mut Option<String>,
+) -> &'prompt str {
+    cache
+        .get_or_insert_with(|| build_compartment_agent_prompt(&plan.prompt))
+        .as_str()
+}
+
 /// Run one historian completion, validate it and publish the result.
 ///
 /// The durable row is written `running` BEFORE the completion starts, so a
@@ -319,34 +382,36 @@ impl std::error::Error for ValidationFailure {}
 /// shapes are otherwise identical — same model, same validation, same
 /// publication.
 ///
+/// A prefixed completion that comes back with no compartments at all is retried
+/// once in the flat shape inside the same run ([`needs_flat_retry`]): the same
+/// chunk, formatted as the prompt instead of named behind a live conversation,
+/// while the same attempt budget pays for it. That fallback runs at most once
+/// per run, so the two shapes can never ping-pong.
+///
 /// `None` means the session already has a run in flight and this one did not
 /// claim the slot: it has done nothing at all, and the winner's compartments are
 /// what the next pass picks up.
 pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunOutcome>> {
     let chain = ModelChain::from_primary(ctx.primary_model, ctx.session_model);
     let mut model = chain.primary();
-    // Which task text this run sends. The prefix shape's instruction carries no
-    // transcript (its ordinal index names the blocks instead), so the fail-open
-    // prompt — which formats the whole chunk — is assembled only when the run
-    // actually sends it. Exactly one of the two exists, and the repair re-prompt
-    // is built from whichever it was.
+    // Which task text the run's first attempt states. The prefix shape's
+    // instruction carries no transcript (its ordinal index names the blocks
+    // instead); the flat shape formats the whole chunk, and that prompt is
+    // assembled only when an attempt actually sends it — a prefixed run pays for
+    // it only after a reply with no compartments falls back to it (see
+    // [`needs_flat_retry`]).
     let prefixed_instruction = plan
         .prefix
         .as_ref()
         .map(|_| build_prefixed_instruction(&plan.prompt, &plan.chunk.blocks));
-    let fail_open_prompt = plan.prefix.is_none().then(|| {
-        if plan.checkpoint.is_some() {
-            String::new()
-        } else {
-            build_compartment_agent_prompt(&plan.prompt)
-        }
-    });
-    let request_prompt = prefixed_instruction
-        .as_deref()
-        .or(fail_open_prompt.as_deref())
-        .expect(
-            "one task text is always assembled: the prefix instruction or the fail-open prompt",
-        );
+    let mut attempt_shape = match prefixed_instruction.as_deref() {
+        Some(instruction) => AttemptShape::Prefixed(instruction),
+        None => AttemptShape::Flat,
+    };
+    let mut flat_prompt: Option<String> = None;
+    // Whether the run has already spent its one fallback from the prefixed shape
+    // to the flat one. One fallback per run, never a loop between shapes.
+    let mut flat_retried = false;
     let chunk_ref = format!("{}..{}", plan.chunk.start_ordinal, plan.chunk.end_ordinal);
     let Some((run_id, prior)) =
         claim_run(ctx.db, plan.session_id, &chunk_ref, plan.attempt).await?
@@ -392,36 +457,43 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
     // the next attempt's repair prompt.
     let mut repair: Option<(String, String)> = None;
     loop {
+        // The task text this attempt states: the prefixed instruction names the
+        // chunk's blocks, the flat prompt formats the whole chunk.
+        let base_prompt: &str = match attempt_shape {
+            AttemptShape::Prefixed(instruction) => instruction,
+            AttemptShape::Flat => flat_prompt_for(plan, &mut flat_prompt),
+        };
         // The first attempt reuses the built prompt by reference; only a repair
-        // attempt has to synthesize a new one.
+        // attempt has to synthesize a new one, from this shape's task text.
         let user_prompt = match &repair {
-            Some((previous, error)) => std::borrow::Cow::Owned(build_historian_repair_prompt(
-                request_prompt,
-                previous,
-                error,
-            )),
-            None => std::borrow::Cow::Borrowed(request_prompt),
+            Some((previous, error)) => {
+                std::borrow::Cow::Owned(build_historian_repair_prompt(base_prompt, previous, error))
+            }
+            None => std::borrow::Cow::Borrowed(base_prompt),
         };
         // The prefix shape re-renders the live prefix per attempt: a repair
         // attempt sends the same prefix with a different tail, which is still a
-        // cache hit on everything before the instruction.
+        // cache hit on everything before the instruction. The flat shape sends
+        // the chunk as the prompt's own transcript, with no live prefix at all.
         let mut request = match &plan.prefix {
-            Some(prefix) => prefixed_request(PrefixRequest {
-                model,
-                system_static: prefix.system_static,
-                instructions: prefix.instructions,
-                head: &prefix.head,
-                region: prefix.region,
-                tools: prefix.tools,
-                role_prompt: HISTORIAN_SYSTEM_PROMPT,
-                instruction: &user_prompt,
-                reasoning_effort: ctx.reasoning_effort,
-            }),
-            None => historian_request_with_prompt(model, &user_prompt, ctx.reasoning_effort),
+            Some(prefix) if matches!(attempt_shape, AttemptShape::Prefixed(_)) => {
+                prefixed_request(PrefixRequest {
+                    model,
+                    system_static: prefix.system_static,
+                    instructions: prefix.instructions,
+                    head: &prefix.head,
+                    region: prefix.region,
+                    tools: prefix.tools,
+                    role_prompt: HISTORIAN_SYSTEM_PROMPT,
+                    instruction: &user_prompt,
+                    reasoning_effort: ctx.reasoning_effort,
+                })
+            }
+            _ => historian_request_with_prompt(model, &user_prompt, ctx.reasoning_effort),
         };
         // Both shapes are hidden completions for this session; the prefix
-        // shape reuses its live cache key, the fail-open shape gets the same
-        // stable identity instead of a body-derived guess.
+        // shape reuses its live cache key, the flat shape gets the same stable
+        // identity instead of a body-derived guess.
         request.set_routing_session_id(plan.session_id);
 
         let text = match collect_text_bounded(ctx.chat, &request, &model.provider_id).await {
@@ -483,6 +555,17 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
                         return Err(error);
                     }
                 };
+                // Which shape answered: the prefixed one reuses the live
+                // request's cached prefix, the flat one stands alone, and only
+                // this field tells the two apart in production logs.
+                tracing::info!(
+                    session = %plan.session_id,
+                    run = %run_id,
+                    attempt,
+                    shape = attempt_shape.as_str(),
+                    compartments = compartment_ids.len(),
+                    "historian output validated and published"
+                );
                 return Ok(Some(RunOutcome {
                     run_id,
                     text,
@@ -493,17 +576,56 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
             }
             Err(failure) => {
                 // The rejected text is not persisted anywhere; without it,
-                // recurring validation failures are undebuggable.
+                // recurring validation failures are undebuggable. Only its length
+                // and its head are logged: the line stays bounded however large
+                // the completion was.
                 tracing::warn!(
                     session = %plan.session_id,
                     run = %run_id,
                     attempt,
+                    shape = attempt_shape.as_str(),
                     chunk = %chunk_ref,
                     error = %failure.message,
-                    raw = %text,
+                    raw_len = text.len(),
+                    raw_head = %head_chars(&text, REJECTED_HEAD_CHARS),
                     "historian output failed validation; raw completion"
                 );
+                // A prefixed reply with no compartments at all is a shape
+                // failure, not a content one: retry the same chunk once in the
+                // flat shape before the shrink ladder spends attempts re-sending
+                // the same request shape.
+                if matches!(attempt_shape, AttemptShape::Prefixed(_))
+                    && !flat_retried
+                    && attempt < last_attempt
+                    && needs_flat_retry(&text)
+                {
+                    let previous_shape = attempt_shape.as_str();
+                    flat_retried = true;
+                    attempt_shape = AttemptShape::Flat;
+                    attempt += 1;
+                    update_run_attempt(ctx.db, &run_id, attempt).await?;
+                    tracing::info!(
+                        session = %plan.session_id,
+                        run = %run_id,
+                        attempt,
+                        chunk = %chunk_ref,
+                        previous_shape,
+                        shape = attempt_shape.as_str(),
+                        "historian retrying the chunk in the flat shape after a reply with no compartments"
+                    );
+                    repair = Some((text, failure.message));
+                    continue;
+                }
                 if attempt >= last_attempt {
+                    if flat_retried {
+                        tracing::warn!(
+                            session = %plan.session_id,
+                            run = %run_id,
+                            chunk = %chunk_ref,
+                            error = %failure.message,
+                            "historian failed validation in both the prefixed and the flat shape"
+                        );
+                    }
                     let error = anyhow::Error::new(failure);
                     settle_failed(ctx.db, &run_id, &error).await;
                     return Err(error);
@@ -921,6 +1043,23 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     text[..end].to_owned()
 }
 
+/// The first `limit` characters of `raw`, cut on a character boundary.
+///
+/// Character counts, not byte counts: a completion can be mostly Chinese or
+/// carry an emoji, and a byte limit would either split a sequence (panic on the
+/// slice) or shrink the readable head by three times. The head is borrowed, not
+/// copied — the rejected output itself is moved into the repair prompt right
+/// after this logs it, so nothing here may take ownership of it.
+#[must_use]
+fn head_chars(raw: &str, limit: usize) -> &str {
+    match raw.char_indices().nth(limit) {
+        // `nth(limit)` is the start of character `limit + 1`, so everything
+        // before it is exactly `limit` characters.
+        Some((end, _)) => &raw[..end],
+        None => raw,
+    }
+}
+
 /// Persist a failure detail and log the same bytes, so the DB row and the log
 /// agree on what happened.
 async fn settle_failed_detail(db: &ox_db::Db, run_id: &str, detail: &str) {
@@ -1201,5 +1340,105 @@ pub(crate) fn historian_model(
         None => anyhow::bail!(
             "no model configured for the historian completion: set magic_context.historian_model or a default model"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The limit counts characters, so a head never splits a sequence: a byte
+    /// cut at the same number would land inside the fourth Chinese character
+    /// and the emoji would be cut off the readable part.
+    #[test]
+    fn head_chars_cuts_multi_byte_text_on_a_character_boundary() {
+        let raw = "历史学家返回无效分区😀 no usable compartments";
+        assert!(
+            !raw.is_char_boundary(11),
+            "the test string must make a byte cut land inside a sequence"
+        );
+        let head = head_chars(raw, 11);
+        assert_eq!(
+            head.chars().count(),
+            11,
+            "the head must hold exactly the requested characters: {head}"
+        );
+        assert!(
+            raw.starts_with(head),
+            "the head must be a prefix of the rejected output: {head}"
+        );
+        assert!(
+            head.ends_with('😀'),
+            "the eleventh character is the emoji, so the cut lands after it: {head}"
+        );
+    }
+
+    #[test]
+    fn needs_flat_retry_detects_a_reply_without_compartments() {
+        for raw in [
+            "",
+            "  \n",
+            "<output>",
+            "<output>\n</output>",
+            // The tag in prose is not a document: nothing was answered about the
+            // chunk, so the flat shape gets the same chunk to read.
+            "the model wrote <compartment> in prose",
+        ] {
+            assert!(
+                needs_flat_retry(raw),
+                "a reply with no compartment must be retried in the flat shape: {raw:?}"
+            );
+        }
+        // The contract's opening marker is what separates a document from prose
+        // that quotes the tag; a single compartment element is a content answer
+        // even without the envelope, and is repaired in its own shape.
+        for raw in [
+            "<compartment start=\"1\" end=\"2\" title=\"t\" episode_type=\"e\" importance=\"3\">",
+            "<output>\n<compartment start=\"1\" end=\"42\" importance=\"70\">\
+             The chunk.</compartment>\n</output>",
+        ] {
+            assert!(
+                !needs_flat_retry(raw),
+                "a reply carrying a compartment is a content answer and must be repaired in its own shape: {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn head_chars_returns_a_short_output_whole() {
+        let raw = "只有一句话😀";
+        assert_eq!(
+            head_chars(raw, REJECTED_HEAD_CHARS),
+            raw,
+            "an output shorter than the limit must be logged verbatim"
+        );
+    }
+
+    /// At exactly the limit the head is the whole first `limit` characters, and
+    /// with multi-byte text that is a strict prefix of the raw string: the cut
+    /// must land on a boundary, not at a byte offset that shrinks the readable
+    /// head (1500 Chinese characters are 4500 bytes, so a byte limit of 1500
+    /// would log 500 characters).
+    #[test]
+    fn head_chars_at_exactly_the_limit_keeps_every_character() {
+        let limit = REJECTED_HEAD_CHARS;
+        let raw = "史".repeat(limit + 100);
+        let head = head_chars(&raw, limit);
+        assert_eq!(
+            head.chars().count(),
+            limit,
+            "a head cut at exactly the limit must hold the full limit in characters"
+        );
+        assert!(
+            head.len() < raw.len(),
+            "the 1500-character head ({} bytes) must be a strict prefix of the 1600-character output ({} bytes)",
+            head.len(),
+            raw.len()
+        );
+        assert_eq!(
+            head,
+            raw.chars().take(limit).collect::<String>(),
+            "the head must be the raw output's first {limit} characters, unchanged"
+        );
     }
 }

@@ -40,7 +40,14 @@
 //! ([`smaller_block_ceiling`], [`MAX_SHRINKS_PER_EVENT`] times at most) and the
 //! event retries at the same floor, where coverage has not advanced. An event
 //! therefore either publishes at least one fold or ends after a bounded number
-//! of attempts, and it never re-asks an unchanged chunk.
+//! of attempts, and it never re-asks an unchanged chunk. The rung *below* the
+//! ceiling the failed fold reached is remembered per session ([`LadderStore`],
+//! [`halved_ceiling`]) and is where the next event for that session starts,
+//! because an event-local ladder alone restarted at the full chunk each time and
+//! re-asked the identical rejected document forever — and remembering the failed
+//! ceiling itself still re-asked that document once per event. A published fold
+//! clears the entry; a rejection already down at one block — the smallest legal
+//! document — warns once per event instead.
 
 use std::sync::Arc;
 
@@ -95,8 +102,63 @@ fn smaller_block_ceiling(blocks: usize, shrinks_used: usize) -> Option<usize> {
     if shrinks_used >= MAX_SHRINKS_PER_EVENT {
         return None;
     }
+    halved_ceiling(blocks)
+}
+
+/// One step of the shrink ladder: half of `blocks`, or `None` when that is not a
+/// smaller non-empty ceiling (one block is the smallest legal document, and a
+/// zero-block chunk folds nothing at all).
+///
+/// The one formula for "the next chunk is half of this one": the in-event ladder
+/// and the ceiling a failed fold leaves for the next event both step through
+/// here, so the two can never disagree about where the ladder goes.
+#[must_use]
+fn halved_ceiling(blocks: usize) -> Option<usize> {
     let next = blocks / 2;
     (next >= 1 && next < blocks).then_some(next)
+}
+
+/// The per-session shrink ladder, held by the runner beside its other
+/// per-session tables (process memory only, exactly like
+/// [`crate::mctx::calibration::Store`]: a restart starts from the full chunk
+/// again, which costs one event).
+///
+/// The ladder has to outlive the event that walked it. Event-local state alone
+/// restarted every event at `usize::MAX` blocks, re-derived the very chunk the
+/// model had just rejected, and never advanced coverage: a session whose
+/// document cannot validate looped forever on the same range. One entry per
+/// session — the block ceiling the next event starts under — is the whole state.
+pub(super) type LadderStore =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>;
+
+/// The block ceiling a session's next pressure event starts from; `None` when
+/// the session has not failed a fold since its last published one.
+fn ladder_ceiling(store: &LadderStore, session_id: &str) -> Option<usize> {
+    super::lock(store).get(session_id).copied()
+}
+
+/// Record that a fold cut under `blocks` blocks did not validate, and return the
+/// ceiling the session's next event starts from.
+///
+/// The recorded value is the *next* rung, not the block count that failed: the
+/// next event starts one halving step below the rejected chunk
+/// ([`halved_ceiling`]), which is exactly the ceiling this event's ladder would
+/// have tried next. Recording the failed count made the next event re-derive the
+/// identical document once before shrinking again — one guaranteed rejection per
+/// event. The step is floored at one: one block is the smallest legal document,
+/// so a chunker asked for zero would fold nothing at all and the session would
+/// loop without a signal.
+fn ladder_failed(store: &LadderStore, session_id: &str, blocks: usize) -> usize {
+    let reached = halved_ceiling(blocks).unwrap_or(1);
+    super::lock(store).insert(session_id.to_owned(), reached);
+    reached
+}
+
+/// Drop a session's ladder entry: a published fold proves the model produces
+/// valid documents again, and a forgotten session must not keep an entry after
+/// its other per-session tables are gone.
+pub(super) fn ladder_forget(store: &LadderStore, session_id: &str) {
+    super::lock(store).remove(session_id);
 }
 
 /// Whether one pressure event folds another chunk or stops, and why.
@@ -300,24 +362,24 @@ impl EventFolds {
 /// task is a refcount bump, not a copy of the static layer on every step
 /// boundary — the step made this allocation anyway, and the common case is a
 /// fold that never starts.
-pub(crate) struct PrefixContext {
+pub(in crate::runner) struct PrefixContext {
     /// The request's first message: the static system layer.
-    pub(crate) system_static: Arc<str>,
+    pub(in crate::runner) system_static: Arc<str>,
     /// The request's second message: the session's initial instruction render.
-    pub(crate) instructions: Arc<str>,
+    pub(in crate::runner) instructions: Arc<str>,
     /// The frozen head halves (`m[0]`, `m[1]`), as the live request sent them.
-    pub(crate) head_m0: Option<String>,
-    pub(crate) head_m1: Option<String>,
+    pub(in crate::runner) head_m0: Option<String>,
+    pub(in crate::runner) head_m1: Option<String>,
     /// The model identity used by the live request; both provider and id are
     /// needed because a hidden completion may otherwise reuse the wrong prefix.
-    pub(crate) model_id: String,
-    pub(crate) provider_id: String,
+    pub(in crate::runner) model_id: String,
+    pub(in crate::runner) provider_id: String,
     /// The tool definitions the step request advertises
     /// (`ctx.tools.definitions_shared()`, the same `Arc` the request itself
     /// carries). They are part of the prefix: providers render the tools array
     /// ahead of the system prompt and the messages, so a fold that offered none
     /// would share no cached prefix at all.
-    pub(crate) tools: Arc<Vec<ToolDef>>,
+    pub(in crate::runner) tools: Arc<Vec<ToolDef>>,
 }
 
 /// Fire the historian when the live tail has reached a pressure band.
@@ -334,7 +396,7 @@ pub(crate) struct PrefixContext {
 ///
 /// Every failure here is logged and surfaced as a synthetic notice, but never
 /// fails a turn (upstream's transform has the same contract).
-pub(crate) fn mctx_historian(
+pub(in crate::runner) fn mctx_historian(
     ctx: &DrainCtx,
     budget: Budget,
     floor: i64,
@@ -350,6 +412,7 @@ pub(crate) fn mctx_historian(
     let bus = ctx.bus.clone();
     let catalog = Arc::clone(&ctx.model_catalog);
     let calibrations = Arc::clone(&ctx.calibrations);
+    let ladder = Arc::clone(&ctx.historian_ladder);
     let session_id = ctx.session_id.clone();
     let project = ctx.directory.to_string_lossy().into_owned();
     let session_model = ModelRef {
@@ -384,6 +447,7 @@ pub(crate) fn mctx_historian(
             session_id: &session_id,
             project: &project,
             ratio,
+            ladder: &ladder,
             reasoning_effort,
             prefix: Some(live),
         };
@@ -453,7 +517,7 @@ pub(crate) fn mctx_historian(
 /// `assistant_tokens`; the parity test
 /// `step::tests::assistant_tokens_parity_with_raw_prompt_tokens`
 /// (bottom of step.rs) locks the two to one meaning per row shape.
-pub(crate) fn prompt_tokens(row: &serde_json::Value) -> Option<i64> {
+pub(super) fn prompt_tokens(row: &serde_json::Value) -> Option<i64> {
     if row.get("type").and_then(|kind| kind.as_str()) != Some("assistant") {
         return None;
     }
@@ -469,8 +533,9 @@ pub(crate) fn prompt_tokens(row: &serde_json::Value) -> Option<i64> {
 
 /// The tail's total `session_message.data` size in bytes, above `floor`.
 /// One aggregate row: the rows stream through the storage engine without
-/// materializing here.
-async fn tail_bytes(db: &Db, session_id: &str, floor: i64) -> Result<i64> {
+/// materializing here. The fold's cut path shares it to refuse a tail
+/// `recent` cannot carry before reading it.
+pub(super) async fn tail_bytes(db: &Db, session_id: &str, floor: i64) -> Result<i64> {
     let conn = db.acquire().await?;
     let mut stmt = conn
         .prepare(
@@ -583,7 +648,7 @@ fn tail_load_skippable(usage: NewestUsage, tail_bytes: i64, budget: &Budget, rat
 /// here — a second `prompt::system_static`, a second baseline read — would be a
 /// second renderer of the bytes the next step sends, so the patch keeps the
 /// fail-open request instead.
-pub(crate) async fn patch_fold(
+pub(super) async fn patch_fold(
     ctx: &DrainCtx,
     budget: Budget,
     floor: i64,
@@ -607,6 +672,7 @@ pub(crate) async fn patch_fold(
             &model.provider_id,
             &model.id,
         ),
+        ladder: &ctx.historian_ladder,
         reasoning_effort,
         prefix: None,
     };
@@ -810,6 +876,9 @@ struct Firing<'a> {
     ratio: f64,
     /// Per-session calibration keyed by the exact provider/model identity.
     calibrations: &'a calibration::Store,
+    /// The session's shrink ladder: where this event's block ceiling starts and
+    /// where a failed fold leaves the next one ([`LadderStore`]).
+    ladder: &'a LadderStore,
     /// Snapshot of the owning session's reasoning policy for this firing.
     reasoning_effort: Option<String>,
     /// The step request this firing may continue; `None` on the background
@@ -882,11 +951,15 @@ impl Firing<'_> {
         let mut first_foldable: Option<usize> = None;
         // The shrink ladder's state for this event: the block ceiling the next
         // chunk is cut under (`None` = the token ceilings alone), and how many
-        // rejections have already shrunk it. A *successful* fold deliberately
-        // resets neither — the rest of the event keeps the block count that
-        // demonstrably validated, and the retry total stays bounded per event
-        // rather than per fold.
-        let mut block_ceiling: Option<usize> = None;
+        // rejections have already shrunk it. The event starts at the rung below
+        // the session's last failed fold, so a chunk this model keeps rejecting
+        // is neither re-derived at full size nor re-asked at the size that just
+        // failed. A *successful* fold deliberately resets neither: the rest of
+        // the event keeps the block count that demonstrably validated, and the
+        // retry total stays bounded per event rather than per fold. `shrinks` stays
+        // event-local on purpose — every event may walk the ladder down from
+        // wherever it starts.
+        let mut block_ceiling: Option<usize> = ladder_ceiling(self.ladder, session_id);
         let mut shrinks: usize = 0;
         loop {
             // Zero-copy: re-measure the tail above the current floor as a
@@ -990,6 +1063,9 @@ impl Firing<'_> {
                         }
                     };
                     event.record(*checkpoint_chunk.covered.start(), &executed);
+                    // A checkpoint fold is a publish too: the session's ladder
+                    // is cleared exactly as after a normal fold.
+                    ladder_forget(self.ladder, session_id);
                     continue;
                 }
                 // Under real pressure this is the one shape mctx cannot resolve
@@ -1056,6 +1132,24 @@ impl Firing<'_> {
                         || "none".to_owned(),
                         |(first, last)| format!("{first}..{last}"),
                     );
+                    // The ladder never leaves coverage stuck without a signal:
+                    // a validation rejection records the rung below the chunk
+                    // that failed for the next event, and a rejection down at one
+                    // block is the one shape that cannot converge by shrinking —
+                    // the next event would start on the same document again.
+                    if rejected {
+                        let next_ceiling =
+                            ladder_failed(self.ladder, session_id, chunk.blocks.len());
+                        if chunk.blocks.len() == 1 {
+                            tracing::warn!(
+                                session = %session_id,
+                                blocks = chunk.blocks.len(),
+                                next_ceiling,
+                                chunk = %format!("{}..{}", chunk.covered.start(), chunk.covered.end()),
+                                "historian cannot shrink below the block floor"
+                            );
+                        }
+                    }
                     tracing::warn!(
                         session = %session_id,
                         folds = event.folds(),
@@ -1078,8 +1172,11 @@ impl Firing<'_> {
             // the block ceiling that just validated stays in force for the rest
             // of this event, and `shrinks` keeps counting against
             // `MAX_SHRINKS_PER_EVENT` across folds, so a later rejection cannot
-            // restart the ladder.
+            // restart the ladder. The session's stored ceiling is cleared: this
+            // document validated, so the next event starts from the full chunk.
+            // A later rejection in this same event records its own ceiling.
             event.record(*chunk.covered.start(), &executed);
+            ladder_forget(self.ladder, session_id);
         }
         let folds = event.folds();
         let last_remaining = event.remaining();
@@ -1533,6 +1630,94 @@ mod tests {
             smaller_block_ceiling(51, MAX_SHRINKS_PER_EVENT),
             None,
             "the ladder must stop once MAX_SHRINKS_PER_EVENT shrinks are spent"
+        );
+    }
+
+    /// One event's ladder walk: halve on every rejection until
+    /// [`smaller_block_ceiling`] stops, and return the block count that failed.
+    /// `shrinks` restarts with every event, exactly as it does in `Firing::run`.
+    fn walk(mut blocks: usize) -> usize {
+        let mut shrinks = 0;
+        while let Some(next) = smaller_block_ceiling(blocks, shrinks) {
+            blocks = next;
+            shrinks += 1;
+        }
+        blocks
+    }
+
+    /// The measured production loop: a 51-block chunk was rejected three times,
+    /// shrank once, was rejected three more, and the next event re-derived the
+    /// same chunk because the ladder lived only inside one event. Remembering the
+    /// failed ceiling fixed that reset but still re-asked the identical rejected
+    /// document once per event, so what carries over per session is the rung
+    /// below it — and a published fold must clear the entry.
+    #[test]
+    fn the_shrink_ladder_carries_across_events() {
+        let ladder: LadderStore = Default::default();
+        let session = "ses_ladder";
+        assert_eq!(
+            ladder_ceiling(&ladder, session),
+            None,
+            "a session that never failed a fold must start from the full chunk"
+        );
+
+        // First event: the chunker cuts the production 51-block chunk under the
+        // token ceilings alone, and the ladder's four shrinks walk 51 → 25 → 12
+        // → 6 → 3 before that three-block document is the one rejected.
+        let rejected = walk(51);
+        assert_eq!(
+            rejected, 3,
+            "the ladder must walk 51 → 25 → 12 → 6 → 3 and stop where the failed fold ended"
+        );
+        let first = ladder_failed(&ladder, session, rejected);
+        assert_eq!(
+            first, 1,
+            "the ladder must record the rung below the rejected chunk: three blocks' next step is one"
+        );
+        assert!(
+            first < rejected,
+            "the recorded ceiling {first} must be strictly below the {rejected} blocks that failed, \
+             otherwise the next event re-asks the identical rejected document"
+        );
+        assert_eq!(
+            ladder_ceiling(&ladder, session),
+            Some(1),
+            "the next event must start at the rung this event's ladder would have tried next"
+        );
+
+        // Second event: it starts from the held ceiling instead of the full
+        // chunk, so it is strictly smaller and the rejected document is never
+        // re-derived at its original size.
+        let held = ladder_ceiling(&ladder, session).expect("a failed event leaves a ceiling");
+        assert!(
+            held < 51,
+            "the second event's ceiling {held} must be strictly below the 51-block chunk that failed"
+        );
+        let second = ladder_failed(&ladder, session, walk(held));
+        assert_eq!(
+            second, 1,
+            "a rejection at the held ceiling must stay at the one-block floor"
+        );
+        assert_eq!(
+            ladder_ceiling(&ladder, session),
+            Some(1),
+            "the third event must start at the floor rather than re-deriving a larger chunk"
+        );
+
+        // One block is the smallest legal document: the ceiling cannot move
+        // below it, which is the case the floor warning reports.
+        assert_eq!(
+            ladder_failed(&ladder, session, walk(1)),
+            1,
+            "a one-block rejection must keep the ceiling at one block, never zero"
+        );
+
+        // A published fold proves the model produces valid documents again.
+        ladder_forget(&ladder, session);
+        assert_eq!(
+            ladder_ceiling(&ladder, session),
+            None,
+            "a published fold must reset the session's ladder"
         );
     }
 }

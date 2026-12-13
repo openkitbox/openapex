@@ -117,6 +117,11 @@ struct Inner {
     /// delta rows).
     instruction_baselines:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, instructions::Baseline>>>,
+    /// Per-session historian shrink ladder (process memory only): the block
+    /// ceiling the next fold should try after a rejection, so the session's
+    /// next pressure event starts there instead of re-deriving the chunk that
+    /// failed.
+    historian_ladder: historian_trigger::LadderStore,
     /// Per-session provider ÷ local token ratio (the budget's unit correction).
     /// Process memory only: a restart re-measures in one turn.
     calibrations: crate::mctx::calibration::Store,
@@ -347,8 +352,9 @@ const RUNNER_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
 
 impl Inner {
     /// Drop every runner-side table entry for one session: the registry entry
-    /// (channels and flags), its keyed-instruction baseline, its token
-    /// calibration and its prompt-cache ledger. The single owner of "what is
+    /// (channels and flags), its keyed-instruction baseline, its historian
+    /// shrink ladder, its token calibration and its prompt-cache ledger. The
+    /// single owner of "what is
     /// kept per session", shared by the actor's shutdown, the idle sweep and a
     /// session delete — a new per-session table must be forgotten here or it
     /// outlives its session.
@@ -372,6 +378,7 @@ impl Inner {
     /// Caller owns `registry_lifecycle`, with no registry shard guard held.
     fn forget_tables(&self, session_id: &str) {
         lock(&self.instruction_baselines).remove(session_id);
+        historian_trigger::ladder_forget(&self.historian_ladder, session_id);
         crate::mctx::calibration::forget(&self.calibrations, session_id);
         self.cache_ledger.forget(session_id);
     }
@@ -472,6 +479,7 @@ impl Runner {
             bus,
             live,
             instruction_baselines: Default::default(),
+            historian_ladder: Default::default(),
             calibrations: Default::default(),
             cache_ledger: Default::default(),
             registry_lifecycle: Mutex::new(()),
@@ -993,6 +1001,7 @@ impl ActorTask {
                 live: Arc::clone(&self.inner.live),
                 generation: svc.generation,
                 instruction_baselines: self.inner.instruction_baselines.clone(),
+                historian_ladder: self.inner.historian_ladder.clone(),
                 calibrations: self.inner.calibrations.clone(),
                 cache_ledger: Arc::clone(&self.inner.cache_ledger),
                 permissions: Arc::clone(&self.inner.permissions),

@@ -1530,6 +1530,25 @@ fn head_recent(
     tail_fits_recent(tail, count_tokens).then(|| recent_text(tail, count_tokens))
 }
 
+/// Whether the rows above the cut cannot fit the recent budget, judged from
+/// their raw JSON byte size instead of their rendered text: one aggregate row
+/// instead of a tail-sized read.
+///
+/// `bytes / 4 × ratio` is the bound the historian trigger's cheap pre-gate
+/// uses — the rendered text `recent` counts is a subset of the row JSON, in the
+/// same unit the session's counter scales by — and `ratio` is guarded exactly
+/// as the counter guards it. The bound is one-sided: a tail the estimate
+/// rejects could still have fitted once rendered, which costs a checkpoint
+/// retried on the next trigger, never a dropped row.
+fn tail_over_recent_budget(tail_bytes: i64, ratio: f64) -> bool {
+    let ratio = if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        1.0
+    };
+    (tail_bytes as f64) / 4.0 * ratio > RECENT_KEEP_TOKENS as f64
+}
+
 /// The hierarchical fallback's per-segment budget (plan W3): one segment
 /// summary covers at most this many tokens of row text. Deliberately a
 /// constant, not a config knob.
@@ -1889,13 +1908,16 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
     // when the summary itself runs on the compaction model.
     let reasoning_effort = session_model.variant.clone();
     // One counter resolution per fold: the session's measured provider ÷ local
-    // ratio scales every local count into the budget's units below.
-    let count_tokens = crate::mctx::tokens::counter_fn(crate::mctx::calibration::ratio_for(
+    // ratio scales every local count into the budget's units below. The cut
+    // sizes its tail with the same ratio, so the estimate it skips on and the
+    // counter that would have refused the tail speak one unit.
+    let ratio = crate::mctx::calibration::ratio_for(
         &ctx.calibrations,
         &ctx.session_id,
         &session_model.provider_id,
         &session_model.id,
-    ));
+    );
+    let count_tokens = crate::mctx::tokens::counter_fn(ratio);
 
     let latest = latest_seq(&ctx.db, &ctx.session_id).await?;
     let checkpoint = last_checkpoint_seq(&ctx.db, &ctx.session_id).await?;
@@ -1938,7 +1960,16 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
     if ctx.config.magic_context.enabled {
         match crate::mctx::cut::covered_through(&ctx.db, &ctx.session_id).await? {
             Some(covered) if covered > 0 && covered > checkpoint => {
-                return cut_fold(ctx, model, covered, checkpoint, started_at, &count_tokens).await;
+                return cut_fold(
+                    ctx,
+                    model,
+                    covered,
+                    checkpoint,
+                    started_at,
+                    &count_tokens,
+                    ratio,
+                )
+                .await;
             }
             // The head has not advanced past the checkpoint: a cut would
             // republish the same range, so no row and no completion. Logged
@@ -2173,7 +2204,25 @@ async fn cut_fold(
     checkpoint: i64,
     started_at: std::time::Instant,
     count_tokens: &(impl Fn(&str) -> usize + Send + Sync),
+    ratio: f64,
 ) -> Result<Option<FoldStats>> {
+    // Size the tail before reading it. A cut cannot shrink the context — the
+    // mctx head already cuts at its own floor — so a tail `recent` cannot carry
+    // is a discard either way; without this guard the discard costs a full tail
+    // read (plus the digest) on every step boundary that would refuse it. The
+    // aggregate answers from one row, and the info line below still covers the
+    // case where the bound was optimistic.
+    let tail_bytes =
+        super::historian_trigger::tail_bytes(&ctx.db, &ctx.session_id, covered).await?;
+    if tail_over_recent_budget(tail_bytes, ratio) {
+        tracing::debug!(
+            session = %ctx.session_id,
+            bytes = tail_bytes,
+            limit = RECENT_KEEP_TOKENS,
+            "background fold skipped: post-cut tail exceeds the recent budget"
+        );
+        return Ok(None);
+    }
     let compartments = crate::mctx::compartments::load(&ctx.db, &ctx.session_id).await?;
     let summary = crate::mctx::cut::digest(&compartments, covered, CUT_DIGEST_TOKENS, count_tokens);
     drop(compartments);
