@@ -74,14 +74,22 @@ pub fn responses_compaction_marker() -> Record {
 /// carry a text stand-in instead of the original image data.
 const IMAGE_PLACEHOLDER: &str = "[image omitted for compaction]";
 
-/// Upstream `buildPrompt(false)` (compaction.ts:145) verbatim: the
-/// first-time summary instruction appended as the final user message.
-pub(crate) const SUMMARY_PROMPT: &str = "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\n\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\n\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\n<template>\n## Objective\n- [one or two brief sentences describing what the user is trying to accomplish]\n\n## Requirements\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \"(none)\"]\n\n## Decisions\n- [decisions already made and why, or \"(none)\"]\n\n## Work State\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\n### Completed\n- [goals that have been completed; otherwise \"(none)\"]\n\n### Active\n- [goals currently being worked on; otherwise \"(none)\"]\n\n### Blocked\n- [anything blocking progress, and why; otherwise \"(none)\"]\n\n## Next Move\n1. [ordered list of next actions, or \"(none)\"]\n\n## Relevant Files\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \"(none)\".\n- `[file or directory path]`: [brief reason it matters]\n\n## Important Context\n- [facts the next agent cannot continue without and cannot easily find on its own; or \"(none)\"]\n</template>\n\nRules:\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\n- Do not mention the summary process or that context was compacted.\n\nDo not continue the task or call tools.\n\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.";
-/// Upstream `buildPrompt(true)` (compaction.ts:214-230, shared 201-207)
-/// verbatim: the checkpoint-update instruction used when the transcript
-/// already contains a `<conversation-checkpoint>` — the previous summary is
-/// the baseline to update, and newer history always takes precedence.
-pub(crate) const UPDATE_PROMPT: &str = "Update the existing checkpoint in the conversation above into one consolidated summary.\n\nNewer history always takes precedence over the existing checkpoint. Preserve previous information unless newer history clearly contradicts, supersedes, resolves, or makes it stale. If something is no longer relevant to continuing the work, you may remove it.\n\nIncorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.\n\nReturn only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, or `<recent-context>` wrapper tags from the previous checkpoint.\n\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\n\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\n<template>\n## Objective\n- [one or two brief sentences describing what the user is trying to accomplish]\n\n## Requirements\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \"(none)\"]\n\n## Decisions\n- [decisions already made and why, or \"(none)\"]\n\n## Work State\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\n### Completed\n- [goals that have been completed; otherwise \"(none)\"]\n\n### Active\n- [goals currently being worked on; otherwise \"(none)\"]\n\n### Blocked\n- [anything blocking progress, and why; otherwise \"(none)\"]\n\n## Next Move\n1. [ordered list of next actions, or \"(none)\"]\n\n## Relevant Files\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \"(none)\".\n- `[file or directory path]`: [brief reason it matters]\n\n## Important Context\n- [facts the next agent cannot continue without and cannot easily find on its own; or \"(none)\"]\n</template>\n\nRules:\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\n- Do not mention the summary process or that context was compacted.\n\nDo not continue the task or call tools.\n\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.";
+/// Upstream `buildPrompt(false)` (compaction.ts:145), one deliberate deviation:
+/// the first-time summary instruction appended as the final user message. The
+/// reply is clamped to a caller-supplied output budget exactly like the update
+/// instruction, so the prompt says so.
+pub(crate) const SUMMARY_PROMPT: &str = "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\n\nOutput budget: the caller enforces a token budget on this reply and truncates it at a line boundary when it exceeds one. A summary shorter than the budget is correct: drop whole trailing sections (Relevant Files, Important Context) before shortening the ones that matter.\n\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\n\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\n<template>\n## Objective\n- [one or two brief sentences describing what the user is trying to accomplish]\n\n## Requirements\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \"(none)\"]\n\n## Decisions\n- [decisions already made and why, or \"(none)\"]\n\n## Work State\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\n### Completed\n- [goals that have been completed; otherwise \"(none)\"]\n\n### Active\n- [goals currently being worked on; otherwise \"(none)\"]\n\n### Blocked\n- [anything blocking progress, and why; otherwise \"(none)\"]\n\n## Next Move\n1. [ordered list of next actions, or \"(none)\"]\n\n## Relevant Files\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \"(none)\".\n- `[file or directory path]`: [brief reason it matters]\n\n## Important Context\n- [facts the next agent cannot continue without and cannot easily find on its own; or \"(none)\"]\n</template>\n\nRules:\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\n- Do not mention the summary process or that context was compacted.\n\nDo not continue the task or call tools.\n\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.";
+/// Upstream `buildPrompt(true)` (compaction.ts:214-230, shared 201-207): the
+/// checkpoint-update instruction used when the transcript already contains a
+/// `<conversation-checkpoint>` — the previous summary is the baseline to update,
+/// and newer history always takes precedence. The wording is upstream's except
+/// for the deviation below.
+///
+/// One deliberate deviation: upstream never bounds the reply, and a checkpoint
+/// that only ever absorbs text grows without limit. The reply therefore gets an
+/// explicit output budget the caller supplies and enforces, and dropping older
+/// detail — whole sections from the end — to fit it is stated as correct.
+pub(crate) const UPDATE_PROMPT: &str = "Update the existing checkpoint in the conversation above into one consolidated summary.\n\nNewer history always takes precedence over the existing checkpoint. You may drop previous information: remove anything newer history contradicts, supersedes, resolves or makes stale, and remove anything that does not fit the output budget below. A checkpoint that is shorter than the previous one is correct whenever that is what the budget requires.\n\nIncorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.\n\nOutput budget: the caller gives every checkpoint request a token budget and truncates your reply at a line boundary when it exceeds that budget. Your response MUST fit within the budget the caller supplied. Dropping older detail to fit is the correct trade: keep the newest Objective, Work State and Next Move, and drop whole trailing sections (Relevant Files, Important Context) rather than shortening the sections that matter.\n\nReturn only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, or `<recent-context>` wrapper tags from the previous checkpoint.\n\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\n\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\n<template>\n## Objective\n- [one or two brief sentences describing what the user is trying to accomplish]\n\n## Requirements\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \"(none)\"]\n\n## Decisions\n- [decisions already made and why, or \"(none)\"]\n\n## Work State\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\n### Completed\n- [goals that have been completed; otherwise \"(none)\"]\n\n### Active\n- [goals currently being worked on; otherwise \"(none)\"]\n\n### Blocked\n- [anything blocking progress, and why; otherwise \"(none)\"]\n\n## Next Move\n1. [ordered list of next actions, or \"(none)\"]\n\n## Relevant Files\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \"(none)\".\n- `[file or directory path]`: [brief reason it matters]\n\n## Important Context\n- [facts the next agent cannot continue without and cannot easily find on its own; or \"(none)\"]\n</template>\n\nRules:\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\n- Do not mention the summary process or that context was compacted.\n\nDo not continue the task or call tools.\n\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.";
 
 /// Pick the summary instruction for this transcript: first-time template for
 /// fresh history, update template once a checkpoint is present (plan
@@ -347,6 +355,100 @@ fn summary_reserve(window: Option<u64>, requested: Option<u64>) -> Option<u64> {
     )
 }
 
+/// The smallest summary output budget a fold may be clamped to. A real window
+/// derives far more; this only keeps a tiny or unreported one from clamping the
+/// summary away entirely.
+const SUMMARY_BUDGET_MIN_TOKENS: usize = 2_000;
+
+/// What a clamped summary ends with, so the model reads that the rest was
+/// dropped on purpose instead of assuming the work ended there.
+const TRUNCATION_MARKER: &str = "\n…(truncated to fit the fold budget)";
+
+/// The output budget of one summary, derived from the same [`Budget`] the fold
+/// is gated by.
+///
+/// A checkpoint lands where the rows it replaces were, so after the fold the
+/// request carries the head block (`Budget::history`, the most `m[0]` may
+/// carry) and the summary — and a pressure fold has to bring that request down
+/// to the low-water target (`Budget::target`). The summary may spend the
+/// difference. With no reported window there is no target, so the head block is
+/// the only measured ceiling and the summary may spend its size.
+#[must_use]
+fn summary_token_budget(budget: &Budget) -> usize {
+    let tokens = match budget.target {
+        Some(target) => target.saturating_sub(budget.history),
+        None => budget.history,
+    };
+    usize::try_from(tokens)
+        .unwrap_or(usize::MAX)
+        .max(SUMMARY_BUDGET_MIN_TOKENS)
+}
+
+/// Clamp a summary to `budget_tokens` by cutting it at a line boundary — whole
+/// lines only, never mid-line — and saying so.
+///
+/// On the sectioned template this drops whatever trailing sections no longer
+/// fit, which is why the prompt tells the model to order them by importance.
+/// The prompt asks the model to fit the budget, but nothing in a provider's
+/// reply enforces it, and a growing checkpoint is exactly what the cut exists
+/// to stop: truncation is rare (it means the reply ignored its budget) and
+/// lossy by design. `count` is the same calibrated estimator the budget is
+/// written in, and it rounds each piece up, so one measurement per line can only
+/// overcount the assembled string.
+#[must_use]
+fn clamp_summary(summary: String, budget_tokens: usize, count: &dyn Fn(&str) -> usize) -> String {
+    if count(&summary) <= budget_tokens {
+        return summary;
+    }
+    // One pass over the lines keeps every boundary and the running cost, so
+    // finding the cut point never re-measures a prefix. The last entry whose
+    // cost still leaves room for the marker is the longest prefix that fits.
+    let marker_tokens = count(TRUNCATION_MARKER);
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut used = 0usize;
+    let mut offset = 0usize;
+    for line in summary.trim_end().split_inclusive('\n') {
+        used += count(line);
+        offset += line.len();
+        lines.push((offset, used));
+    }
+    let end = lines
+        .iter()
+        .rev()
+        .find(|(_, tokens)| *tokens + marker_tokens <= budget_tokens)
+        .map_or(0, |(line_end, _)| *line_end);
+    let mut clamped = summary;
+    // The retained lines end at a newline of their own; the marker brings its
+    // own separator, so the last one would leave a blank line.
+    clamped.truncate(end);
+    while clamped.ends_with('\n') {
+        clamped.pop();
+    }
+    clamped.push_str(TRUNCATION_MARKER);
+    clamped
+}
+
+/// A checkpoint summary's output ceiling and the estimator it is written in,
+/// carried as one value so the clamp can be applied where the final text is
+/// known — after every merge — without threading two more arguments through the
+/// callers.
+#[derive(Clone, Copy)]
+struct SummaryBudget<'est> {
+    /// Tokens the persisted summary may spend.
+    tokens: usize,
+    /// The calibrated counter those tokens are measured with. `Send + Sync`
+    /// because a fold's budget is held across its awaits inside a spawned task.
+    count: &'est (dyn Fn(&str) -> usize + Send + Sync),
+}
+
+impl SummaryBudget<'_> {
+    /// Clamp a finished summary to the budget ([`clamp_summary`]).
+    #[must_use]
+    fn clamp(&self, summary: String) -> String {
+        clamp_summary(summary, self.tokens, self.count)
+    }
+}
+
 /// Apply admission and output reservation to the actual compaction request.
 fn apply_compaction_budget(
     ctx: &DrainCtx,
@@ -583,6 +685,19 @@ pub(crate) async fn compact(
         resolve_selection(&ctx.db, &ctx.session_id, &ctx.config, &ctx.model_catalog)
             .await
             .map_err(|error| unknown_error(error.to_string()))?;
+    // The summary lands in the session model's requests, so the ceiling and the
+    // count that measures it both come from that same model — resolved here,
+    // once, before the compaction role consumes `session_model`.
+    let count_tokens = crate::mctx::tokens::counter_fn(crate::mctx::calibration::ratio_for(
+        &ctx.calibrations,
+        &ctx.session_id,
+        &session_model.provider_id,
+        &session_model.id,
+    ));
+    let budget = SummaryBudget {
+        tokens: summary_token_budget(&ctx.budget_for(&session_model, COMPACTION_SYSTEM.len())),
+        count: &count_tokens,
+    };
     let model =
         super::model_roles::compaction_model(&ctx.config, &ctx.model_catalog, turn, session_model);
 
@@ -599,7 +714,7 @@ pub(crate) async fn compact(
             response: None,
         }),
     };
-    let outcome = publish_outcome(ctx, reason, input_id, model, run, String::new()).await;
+    let outcome = publish_outcome(ctx, reason, input_id, model, budget, run, String::new()).await;
     if outcome.is_err() {
         // The running row is settled by `publish_outcome` before this point,
         // so a recovery fold can land a quiet checkpoint without racing the
@@ -931,7 +1046,9 @@ fn segment_details(segments: &[(i64, i64, String)]) -> String {
 /// needs more than one chunk (plan W3): every [`chunk_rows`] segment is
 /// summarized by the same hidden completion the flat path pays
 /// ([`summarize_transcript`]), then one final completion consolidates the
-/// segment summaries into the checkpoint under the verbatim [`SUMMARY_PROMPT`].
+/// segment summaries into the checkpoint under [`SUMMARY_PROMPT`] — the
+/// first-time instruction including its output-budget paragraph, not upstream's
+/// text verbatim.
 /// Only that consolidation is published — see [`segment_details`] for why the
 /// segments stay internal. Atomic: any segment failing fails the whole
 /// summarization, so no partial text ever reaches a checkpoint. A single chunk
@@ -1028,12 +1145,21 @@ pub(crate) async fn publish_started(
 /// The lifecycle tail of one compaction: the summarized outcome settles the
 /// running row — `session.compaction.ended {text}` flips it to `completed`,
 /// `session.compaction.failed` to `failed`. On success the summary carries
-/// durable constraints forward from the previous checkpoint before it lands.
-pub(crate) async fn publish_outcome(
+/// durable constraints forward from the previous checkpoint before it lands,
+/// and the result is clamped to `budget`.
+///
+/// `budget` carries both halves of the comparison from the *session* model:
+/// the ceiling is the session's [`Budget`] — the summary is consumed inside the
+/// session model's requests, so a `roles.compaction` model with a larger window
+/// must not license a checkpoint the session's own request cannot afford — and
+/// the counter is the session model's calibrated estimator, the same one the
+/// background fold measures with. Callers derive both from that one model.
+async fn publish_outcome(
     ctx: &DrainCtx,
     reason: CompactionReason,
     input_id: Option<String>,
     model: ModelRef,
+    budget: SummaryBudget<'_>,
     run: std::result::Result<String, SessionError>,
     recent: String,
 ) -> std::result::Result<String, SessionError> {
@@ -1043,6 +1169,10 @@ pub(crate) async fn publish_outcome(
                 .await
                 .map_err(|error| unknown_error(error.to_string()))?;
             let summary = carry_forward_sections(&summary, &previous);
+            // The clamp runs on the merged text, exactly once: carry-forward
+            // re-appends the previous checkpoint's durable bullets, so clamping
+            // before it would publish the accretion the budget exists to stop.
+            let summary = budget.clamp(summary);
             ctx.bus
                 .publish(SessionEventData::CompactionEnded {
                     session_id: ctx.session_id.clone(),
@@ -1405,6 +1535,16 @@ fn head_recent(
 /// constant, not a config knob.
 const SEGMENT_TOKENS: usize = 24_000;
 
+/// The digest budget of a cut checkpoint, in tokens.
+///
+/// A cut summary is a chronology of compartment headings and their densest
+/// paraphrase, not a re-summary of the transcript: it exists so the
+/// conversation view can show what was cut. It is display-only — once the head
+/// floor passes the row it landed on, the request stops carrying it at all — so
+/// it is bounded tightly instead of scaled to the window. Deliberately a
+/// constant, not a config knob.
+const CUT_DIGEST_TOKENS: usize = 200;
+
 /// One fold row's contribution to a segment's cost: [`recent_row_text`] for
 /// the rows that render into `recent` (with the same head/tail bound the
 /// summarization request applies), the checkpoint message for a compaction
@@ -1463,8 +1603,9 @@ pub fn chunk_rows<'a>(
 /// One finished fold, for the outcome log (upstream `policy.ts` carries the
 /// same numbers).
 struct FoldStats {
-    /// Where the checkpoint's summary came from (plan D11): the mctx
-    /// baseline taken verbatim, or the template summarization.
+    /// Where the checkpoint's summary came from (plan D11): the mctx baseline
+    /// taken verbatim, the bounded digest of the published compartments at the
+    /// head's coverage, or the template summarization.
     source: FoldSource,
     rows_before: i64,
     duration_ms: u128,
@@ -1476,8 +1617,25 @@ struct FoldStats {
 enum FoldSource {
     /// The mctx history, including any new compartments — zero completions.
     Head,
+    /// The bounded digest of the published compartments at the head's
+    /// coverage — zero completions, and no growing summary.
+    Cut,
     /// The template summarization over the snapshot — the fail-open.
     Template,
+}
+
+/// Whether a quiet checkpoint carries the previous checkpoint's durable
+/// sections forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CarryForward {
+    /// Append the previous checkpoint's missing durable bullets to this
+    /// summary. The LLM paths rewrite the same sectioned template, so a bullet
+    /// that silently disappeared would be lost work.
+    Sections,
+    /// Publish the summary verbatim. A cut digest is a bounded chronology of
+    /// compartment headings: it has no sections, and carrying bullets into it
+    /// would rebuild the growing checkpoint the cut exists to replace.
+    Nothing,
 }
 
 /// The selected checkpoint source for one fold (plan D6): the head is the
@@ -1697,10 +1855,19 @@ impl Drop for FoldGuard<'_> {
     }
 }
 
-/// The fold itself: gate, source selection (plan D6), then either the head
-/// fast path — the mctx baseline becomes the checkpoint verbatim, the tail
-/// rides `recent` — or the template summarization; settle the row. All
-/// silently (plan D4): no `started`, no deltas, no compaction failure row —
+/// The fold itself: gate, then one of three paths, settle the row.
+///
+/// 1. **Cut** ([`cut_fold`]): the mctx head already covers history past the
+///    last checkpoint, so the checkpoint is a bounded digest of the published
+///    compartments, the tail above the head rides `recent` verbatim, and no
+///    completion runs. A head that has not advanced past the checkpoint is the
+///    skip arm, not a fold.
+/// 2. **Head fast path**: the mctx baseline becomes the checkpoint verbatim and
+///    the tail above its floor rides `recent` (plan D6).
+/// 3. **Template** ([`template_fold`]): the LLM summarization. It stays the
+///    fallback for the case with no head at all — mctx off, or no coverage yet.
+///
+/// All silently (plan D4): no `started`, no deltas, no compaction failure row —
 /// failures reach the user only as synthetic notices; the checkpoint lands
 /// through [`settle_quiet_summary`] as a quiet `idle` row.
 /// A crash mid-fold loses only the fold itself — the next trigger re-runs
@@ -1757,6 +1924,38 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
         tracing::debug!(session = %ctx.session_id, ?cheap_decision, "background fold skipped before mctx pass");
         return Ok(None);
     }
+    // The cut: when the head already carries history past the last checkpoint,
+    // the checkpoint is a bounded digest of the published compartments — no
+    // completion, no re-summarised history. `covered_through` is the only
+    // authority for how far the head reaches; this fold never estimates it.
+    // mctx off means no head is rendered, so there is nothing to cut against and
+    // the summary path below stays in charge.
+    //
+    // Floor 0 means the head covers nothing — the normal frozen floor of a
+    // session whose first compartment has not been published yet. A checkpoint
+    // there would claim a cut that never happened and flatten the whole tail
+    // into `recent`, so 0 takes the skip arm with the others.
+    if ctx.config.magic_context.enabled {
+        match crate::mctx::cut::covered_through(&ctx.db, &ctx.session_id).await? {
+            Some(covered) if covered > 0 && covered > checkpoint => {
+                return cut_fold(ctx, model, covered, checkpoint, started_at, &count_tokens).await;
+            }
+            // The head has not advanced past the checkpoint: a cut would
+            // republish the same range, so no row and no completion. Logged
+            // because a session stuck here is the operator's signal that the
+            // head stopped moving.
+            Some(covered) => {
+                tracing::info!(
+                    session = %ctx.session_id,
+                    covered,
+                    checkpoint,
+                    "background fold skipped: head has not advanced"
+                );
+                return Ok(None);
+            }
+            None => {}
+        }
+    }
     // D6: the gate's pass is the fold's only pass — the head and floor are
     // both the coverage reading for the decision and the fast-path summary
     // candidate. It is never called a second time without a patch in between.
@@ -1811,7 +2010,19 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
                     rows_before: floor.saturating_sub(checkpoint),
                     duration_ms: started_at.elapsed().as_millis(),
                 };
-                let settled = settle_quiet_summary(ctx, model, summary, recent, &window).await?;
+                let settled = settle_quiet_summary(
+                    ctx,
+                    model,
+                    summary,
+                    recent,
+                    &window,
+                    CarryForward::Sections,
+                    Some(SummaryBudget {
+                        tokens: summary_token_budget(&budget),
+                        count: &count_tokens,
+                    }),
+                )
+                .await?;
                 return Ok(settled.then_some(stats));
             }
             // Mid-fold growth busted the budget between the gate read and
@@ -1824,10 +2035,28 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
                 floor,
                 "background fold tail outgrew the recent budget mid-fold; template fallback"
             );
-            template_fold(ctx, &model, latest, checkpoint, started_at, &count_tokens).await
+            template_fold(
+                ctx,
+                &model,
+                budget,
+                latest,
+                checkpoint,
+                started_at,
+                &count_tokens,
+            )
+            .await
         }
         CheckpointPlan::Template => {
-            template_fold(ctx, &model, latest, checkpoint, started_at, &count_tokens).await
+            template_fold(
+                ctx,
+                &model,
+                budget,
+                latest,
+                checkpoint,
+                started_at,
+                &count_tokens,
+            )
+            .await
         }
     }
 }
@@ -1914,6 +2143,71 @@ async fn select_checkpoint_source(
     }
 }
 
+/// Land a cut checkpoint (plan T2): the head already covers
+/// `(checkpoint, covered]`, so the fold spends no completion at all.
+///
+/// `summary` is the bounded digest of the compartments the head has published
+/// for that range, the previous checkpoint's summary is deliberately NOT
+/// carried into it, and the rows the head does not cover ride `recent`
+/// verbatim. Every row is therefore carried exactly once:
+///
+/// - rows at or below `covered` are *represented* by the head, and the bounded
+///   digest says which compartments the checkpoint stands in for. Represented is
+///   not rendered: a compartment the decay renderer archived to P5 is reached
+///   through retrieval, not through the request;
+/// - rows in `(covered, last-read]` are rendered verbatim in `recent`, exactly
+///   as the head fast path carries the tail around the mctx floor;
+/// - rows after the publish stay raw, because the next request renders from the
+///   checkpoint row onward.
+///
+/// The window is the one the tail read produced, so its end is the last row
+/// this fold read: the guard refuses a publish when anything lands past it (that
+/// row would be in neither the digest nor `recent`) and when a row inside the
+/// carried tail was rewritten. Nothing below `covered` needs fingerprinting
+/// here: the digest is derived from compartments, not from those rows. A tail
+/// that does not fit the recent budget is a discard, not a lossy checkpoint.
+async fn cut_fold(
+    ctx: &DrainCtx,
+    model: ModelRef,
+    covered: i64,
+    checkpoint: i64,
+    started_at: std::time::Instant,
+    count_tokens: &(impl Fn(&str) -> usize + Send + Sync),
+) -> Result<Option<FoldStats>> {
+    let compartments = crate::mctx::compartments::load(&ctx.db, &ctx.session_id).await?;
+    let summary = crate::mctx::cut::digest(&compartments, covered, CUT_DIGEST_TOKENS, count_tokens);
+    drop(compartments);
+    // The rows above the cut are the completion's own turn: the head floor is
+    // read from a request-time pass, so the assistant and tool rows of that
+    // pass are always newer. They are carried verbatim instead of being cut
+    // with no carrier — `recent` is empty only when no row exists past
+    // `covered`.
+    let (window, tail) = CheckpointWindow::read_to_end(&ctx.db, &ctx.session_id, covered).await?;
+    let Some(recent) = head_recent(&tail, count_tokens) else {
+        tracing::info!(session = %ctx.session_id, "background fold discarded: unseen tail exceeds recent budget");
+        return Ok(None);
+    };
+    drop(tail);
+    let stats = FoldStats {
+        source: FoldSource::Cut,
+        rows_before: covered.saturating_sub(checkpoint),
+        duration_ms: started_at.elapsed().as_millis(),
+    };
+    let settled = settle_quiet_summary(
+        ctx,
+        model,
+        summary,
+        recent,
+        &window,
+        CarryForward::Nothing,
+        // A digest is bounded to `CUT_DIGEST_TOKENS` by its own builder, so it
+        // needs no second ceiling; only an LLM reply does.
+        None,
+    )
+    .await?;
+    Ok(settled.then_some(stats))
+}
+
 /// The fold's template path (plan D6 item 4): summarize the snapshot from the
 /// previous checkpoint onward, carry the mid-fold tail in `recent`, settle the
 /// row quietly. Every fallback lands here — mctx off, a failed head pass, a
@@ -1931,10 +2225,11 @@ async fn select_checkpoint_source(
 async fn template_fold(
     ctx: &DrainCtx,
     model: &ModelRef,
+    budget: Budget,
     snapshot: i64,
     checkpoint: i64,
     started_at: std::time::Instant,
-    count_tokens: &(impl Fn(&str) -> usize + Sync),
+    count_tokens: &(impl Fn(&str) -> usize + Send + Sync),
 ) -> Result<Option<FoldStats>> {
     // `checkpoint - 1` keeps the previous checkpoint row itself in the input
     // (`checkpoint` is the negative sentinel when the session has none, and
@@ -1975,7 +2270,19 @@ async fn template_fold(
         rows_before: snapshot.saturating_sub(checkpoint),
         duration_ms: started_at.elapsed().as_millis(),
     };
-    let settled = settle_quiet_summary(ctx, model.clone(), summary, recent, &window).await?;
+    let settled = settle_quiet_summary(
+        ctx,
+        model.clone(),
+        summary,
+        recent,
+        &window,
+        CarryForward::Sections,
+        Some(SummaryBudget {
+            tokens: summary_token_budget(&budget),
+            count: count_tokens,
+        }),
+    )
+    .await?;
     Ok(settled.then_some(stats))
 }
 
@@ -1988,6 +2295,10 @@ async fn template_fold(
 /// wholesale. The event bus re-checks both ownership and `window` — the rows
 /// this checkpoint stands in for — inside the event/projection transaction; a
 /// rewrite inside that window, or any row past its end, discards the result.
+/// `carry` says whether the previous checkpoint's durable bullets survive into
+/// this summary (see [`CarryForward`]); `budget` clamps the text that is
+/// actually persisted, after that merge and before it is published — `None`
+/// when the text is already bounded by construction (a cut digest).
 /// Returns whether a checkpoint row landed.
 async fn settle_quiet_summary(
     ctx: &DrainCtx,
@@ -1995,9 +2306,23 @@ async fn settle_quiet_summary(
     summary: String,
     recent: String,
     window: &CheckpointWindow,
+    carry: CarryForward,
+    budget: Option<SummaryBudget<'_>>,
 ) -> Result<bool> {
-    let previous = previous_summary(ctx).await?;
-    let summary = carry_forward_sections(&summary, &previous);
+    let summary = match carry {
+        CarryForward::Sections => {
+            let previous = previous_summary(ctx).await?;
+            carry_forward_sections(&summary, &previous)
+        }
+        CarryForward::Nothing => summary,
+    };
+    // Merged first, clamped once: carry-forward is the last step that can grow
+    // the text, so this is the only place the budget is enforced and it is
+    // enforced on exactly the bytes the checkpoint will carry.
+    let summary = match budget {
+        Some(budget) => budget.clamp(summary),
+        None => summary,
+    };
     let settled = ctx
         .bus
         .publish_quiet_checkpoint(
@@ -2278,6 +2603,45 @@ mod tests {
         assert!(
             !bill.unsupported_media,
             "compaction requests must not carry unsupported media"
+        );
+    }
+
+    #[test]
+    fn clamp_summary_keeps_a_summary_that_fits() {
+        let count = crate::mctx::tokens::counter_fn(1.0);
+        let summary = "## Objective\n- ship the cut\n";
+        assert_eq!(
+            clamp_summary(summary.to_owned(), 40, &count),
+            summary,
+            "a summary inside the budget is returned verbatim"
+        );
+    }
+
+    #[test]
+    fn clamp_summary_drops_whole_trailing_sections() {
+        let count = crate::mctx::tokens::counter_fn(1.0);
+        let summary = "## Objective\n- ship the cut\n## Requirements\n- keep the wire unchanged\n## Decisions\n- no new config\n";
+        let budget_tokens = 20;
+        let clamped = clamp_summary(summary.to_owned(), budget_tokens, &count);
+        assert!(
+            count(&clamped) <= budget_tokens,
+            "clamped summary of {} tokens exceeds the {budget_tokens}-token budget: {clamped}",
+            count(&clamped)
+        );
+        let body = clamped
+            .strip_suffix(TRUNCATION_MARKER)
+            .unwrap_or_else(|| panic!("a clamped summary says so: {clamped}"));
+        assert!(
+            summary.starts_with(body),
+            "clamping only drops a trailing suffix, never rewrites the kept text: {clamped}"
+        );
+        assert!(
+            summary[body.len()..].starts_with('\n'),
+            "the cut lands on a line boundary, never mid-line: {clamped}"
+        );
+        assert!(
+            body.starts_with("## Objective"),
+            "the sections the next agent needs most are the ones that survive: {clamped}"
         );
     }
 

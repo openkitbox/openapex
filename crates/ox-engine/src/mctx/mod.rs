@@ -70,6 +70,10 @@ pub mod citation;
 /// Compartment records, coverage ends and pressure thresholds.
 pub mod compartments;
 
+/// Where the rendered head stops covering history, and the bounded digest a cut
+/// checkpoint carries.
+pub(crate) mod cut;
+
 /// The deterministic tier-decay curve (age/importance/budget → tier).
 pub mod decay;
 

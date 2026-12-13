@@ -737,3 +737,339 @@ struct ToolOutput<'a> {
 struct ToolError<'a> {
     error: &'a SessionError,
 }
+
+// ---------------------------------------------------------------------------
+// Request-side checkpoint regression
+// ---------------------------------------------------------------------------
+
+/// Locks the request half of a checkpoint cut: the checkpoint row is above the
+/// head's floor (it is the newest row) and the head stands in for everything at
+/// or below that floor, so the two carriers can neither overlap nor leave a gap
+/// — and the row stops being sent once the next cut moves the floor past it.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::step::history;
+    use ox_core::checkpoint_window::CheckpointWindow;
+    use ox_core::event_bus::EventBus;
+    use ox_db::Db;
+    use ox_schema::event::SessionEventData;
+    use ox_schema::message::{CompactionReason, TimeCreated};
+    use ox_schema::support::Prompt;
+
+    /// The session every phase renders.
+    const SESSION: &str = "ses_cut_checkpoint";
+    /// The static system layer, so the request's first message is the system one.
+    const SYSTEM: &str = "static system layer";
+    /// The head's floor: the head stands in for turns 1..=3.
+    const HEAD_FLOOR: i64 = 3;
+    /// A turn above the floor that lands while the fold runs: the head covers
+    /// none of it and the digest summarizes none of it, so the fold carries it
+    /// verbatim in `recent`.
+    const CARRIED_TURN: i64 = 4;
+    /// A turn that lands after the checkpoint row.
+    const FOLLOWING_TURN: i64 = 5;
+    /// The session's event watermark before the fold. Above every seeded row,
+    /// because a message row's `seq` is the seq of the event it projected from,
+    /// so the checkpoint lands *after* the range it stands in for.
+    const EVENT_WATERMARK: i64 = 20;
+    /// The bounded digest a cut checkpoint carries: it stands in for the head's
+    /// covered range, never for the tail above it.
+    const DIGEST: &str = "History through 3 is carried by session memory.";
+    /// The renderer's checkpoint envelope — one per checkpoint row in a request.
+    const CHECKPOINT: &str = "<conversation-checkpoint>";
+    /// Markers for the two head halves, so a halved or doubled head is visible.
+    const HEAD_BASELINE: &str = "head-baseline";
+    const HEAD_DELTA: &str = "head-delta";
+
+    /// One authored user turn encoded exactly as the projector encodes it, so
+    /// the loaders decode a real row rather than a fixture shape.
+    fn user_row_data(turn: i64) -> String {
+        let message = Message::User {
+            id: format!("msg_user_{turn}"),
+            metadata: None,
+            time: TimeCreated { created: turn },
+            prompt: Prompt {
+                text: format!("turn {turn}"),
+                files: None,
+                agents: None,
+                skills: None,
+            },
+        };
+        serde_json::to_string(&message.to_row_data()).expect("encode a user row")
+    }
+
+    async fn insert_turn(db: &Db, seq: i64, turn: i64) {
+        let conn = db.acquire().await.expect("connection pool");
+        conn.execute(
+            "INSERT INTO session_message
+               (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES (?1, ?2, 'user', ?3, ?4, ?4, ?5)",
+            (
+                format!("msg_user_{turn}"),
+                SESSION,
+                seq,
+                turn + 1_000,
+                user_row_data(turn),
+            ),
+        )
+        .await
+        .expect("insert a user turn");
+    }
+
+    /// The session as the fold finds it: turns 1..=4 projected, the head's floor
+    /// at [`HEAD_FLOOR`], and the event watermark above both.
+    async fn seeded_session() -> Db {
+        let db = Db::open_in_memory().await.expect("in-memory database");
+        let conn = db.acquire().await.expect("connection pool");
+        conn.execute(
+            "INSERT INTO session_v2
+               (id, project_id, slug, directory, version, time_created, time_updated)
+             VALUES (?1, 'prj_cut', 'cut', '/tmp/cut', '0.0.0', 1, 1)",
+            [SESSION],
+        )
+        .await
+        .expect("insert session row");
+        conn.execute(
+            "INSERT INTO event_sequence (aggregate_id, seq) VALUES (?1, ?2)",
+            (SESSION, EVENT_WATERMARK),
+        )
+        .await
+        .expect("insert event watermark");
+        drop(conn);
+        for turn in 1..=CARRIED_TURN {
+            insert_turn(&db, turn, turn).await;
+        }
+        db
+    }
+
+    /// The ordinal of the session's committed checkpoint row.
+    async fn checkpoint_seq(db: &Db) -> i64 {
+        let conn = db.acquire().await.expect("connection pool");
+        let mut rows = conn
+            .query(
+                "SELECT seq FROM session_message
+                 WHERE session_id = ?1 AND type = 'compaction'",
+                [SESSION],
+            )
+            .await
+            .expect("query the checkpoint row");
+        rows.next()
+            .await
+            .expect("query the checkpoint row")
+            .expect("the checkpoint row must exist")
+            .get::<i64>(0)
+            .expect("seq column")
+    }
+
+    /// The request the live step assembles from the rows a loader returned.
+    fn render(head: &[Option<&str>], rows: &[Message]) -> Vec<ChatMessage> {
+        build_chat_messages(SYSTEM, "", head, rows)
+    }
+
+    /// How many messages of `request` carry `needle` in their text.
+    fn mentioning(request: &[ChatMessage], needle: &str) -> usize {
+        request
+            .iter()
+            .filter(|message| text_of(message).is_some_and(|text| text.contains(needle)))
+            .count()
+    }
+
+    fn text_of(message: &ChatMessage) -> Option<&str> {
+        match message {
+            ChatMessage::System { content } => Some(content.as_str()),
+            ChatMessage::User { content } => Some(content.as_str()),
+            ChatMessage::Assistant { content, .. } => content.as_deref(),
+            ChatMessage::Tool { content, .. } => Some(content.as_str()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_checkpoint_is_carried_once_and_dropped_after_the_floor_passes_it() {
+        let db = seeded_session().await;
+        // The fold cuts at the head's floor and carries the tail above it
+        // verbatim, so its window ends at the last row it read: nothing past the
+        // checkpoint is hidden, which is what the publish guard demands.
+        let (window, tail) = CheckpointWindow::read_to_end(&db, SESSION, HEAD_FLOOR)
+            .await
+            .expect("read the fold's window");
+        assert_eq!(
+            tail.len(),
+            1,
+            "the fold's window must carry exactly the one row that landed above the floor"
+        );
+        let published = EventBus::new(db.clone())
+            .publish_quiet_checkpoint(
+                SessionEventData::CompactionEnded {
+                    session_id: SESSION.to_owned(),
+                    reason: CompactionReason::Idle,
+                    model: None,
+                    provider_state: None,
+                    provider_context: None,
+                    text: DIGEST.to_owned(),
+                    recent: format!("turn {CARRIED_TURN}"),
+                    cost: None,
+                    tokens: None,
+                },
+                &window,
+            )
+            .await
+            .expect("publish the cut checkpoint");
+        assert!(
+            published,
+            "nothing exists past the row the fold cut at, so the checkpoint must land"
+        );
+        let checkpoint = checkpoint_seq(&db).await;
+        assert!(
+            checkpoint > HEAD_FLOOR,
+            "the checkpoint row is the newest row, above the head's floor {HEAD_FLOOR}: {checkpoint}"
+        );
+
+        // Phase A — the request immediately after the cut. The checkpoint row is
+        // above the floor, so it is inside the window and is rendered; the rows
+        // it stands in for are not rendered beside it.
+        let rows = history::load_overlaid_tail(&db, SESSION, HEAD_FLOOR)
+            .await
+            .expect("load the live tail");
+        let request = render(&[Some(HEAD_BASELINE), Some(HEAD_DELTA)], &rows);
+        assert_eq!(
+            request.len(),
+            4,
+            "system + the two head halves + one checkpoint message: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, CHECKPOINT),
+            1,
+            "the checkpoint row above the floor is sent exactly once: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, DIGEST),
+            1,
+            "the checkpoint's summary — not just its verbatim tail — reaches the request: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, &format!("turn {CARRIED_TURN}")),
+            1,
+            "the tail row the checkpoint carried appears once — inside the checkpoint, not also as its own turn: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, &format!("turn {HEAD_FLOOR}")),
+            0,
+            "a row at or below the floor is represented by the head and never re-sent: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, HEAD_BASELINE),
+            1,
+            "the head's baseline goes out once: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, HEAD_DELTA),
+            1,
+            "the head's delta goes out once: {request:?}"
+        );
+
+        // Phase B — the next turn. The checkpoint is still the render's
+        // boundary, and the new row follows it exactly once.
+        insert_turn(&db, EVENT_WATERMARK + 2, FOLLOWING_TURN).await;
+        let rows = history::load_overlaid_tail(&db, SESSION, HEAD_FLOOR)
+            .await
+            .expect("load the live tail");
+        let request = render(&[Some(HEAD_BASELINE), Some(HEAD_DELTA)], &rows);
+        assert_eq!(
+            request.len(),
+            5,
+            "system + the head halves + the checkpoint + the new turn: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, CHECKPOINT),
+            1,
+            "a later turn must not duplicate the checkpoint: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, DIGEST),
+            1,
+            "the summary keeps reaching the request while the checkpoint stays above the floor: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, &format!("turn {FOLLOWING_TURN}")),
+            1,
+            "the turn after the checkpoint is sent once, as its own row: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, &format!("turn {CARRIED_TURN}")),
+            1,
+            "the carried row is still sent once, and only by the checkpoint: {request:?}"
+        );
+
+        // Phase C — the next cut. The floor has advanced over the checkpoint row,
+        // so it drops out of the window and nothing re-sends the range the head
+        // now covers.
+        let rows = history::load_overlaid_tail(&db, SESSION, checkpoint)
+            .await
+            .expect("load the live tail");
+        let request = render(&[Some(HEAD_BASELINE), Some(HEAD_DELTA)], &rows);
+        assert_eq!(
+            request.len(),
+            4,
+            "system + the head halves + the one row above the new floor: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, CHECKPOINT),
+            0,
+            "once the floor passes it, the checkpoint is not sent at all: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, &format!("turn {CARRIED_TURN}")),
+            0,
+            "the range the head now covers is not re-sent: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, &format!("turn {FOLLOWING_TURN}")),
+            1,
+            "the row above the new floor is sent exactly once: {request:?}"
+        );
+
+        // Phase D — no head at all (`magic_context.enabled = false`): the loader
+        // reads the whole transcript from ordinal 0 and the legacy checkpoint
+        // path still replaces the rows before it. Nothing here assumes a head.
+        let rows = history::load_history_after(&db, SESSION, 0)
+            .await
+            .expect("load the whole transcript");
+        assert_eq!(
+            rows.len(),
+            6,
+            "with no head every row is loaded: turns 1..=4, the checkpoint and the following turn"
+        );
+        let request = render(&[None, None], &rows);
+        assert_eq!(
+            request.len(),
+            3,
+            "system + one checkpoint message + the following turn: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, CHECKPOINT),
+            1,
+            "the legacy checkpoint is still rendered once with no head: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, DIGEST),
+            1,
+            "the legacy checkpoint carries its summary, not only its verbatim tail: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, &format!("turn {CARRIED_TURN}")),
+            1,
+            "the checkpoint's verbatim tail still reaches the request: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, &format!("turn {HEAD_FLOOR}")),
+            0,
+            "the checkpoint replaces the rows it stands in for: {request:?}"
+        );
+        assert_eq!(
+            mentioning(&request, &format!("turn {FOLLOWING_TURN}")),
+            1,
+            "the row after the checkpoint is sent once: {request:?}"
+        );
+    }
+}
