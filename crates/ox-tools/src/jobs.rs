@@ -169,6 +169,9 @@ pub struct JobInfo {
 const MAX_RETAINED_TERMINAL_JOBS: usize = 4096;
 const MAX_SESSION_PARENTS: usize = 4096;
 const MAX_RETAINED_DATABASE_JOBS: usize = MAX_RETAINED_TERMINAL_JOBS;
+/// Recorded on a `running` row that startup settled, so a reader learns why it
+/// never finished.
+const INTERRUPTED_BY_RESTART: &str = "interrupted by restart: no process owns this job";
 
 pub struct Jobs {
     state: Mutex<State>,
@@ -578,15 +581,39 @@ impl Jobs {
         filter_snapshots(&state, filter)
     }
 
-    /// Load durable rows on startup. Running rows remain queryable but no
-    /// process is invented to execute them.
+    /// Load durable rows on startup, settling the rows that still claim to run.
+    ///
+    /// No process owns a `running` row here: this runs once while the server is
+    /// assembled, before any tool dispatches, so the process that wrote such a
+    /// row is gone (a crash, a `kill -9`, or a `cancel` that could only fire a
+    /// callback registered by that process). Left alone the row stays `running`
+    /// forever and reports work nothing can finish, so it is settled as
+    /// cancelled with the reason recorded in `metadata.error`, and written back
+    /// through the same upsert `complete` uses. A failed write is only warned
+    /// about: the row is settled in memory and the next start settles it again.
     pub async fn load(&self, db: &Db) -> anyhow::Result<()> {
         let loaded = load_rows(db).await?;
-        let mut state = self.lock();
-        state
-            .durable
-            .extend(loaded.into_iter().map(|job| (job.id.clone(), job)));
-        trim_durable_jobs(&mut state.durable);
+        let settled = {
+            let mut state = self.lock();
+            let mut settled: Vec<JobSnapshot> = Vec::new();
+            for job in loaded {
+                let job = if job.status == JobStatus::Running {
+                    let job = interrupted(job);
+                    settled.push(job.clone());
+                    job
+                } else {
+                    job
+                };
+                state.durable.insert(job.id.clone(), job);
+            }
+            trim_durable_jobs(&mut state.durable);
+            settled
+        };
+        for job in &settled {
+            if let Err(error) = persist_snapshot(db, job).await {
+                tracing::warn!(job_id = %job.id, %error, "unable to settle an interrupted job row");
+            }
+        }
         Ok(())
     }
 
@@ -784,6 +811,21 @@ async fn decode_rows(rows: &mut ox_db::turso::Rows) -> anyhow::Result<Vec<JobSna
         });
     }
     Ok(loaded)
+}
+
+/// Settle a `running` row recovered by [`Jobs::load`]: the process that owned it
+/// is gone, so nothing can finish it. Cancelled rather than failed — the work was
+/// interrupted, and a round stopped with its subagent is settled the same way.
+fn interrupted(mut job: JobSnapshot) -> JobSnapshot {
+    job.status = JobStatus::Cancelled;
+    job.completed = Some(chrono_millis());
+    if let Some(object) = job.metadata.as_object_mut() {
+        object.insert(
+            "error".to_owned(),
+            Value::String(INTERRUPTED_BY_RESTART.to_owned()),
+        );
+    }
+    job
 }
 
 fn filter_snapshots(state: &State, filter: JobFilter<'_>) -> Vec<JobSnapshot> {

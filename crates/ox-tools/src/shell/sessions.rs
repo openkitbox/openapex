@@ -1207,7 +1207,8 @@ impl ShellSessions {
     /// concurrently, so the whole call is bounded by one [`STOP_GRACE`].
     /// Close process admission and silence only notifications not yet started.
     /// Silencing here does not settle job rows: shutdown is not a round
-    /// boundary (pre-existing gap, tracked separately).
+    /// boundary. A row left `running` because a stop did not finish is settled
+    /// by the next `Jobs::load`, as interrupted by a restart.
     pub fn close(&self) {
         let mut closed = self.closed.lock().unwrap_or_else(|p| p.into_inner());
         *closed = true;

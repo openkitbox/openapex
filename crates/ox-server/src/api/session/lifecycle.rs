@@ -9,6 +9,7 @@ use ox_schema::event::SessionEventData;
 use ox_schema::id;
 use ox_schema::permission::Rule;
 use ox_schema::support::{ForkBoundary, LocationRef, ModelRef, SessionMetadata};
+use ox_tools::jobs::JobStatus;
 
 use super::fork_notice::notice_event;
 use super::response::{
@@ -406,7 +407,9 @@ pub(crate) async fn remove(req: &mut Request, depot: &mut Depot, res: &mut Respo
 /// first), then the root. Every session's running turn is interrupted, then
 /// the background shells the tree owns are stopped together (SIGTERM, SIGKILL
 /// after one grace) and removed, as upstream `Session.remove` →
-/// `jobs.cancelSession` (`packages/core/src/session.ts:395`).
+/// `jobs.cancelSession` (`packages/core/src/session.ts:395`). The durable job row
+/// of every run that stop silenced is settled as cancelled, since a silenced
+/// run never delivers the completion that would have settled it.
 /// Each session then goes through a `SessionDeleted` event
 /// (so the projection, the event log and SSE subscribers all agree), then its
 /// durable event log is purged and the runner forgets it. Spilled subagent
@@ -425,10 +428,19 @@ pub(crate) async fn delete_session_tree(app: &crate::api::AppState, root: &str) 
     for target in &order {
         let _ = app.runner.interrupt(target);
     }
-    let shells = Arc::clone(&app.services().tools.shells);
-    // A deleted tree does not settle the job rows of the runs it silenced; that
-    // existing orphan-row defect is out of scope here.
-    let _ = shells.stop_owned(&order).await;
+    let services = app.services();
+    let shells = Arc::clone(&services.tools.shells);
+    // A silenced run never reaches its completion sink, so its durable job row
+    // is settled here; a run already delivering settles through its own sink
+    // (the rule `runner::reclaim` applies too).
+    let silenced = shells.stop_owned(&order).await;
+    for id in &silenced {
+        services.tools.jobs.complete_current(
+            id,
+            JobStatus::Cancelled,
+            Some("stopped with the deleted session"),
+        );
+    }
     for target in &order {
         shells.clear_environment(target);
     }

@@ -150,8 +150,10 @@ pub trait SubagentSpawner: Send + Sync {
     /// This call settles only the job rows of the runs its stop silenced. A
     /// shell whose job row is registered by a hand-off still in flight when
     /// the stop returns is therefore not settled here and stays a `Running`
-    /// row; session deletion and shutdown share that pre-existing orphan-row
-    /// gap, which is tracked separately.
+    /// row. Deleting a session tree settles the same way (it settles the ids
+    /// its own stop silenced); shutdown cannot settle at all, so a row it
+    /// leaves behind is settled by the next `Jobs::load` as interrupted by a
+    /// restart.
     fn reclaim<'a>(&'a self, session_id: &'a str) -> Reclaim<'a>;
     /// The rows a settled child is judged by: its newest idle row and its
     /// newest [`is_final_reply`] assistant row, each optional. Never the
