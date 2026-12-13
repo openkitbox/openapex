@@ -33,3 +33,32 @@
 - 修复依据仍为上游 `b605335893b91a67bf84b8037e2fbfbffdcb2a23`；ox 对比时的基线 `fc237c1ab2c7617ef6a88a5cff49b32037db3c84` 不变。
 - `crates/ox-server/src/api/session/user_shell.rs:83-107`：仅进程启动失败改为 HTTP 503 `ServiceUnavailableError`，`service: shell`。沿用 ox 不公开底层错误的边界：HTTP 返回固定文案，诊断仍写入日志和原有 synthetic 记录。
 - 临时路由测试：命令启动后 `exit 7` 仍为 204；删除会话工作目录后启动失败，修复前实得 500，修复后断言 503、错误类型、服务名和固定文案通过。临时用例已移除；fmt、ox-server 严格 clippy 与 ox-server 59 项现有测试通过。
+
+## 2026-12-13（已完成，增量 + 客户端侧首次纳入）
+
+- `upstream_head`: `f3c7736940a4996b40608ff394792f1153337856`
+- 基线：`v2.4.1` = `6f0514052a3c859894ad01bb14cc14dda1e44b96`（**更正**：上一条记录的 `upstream_head` `b6410b91…` 在当前仓库 `git cat-file -t` 报 not a valid object name，无法作为基线解析，故本轮从 v2.4.1 重新起算；上一条的结论仍是 2026-12-01 时点的快照）
+- `ox_head`: `e1fbf5fe0d89b6b6d0fe93be90361eb610470709`
+- 对比范围：① server —— `packages/protocol/openapi.json` 的 `v2.4.1 → HEAD` 增量，加上 ox `crates/ox-server/src/api.rs` 全量路由（87 条字面量）与上游 173 条 path 的并差；② **client —— 首次评估 `packages/cli-rs` 18 个 crate 的能力面与 ox 的装配差异**
+- 差异摘要（server）：`paths_added 28 / paths_removed 1 / operations_added 38 / operations_removed 1 / operations_changed 88 / schemas_added 89 / schemas_changed 27`。88 条 changed 中 72 条只是 `location` query 的 description 文字变化，无 wire 行为。
+- 差异摘要（可用性）：92 条上游 path 无 ox 路由，其中 **24 个 operation / 11 个家族被内嵌 TUI 实际调用**，余 68 条只有 app/desktop/CLI 或无客户端。
+- 逐项决策（TUI 可见，已核实调用点）：
+  - **建议补（小）**：`POST /api/experimental/automation/{id}/run`（`tui/src/dialogs/automations/mod.rs:174` vs `crates/ox-server/src/api/automation.rs` 无 run）；`GET /api/websearch/provider`（`store/src/driver/requests.rs:875`；ox 无 websearch 工具，仅 `webfetch`，故影响为空）。
+  - **建议补（中）**：`GET /api/session/{sid}/diff`（`tui/src/plugins/diffs/load.rs:54`、`feature-plugins/system/diff-viewer.tsx:152`；ox 只有语义不同的 `/api/vcs/diff`）。
+  - **需决策（体量大，终端/媒体族）**：`/api/experimental/persistent-pty*`（`tui/src/terminal/mod.rs:308` 建终端）、`/api/experimental/session/{sid}/terminal`（`terminal/mod.rs:233`）、`/api/experimental/client-mcp`（`tui/src/app.rs:88`，agent 终端工具）、`GET /api/experimental/media/{hash}`（`tui/src/media/files.rs:217,429`；ox 的 `/ox/session/{sid}/media/{messageID}` 形状不同，不可替代）。这四条决定内嵌 TUI 的终端面板与图内图片预览能不能用。
+  - **暂不做**：`/api/credential`×5 与 `/api/integration/{id}/connect/{oauth,command,external}`×8（integration 对话框；与记忆 #188 connect 暂停一致）、`POST /api/pair`（`tui/src/dialogs/pair.rs:74`）、`/api/plugin/{check,update}`（ox 无 npm 插件加载，`crates/ox-server/src/api/compat.rs:162` 的 plugin 目录恒空）。
+  - **忽略（TUI 无调用）**：`/api/config/shell`、`/api/pty`×5、`/api/agent/{id}`、`/api/provider/{id}`、`PATCH /api/project/{id}`、`/api/debug/*`、`/api/session/{sid}/context`、`/auth/connect/{code}`，以及 artifacts/blob/generate/voice/space/push/machine/secret/flag/fs-watch/browser-tunnel/mcp-app/skill-file 共 47 条（仅 app/desktop/cli 调用）。
+- 逐项决策（已有端点的行为差异）：
+  - `GET /api/provider`：上游 `Provider.Info` 新增 `experimental`，ox 不出（`crates/ox-server/src/api.rs:906-961`）→ TUI `rich_media` flag 取不到（`media/mod.rs:471`），该 flag release 默认关（`local/src/flag.rs:44-72`），影响低，记为可忽略。
+  - `GET /api/config`：同 payload 缺 `experimental`/`shell`/`model`/`identities`，TUI 只在 experiments 对话框读，无失败面。
+  - `GET /api/event`：`types` 枚举 +3，ox 只读 `session`/`after`（`api/event.rs:92-122`），无影响。
+  - `Session.Message.Assistant +credentialID`、`ToolState.Running +data`：仅请求侧/渲染未读取，非用户可见。
+  - 503（fs/pty/shell 关闭中）对应 ox 的 `reject_when_closing`（`api.rs:1034,1049`）；`prompt` 的 502 `SkillLoadError` 无 ox 对应路径（ox 不加载 MCP skill），沿用 2026-12-01 的裁决。
+- 逐项决策（client / cli-rs，台账首次记录）：
+  - ox 只依赖 `opencode-{api,latex,local,mermaid,store,tui}`（`crates/ox-client/Cargo.toml:20-25`，tui 为 `default-features = false`）；`tui` 的默认特性 `["ts","script"]` 因此全关（`packages/cli-rs/crates/tui/Cargo.toml:44-49`），外部 TS/脚本插件的 loader 对每个 target 直接 skipped；`/api/plugin` 恒返回空数组（`crates/ox-server/src/api/compat.rs:162`）。
+  - 入口层自研：`opencode-rs` 只有 `serve|acp`（`src/main.rs:63-88`），`opencode` 只有 `--server/--directory/-h/-V`（`src/bin/opencode.rs:28`）；上游 cli 的 27 个子命令与 `-c/-s/-m/--agent/--prompt/--auto` 在 ox 无入口，但对应 HTTP 端点多数已在 ox server 实现（缺的是壳）。
+  - `Deps.route` 恒 `Route::Home`、`Deps.continue_` 恒 `false`（`crates/ox-client/src/lib.rs`），`Args.flags` 未透传。
+  - ACP：ox 用 `crates/ox-acp` 替代上游 `packages/cli-rs/crates/acp`；上游 `session/fork` 与 `_session/steering` 无对应。
+  - 可忽略：parity（测试工具）、auth/login（凭据即 `ox.toml`）、upgrade/uninstall、debug heap-dump、`--standalone`、`--no-plugins`。
+- 证据文件：`~/.ox/tmp/parity-2026-12-13/{old.json,new.json,diff.txt,server-gaps.md,cli-rs-gaps.md}`。
+- 未核实项：终端族是否经隐藏路径被调用（`persistent_pty_remove` 全局无命中）；`ToolState.Running.data` 是否进渲染；ox `session/{id}/shell` 的 409 触发条件未逐 handler 核对；上游 `serve/uninstall/plugin` 子命令是 `delegate::forward` 到 TS 二进制（`cli/src/commands/serve.rs:10`），其真实行为未核对；未跑任何服务冒烟，结论均来自源码与生成客户端对照。
