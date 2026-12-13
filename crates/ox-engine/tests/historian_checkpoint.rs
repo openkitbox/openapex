@@ -20,6 +20,10 @@ fn skill() -> Value {
     json!({"type": "skill", "id": "after", "time": {"created": 2}, "skill": "s", "name": "n", "text": "after"})
 }
 
+fn skill_text(text: &str) -> Value {
+    json!({"type": "skill", "id": "block", "time": {"created": 2}, "skill": "s", "name": "n", "text": text})
+}
+
 #[test]
 fn completed_checkpoint_preserves_multiline_content_and_ordinals() {
     let summary = "  标题\n    缩进  空格\n\n结尾  ";
@@ -52,10 +56,12 @@ fn oversized_checkpoint_never_advances_coverage() {
         ChunkLimits {
             request: 100,
             context: usize::MAX,
+            blocks: usize::MAX,
         },
         ChunkLimits {
             request: usize::MAX,
             context: 100,
+            blocks: usize::MAX,
         },
     ] {
         assert!(historian::chunk(&rows, 1, 2, limits, &count).is_none());
@@ -68,10 +74,12 @@ fn oversized_checkpoint_never_advances_coverage() {
         ChunkLimits {
             request: 100,
             context: usize::MAX,
+            blocks: usize::MAX,
         },
         ChunkLimits {
             request: usize::MAX,
             context: 100,
+            blocks: usize::MAX,
         },
     ] {
         let chunk = historian::chunk(&rows, 1, 3, limits, &count).expect("earlier block fits");
@@ -97,6 +105,7 @@ fn fitting_checkpoints_can_be_processed_in_successive_chunks() {
         ChunkLimits {
             request: 70,
             context: usize::MAX,
+            blocks: usize::MAX,
         },
         &count,
     )
@@ -109,6 +118,7 @@ fn fitting_checkpoints_can_be_processed_in_successive_chunks() {
         ChunkLimits {
             request: 100,
             context: usize::MAX,
+            blocks: usize::MAX,
         },
         &count,
     )
@@ -116,4 +126,77 @@ fn fitting_checkpoints_can_be_processed_in_successive_chunks() {
     assert!(second.text.contains("一\n  二"));
     assert!(second.text.contains("三\n四"));
     assert!(*second.covered.end() >= 2);
+}
+
+#[test]
+fn block_ceiling_cuts_the_chunk_at_a_block_boundary() {
+    // Four blocks: the roles alternate, so no two consecutive rows merge into a
+    // single block and the emitted line count is the block count.
+    let rows = vec![
+        (1, skill_text("first")),
+        (
+            2,
+            checkpoint("completed", "second summary", "second recent"),
+        ),
+        (3, skill_text("third")),
+        (
+            4,
+            checkpoint("completed", "fourth summary", "fourth recent"),
+        ),
+    ];
+    let count = |text: &str| text.len();
+    let whole =
+        historian::chunk(&rows, 1, 5, ChunkLimits::unbounded(), &count).expect("whole tail");
+    assert_eq!(
+        whole.blocks.len(),
+        4,
+        "unbounded keeps every block: {}",
+        whole.text
+    );
+    assert_eq!(
+        whole.covered,
+        1..=4,
+        "unbounded covers the whole tail: {}",
+        whole.text
+    );
+    let capped = historian::chunk(
+        &rows,
+        1,
+        5,
+        ChunkLimits {
+            request: usize::MAX,
+            context: usize::MAX,
+            blocks: 2,
+        },
+        &count,
+    )
+    .expect("two blocks fit");
+    assert_eq!(
+        capped.blocks.len(),
+        2,
+        "the blocks ceiling admits exactly two lines: {}",
+        capped.text
+    );
+    assert_eq!(
+        *capped.covered.end(),
+        capped.blocks[1].end_ordinal,
+        "coverage ends where the last emitted block ends: {}",
+        capped.text
+    );
+    assert_eq!(
+        *capped.covered.end(),
+        2,
+        "the cut falls at the second block's boundary: {}",
+        capped.text
+    );
+    assert!(
+        !capped.text.contains("third"),
+        "a capped chunk is a prefix of the uncapped one: {}",
+        capped.text
+    );
+    assert!(
+        !capped.text.contains("fourth summary"),
+        "the fourth block was never emitted: {}",
+        capped.text
+    );
 }

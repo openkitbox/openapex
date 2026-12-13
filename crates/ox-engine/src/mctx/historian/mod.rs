@@ -112,6 +112,15 @@
 //!   the next available model with the repair prompt. ox's [`run`] drives one
 //!   model, so the bound is the local [`HISTORIAN_MAX_ATTEMPTS`] and every
 //!   attempt goes to the same model.
+//! - **A validation-rejected fold shrinks its chunk.** The reference abandons
+//!   the firing with a failure backoff and re-asks the same chunk on the next
+//!   firing (`mc-module/src/historian.rs::completion_failure_backoff_at_ms`),
+//!   which has no convergence guarantee: a chunk too large to type into a valid
+//!   document is re-derived at least as large, so the session can stay above the
+//!   band indefinitely. ox halves the chunk's block ceiling and retries at the
+//!   same floor (`historian_trigger.rs` `MAX_SHRINKS_PER_EVENT`), a deliberate
+//!   enhancement: an event then either publishes a fold or ends after a bounded
+//!   number of attempts.
 //! - **Tool-arc metadata is not reconstructed.** The reference's chunk carries
 //!   `tool_only_ranges` and `completed_tool_arcs`, derived from the raw
 //!   invocation/result pairs in its coverage window; ox's [`Chunk`] (Task 6a)

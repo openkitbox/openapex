@@ -27,10 +27,20 @@
 //! provider's usage number is stale until the next completion and re-reading it
 //! would show the same pressure forever. That estimate is a lower bound: it
 //! does not count the compartment summaries added back into `m[0]`.
-//! [`MAX_FOLDS_PER_EVENT`] bounds what one event may spend. Each pass
-//! deliberately re-renders the remaining tail in memory, up to four times per
-//! event; the trade is repeated estimation work for correctness, not a memory
-//! leak.
+//! [`MAX_FOLDS_PER_EVENT`] bounds the folds one event may publish and
+//! [`MAX_SHRINKS_PER_EVENT`] bounds the retries a rejection may add. Each pass
+//! deliberately re-renders the remaining tail in memory and may spend up to
+//! `HISTORIAN_MAX_ATTEMPTS` repair completions on it, so one event is bounded
+//! by nine passes and twenty-seven completions; the trade is repeated
+//! estimation work for correctness, not a memory leak.
+//!
+//! A fold whose document does not validate converges instead of repeating: one
+//! completion cannot legally emit a valid document for an unbounded number of
+//! blocks, so a rejection halves the chunk's block ceiling
+//! ([`smaller_block_ceiling`], [`MAX_SHRINKS_PER_EVENT`] times at most) and the
+//! event retries at the same floor, where coverage has not advanced. An event
+//! therefore either publishes at least one fold or ends after a bounded number
+//! of attempts, and it never re-asks an unchanged chunk.
 
 use std::sync::Arc;
 
@@ -64,6 +74,30 @@ use ox_schema::support::ModelRef;
 /// window; the cap is what bounds the hidden-completion cost of a single event
 /// when the tail keeps offering foldable history.
 const MAX_FOLDS_PER_EVENT: usize = 4;
+
+/// How many times one rejected fold may shrink its chunk before the event
+/// gives up. Halving is the ladder: a 51-block chunk becomes 25 → 12 → 6 → 3,
+/// and a chunk of 16 or fewer blocks reaches a single block — the smallest
+/// legal document — within the same bound. The cap is what keeps a model that
+/// keeps rejecting from buying unbounded hidden completions per event.
+const MAX_SHRINKS_PER_EVENT: usize = 4;
+
+/// The block ceiling the next attempt is cut under after `shrinks_used`
+/// rejections — the only decision in the shrink ladder, so it is pure and
+/// testable without a session.
+///
+/// `None` means the chunk cannot shrink any further: the event has spent
+/// [`MAX_SHRINKS_PER_EVENT`], or halving would not produce a smaller non-empty
+/// ceiling (a one-block chunk is the smallest legal document, and a zero-block
+/// chunk folds nothing at all).
+#[must_use]
+fn smaller_block_ceiling(blocks: usize, shrinks_used: usize) -> Option<usize> {
+    if shrinks_used >= MAX_SHRINKS_PER_EVENT {
+        return None;
+    }
+    let next = blocks / 2;
+    (next >= 1 && next < blocks).then_some(next)
+}
 
 /// Whether one pressure event folds another chunk or stops, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -770,7 +804,9 @@ struct Firing<'a> {
     project: &'a str,
     /// The session's provider ÷ local token ratio
     /// ([`crate::mctx::calibration`]): every count this decision takes is scaled
-    /// by it, because both `ChunkLimits` ceilings are in provider tokens.
+    /// by it, because the two token ceilings of `ChunkLimits` are in provider
+    /// tokens. Its third ceiling counts blocks, which is not a token count and
+    /// so does not pass through the ratio.
     ratio: f64,
     /// Per-session calibration keyed by the exact provider/model identity.
     calibrations: &'a calibration::Store,
@@ -844,6 +880,14 @@ impl Firing<'_> {
         // session fold thirty times".
         let mut first_trigger: Option<historian::Trigger> = None;
         let mut first_foldable: Option<usize> = None;
+        // The shrink ladder's state for this event: the block ceiling the next
+        // chunk is cut under (`None` = the token ceilings alone), and how many
+        // rejections have already shrunk it. A *successful* fold deliberately
+        // resets neither — the rest of the event keeps the block count that
+        // demonstrably validated, and the retry total stays bounded per event
+        // rather than per fold.
+        let mut block_ceiling: Option<usize> = None;
+        let mut shrinks: usize = 0;
         loop {
             // Zero-copy: re-measure the tail above the current floor as a
             // subslice of the rows already loaded — no fresh load, no clone.
@@ -922,6 +966,7 @@ impl Firing<'_> {
                 ChunkLimits {
                     request: budget.historian_chunk as usize,
                     context: foldable,
+                    blocks: block_ceiling.unwrap_or(usize::MAX),
                 },
                 &count,
             ) else {
@@ -981,6 +1026,32 @@ impl Firing<'_> {
                     break;
                 }
                 Err(error) => {
+                    // A rejected document is a *size* failure, not a transient
+                    // one: re-asking the same chunk buys the same rejection, and
+                    // the next step boundary would only re-derive it at least as
+                    // large. Shrink the block ceiling and retry at the same
+                    // floor — coverage does not advance, so nothing is skipped,
+                    // and the next attempt has a smaller document to produce.
+                    // `historian::run` wraps the validator's message in
+                    // `ValidationFailure`, which is what tells a rejection apart
+                    // from a transport failure.
+                    let rejected = error.is::<historian::ValidationFailure>();
+                    if rejected
+                        && let Some(next) = smaller_block_ceiling(chunk.blocks.len(), shrinks)
+                    {
+                        block_ceiling = Some(next);
+                        shrinks += 1;
+                        tracing::warn!(
+                            session = %session_id,
+                            chunk = %format!("{}..{}", chunk.covered.start(), chunk.covered.end()),
+                            blocks = chunk.blocks.len(),
+                            retry_blocks = next,
+                            shrinks,
+                            error = %error,
+                            "historian fold rejected; shrinking the chunk"
+                        );
+                        continue;
+                    }
                     let covered_so_far = event.covered().map_or_else(
                         || "none".to_owned(),
                         |(first, last)| format!("{first}..{last}"),
@@ -993,12 +1064,21 @@ impl Firing<'_> {
                         // first-fold failure from a later one.
                         chunk = %format!("{}..{}", chunk.covered.start(), chunk.covered.end()),
                         covered = %covered_so_far,
+                        // The terminal line names the smallest chunk that was
+                        // rejected and how many shrinks it took to reach it.
+                        blocks = chunk.blocks.len(),
+                        shrinks,
                         error = %error,
                         "historian event stopped by a failed fold"
                     );
                     break;
                 }
             };
+            // Coverage advances, and the shrink state deliberately does not move:
+            // the block ceiling that just validated stays in force for the rest
+            // of this event, and `shrinks` keeps counting against
+            // `MAX_SHRINKS_PER_EVENT` across folds, so a later rejection cannot
+            // restart the ladder.
             event.record(*chunk.covered.start(), &executed);
         }
         let folds = event.folds();
@@ -1085,6 +1165,7 @@ impl Firing<'_> {
             ChunkLimits {
                 request: budget.historian_chunk as usize,
                 context: foldable,
+                blocks: usize::MAX,
             },
             &count,
         ) else {
@@ -1370,7 +1451,17 @@ fn checkpoint_chunk<'a>(
     request: usize,
     count: &dyn Fn(&str) -> usize,
 ) -> Option<(historian::Chunk, &'a serde_json::Value)> {
-    historian::oversized_checkpoint(rows, start, end, ChunkLimits { request, context }, count)
+    historian::oversized_checkpoint(
+        rows,
+        start,
+        end,
+        ChunkLimits {
+            request,
+            context,
+            blocks: usize::MAX,
+        },
+        count,
+    )
 }
 
 /// Resolve the last row this run actually published, never the requested chunk.
@@ -1407,4 +1498,41 @@ struct Published {
     covered: String,
     /// Compartments the event or patch published.
     compartments: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ladder halves and stops. 51 is the production chunk whose document
+    /// could not validate; one block is the smallest legal document, so the
+    /// ladder must terminate there rather than shrink forever.
+    #[test]
+    fn smaller_block_ceiling_halves_then_stops() {
+        assert_eq!(
+            smaller_block_ceiling(51, 0),
+            Some(25),
+            "the first shrink must halve 51 blocks, otherwise the ladder never descends"
+        );
+        assert_eq!(
+            smaller_block_ceiling(2, 0),
+            Some(1),
+            "a two-block chunk must be able to shrink to the smallest legal document"
+        );
+        assert_eq!(
+            smaller_block_ceiling(1, 0),
+            None,
+            "one block is the smallest legal document, so it must not shrink to zero"
+        );
+        assert_eq!(
+            smaller_block_ceiling(0, 0),
+            None,
+            "an empty chunk folds nothing, so halving it must not retry forever"
+        );
+        assert_eq!(
+            smaller_block_ceiling(51, MAX_SHRINKS_PER_EVENT),
+            None,
+            "the ladder must stop once MAX_SHRINKS_PER_EVENT shrinks are spent"
+        );
+    }
 }

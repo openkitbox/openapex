@@ -256,13 +256,14 @@ pub struct ChunkBlock {
     pub role: &'static str,
 }
 
-/// The two ceilings a chunk is cut against.
+/// The three ceilings a chunk is cut against.
 ///
 /// They are deliberately different units — [`Self::request`] counts the rendered
 /// transcript the historian is sent, [`Self::context`] counts what the region
-/// cost the conversation (a tool result is one `TC:` line but was read in full) —
-/// so they are named at the boundary instead of passed as two bare `usize`s a
-/// caller could swap without the compiler noticing.
+/// cost the conversation (a tool result is one `TC:` line but was read in full),
+/// [`Self::blocks`] counts the emitted transcript lines themselves — so they are
+/// named at the boundary instead of passed as three bare `usize`s a caller could
+/// swap without the compiler noticing.
 #[derive(Debug, Clone, Copy)]
 pub struct ChunkLimits {
     /// Rendered tokens the request may hold: [`Chunk::token_estimate`].
@@ -270,6 +271,12 @@ pub struct ChunkLimits {
     /// Tokens the region may cost the conversation: [`Chunk::context_tokens`].
     /// Absolute — a block that would cross it is never admitted.
     pub context: usize,
+    /// Emitted blocks (rendered transcript lines) one run may be asked to
+    /// summarize — a third ceiling in a different unit again, counted neither in
+    /// request tokens nor in conversation tokens. The model must emit at least
+    /// one compartment per block, so one completion cannot cover an unbounded
+    /// number of them.
+    pub blocks: usize,
 }
 
 impl ChunkLimits {
@@ -279,6 +286,7 @@ impl ChunkLimits {
         Self {
             request: usize::MAX,
             context: usize::MAX,
+            blocks: usize::MAX,
         }
     }
 }
@@ -292,23 +300,24 @@ impl ChunkLimits {
 ///
 /// Ported from `historian_chunk.rs::Builder`: messages are grouped into blocks
 /// of consecutive same-role messages, a block is emitted whole or not at all,
-/// and the run stops at the first block that would cross the request budget
-/// (unless nothing has been emitted yet, in which case a single oversize block
-/// is admitted, except checkpoints, which must fit the request budget). Returning
-/// `None` means the eligible range held nothing worth a run, its first message
-/// crosses the context ceiling, or a checkpoint crosses the request ceiling.
+/// and the run stops at the first block that would cross the request budget or
+/// exhaust the block ceiling (unless nothing has been emitted yet, in which
+/// case a single oversize block is admitted, except checkpoints, which must fit
+/// the request budget). Returning `None` means the eligible range held nothing
+/// worth a run, its first message crosses the context ceiling, a checkpoint
+/// crosses the request ceiling, or the block ceiling is zero.
 ///
-/// See [`ChunkLimits`] for the two ceilings. The context one is absolute: a
+/// See [`ChunkLimits`] for the three ceilings. The context one is absolute: a
 /// block that would cross it is never admitted, not even as the first one.
 ///
 /// A same-role run is cut at a message boundary before it would cross either
-/// ceiling (the reference keeps the run whole; ox cuts it so an agent's long
+/// token ceiling (the reference keeps the run whole; ox cuts it so an agent's long
 /// autonomous stretch cannot stall the fold behind one unadmittable block).
 /// Under [`ChunkLimits::unbounded`] nothing is ever cut.
 ///
 /// `count_tokens` is the session's calibrated counter
-/// ([`crate::mctx::tokens::counter_fn`]). Both ceilings come from the model
-/// window — provider tokens — so the rendered text and the collapsed tool
+/// ([`crate::mctx::tokens::counter_fn`]). Both token ceilings come from the
+/// model window — provider tokens — so the rendered text and the collapsed tool
 /// bodies must be measured in the same unit; counting them with the raw
 /// `bytes / 4` estimate would compare two different scales.
 pub fn chunk(
@@ -612,6 +621,14 @@ impl<'a> Builder<'a> {
                     "historian checkpoint exceeds remaining request budget; coverage not advanced"
                 );
             }
+            self.current = Some(block);
+            return false;
+        }
+        // The block count is its own axis: no amount of request or context
+        // budget left makes one completion able to summarize this many blocks,
+        // because the model owes at least one compartment per block. Tested
+        // before emitting, so a zero ceiling admits nothing at all.
+        if self.blocks.len() >= self.limits.blocks {
             self.current = Some(block);
             return false;
         }
