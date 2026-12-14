@@ -836,19 +836,26 @@ pub(crate) async fn summarize(
         let recall = if ctx.config.magic_context.enabled
             && matches!(rows.last(), Some(Message::User { .. }))
         {
-            super::step::recall_block(ctx, &rows, head.tail_context.as_deref()).await
+            super::step::recall_block(ctx, &rows, head.context_snapshot.as_deref()).await
         } else {
             None
         };
+        let context_update = crate::runner::context_updates::preview(
+            &ctx.db,
+            &ctx.session_id,
+            head.context_snapshot.as_deref(),
+            &rows,
+        )
+        .await;
         let tools = ctx.tools.definitions_shared();
-        let request = build_prefixed_summary_request(
+        let mut request = build_prefixed_summary_request(
             PrefixRequest {
                 model,
                 system_static: system_static.as_ref(),
                 instructions: instructions.as_ref(),
                 head: &[head.m0.as_deref(), head.m1.as_deref()],
                 region: &rows,
-                tail: head.tail_context.as_deref(),
+                tail: context_update.as_ref().map(|plan| plan.text.as_str()),
                 instruction_update: instruction_update.as_deref(),
                 recall: recall.as_deref(),
                 tools: &tools,
@@ -858,11 +865,14 @@ pub(crate) async fn summarize(
             },
             &ctx.session_id,
         );
+        super::output_budget::apply_relief_preview(&ctx.db, &ctx.session_id, &mut request.messages)
+            .await
+            .map_err(|error| unknown_error(error.to_string()))?;
         let layout = prefixed_wire_layout(
             &request,
             instructions.as_ref(),
             &[head.m0.as_deref(), head.m1.as_deref()],
-            head.tail_context.as_deref(),
+            context_update.as_ref().map(|plan| plan.text.as_str()),
         );
         summarized_reply(
             ctx,
@@ -882,7 +892,7 @@ pub(crate) async fn summarize(
             &ctx.session_id,
             head.m0.as_deref(),
             head.m1.as_deref(),
-            head.tail_context.as_deref(),
+            None,
             &rows,
         );
         let layout = WireLayout::flat_hidden(request.messages.len());
@@ -2323,51 +2333,62 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
         tracing::debug!(session = %ctx.session_id, ?cheap_decision, "background fold skipped before mctx pass");
         return Ok(None);
     }
-    // The cut: when the head already carries history past the last checkpoint,
-    // the checkpoint is a bounded digest of the published compartments — no
-    // completion, no re-summarised history. `covered_through` is the only
-    // authority for how far the head reaches; this fold never estimates it.
-    // mctx off means no head is rendered, so there is nothing to cut against and
-    // the summary path below stays in charge.
+    // The cut: when published compartments already carry history past the last
+    // checkpoint, the checkpoint is a bounded digest of those compartments — no
+    // completion, no re-summarised history. The digest reads the compartment
+    // rows directly, never m[1]: m[1] is now the constant placeholder, so the
+    // waiting compartments are the authoritative source for the cut summary.
+    // `covered_through` remains the durable head floor; the cut may stand at
+    // the newest live compartment coverage above it.
     //
     // Floor 0 means the head covers nothing — the normal frozen floor of a
     // session whose first compartment has not been published yet. A cut
     // there would claim coverage that never happened and flatten the whole
     // tail into `recent`, so 0 never takes the cut arm; a pressure fold skips,
     // while budget/recovery may still template-fold past a newer checkpoint.
-    if ctx.config.magic_context.enabled
-        && let Some(covered) = crate::mctx::cut::covered_through(&ctx.db, &ctx.session_id).await?
-    {
-        match head_coverage_gate(trigger, covered, checkpoint, latest) {
-            HeadCoverageGate::Cut => {
-                return cut_fold(
-                    ctx,
-                    model,
-                    covered,
-                    checkpoint,
-                    started_at,
-                    &count_tokens,
-                    ratio,
-                )
-                .await;
-            }
-            HeadCoverageGate::Skip => {
-                tracing::info!(
-                    session = %ctx.session_id,
-                    covered,
-                    checkpoint,
-                    "background fold skipped: head has not advanced"
-                );
-                return Ok(None);
-            }
-            HeadCoverageGate::Template => {
-                tracing::info!(
-                    session = %ctx.session_id,
-                    trigger = ?trigger,
-                    covered,
-                    checkpoint,
-                    "background fold falling back to template: head has not advanced past checkpoint"
-                );
+    if ctx.config.magic_context.enabled {
+        let compartments = crate::mctx::compartments::load(&ctx.db, &ctx.session_id).await?;
+        let compartment_coverage = compartments
+            .iter()
+            .filter_map(crate::mctx::compartments::Compartment::end_ordinal)
+            .filter(|end| *end <= latest)
+            .max()
+            .unwrap_or(0);
+        let covered = crate::mctx::cut::covered_through(&ctx.db, &ctx.session_id)
+            .await?
+            .map(|floor| floor.max(compartment_coverage));
+        if let Some(covered) = covered {
+            match head_coverage_gate(trigger, covered, checkpoint, latest) {
+                HeadCoverageGate::Cut => {
+                    return cut_fold(
+                        ctx,
+                        model,
+                        covered,
+                        checkpoint,
+                        started_at,
+                        &count_tokens,
+                        ratio,
+                    )
+                    .await;
+                }
+                HeadCoverageGate::Skip => {
+                    tracing::info!(
+                        session = %ctx.session_id,
+                        covered,
+                        checkpoint,
+                        "background fold skipped: head has not advanced"
+                    );
+                    return Ok(None);
+                }
+                HeadCoverageGate::Template => {
+                    tracing::info!(
+                        session = %ctx.session_id,
+                        trigger = ?trigger,
+                        covered,
+                        checkpoint,
+                        "background fold falling back to template: head has not advanced past checkpoint"
+                    );
+                }
             }
         }
     }
@@ -2376,10 +2397,7 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
     // candidate. It is never called a second time without a patch in between.
     let (head_summary, head_floor) = if ctx.config.magic_context.enabled {
         let head = super::step::mctx_head(ctx, budget, &session_model).await;
-        (
-            checkpoint_head_summary(head.m0, head.m1.as_deref()),
-            head.floor,
-        )
+        (checkpoint_head_summary(head.m0), head.floor)
     } else {
         (None, 0)
     };
@@ -2476,29 +2494,11 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
     }
 }
 
-/// Extract only session history: memory, notes and the index are re-injected
-/// separately on live requests and must not be frozen into the checkpoint.
-/// Renderer-escaped compartment bodies cannot forge these literal tags.
-fn checkpoint_head_summary(mut m0: Option<String>, m1: Option<&str>) -> Option<String> {
-    let summary = m0.as_mut()?;
-    let delta = m1?;
-    const OPEN: &str = "<new-compartments>";
-    const CLOSE: &str = "</new-compartments>";
-    if let Some(start) = delta.find(OPEN) {
-        let rest = &delta[start + OPEN.len()..];
-        let end = rest.find(CLOSE)?;
-        if delta[..start].contains(CLOSE)
-            || rest[end + CLOSE.len()..].contains(OPEN)
-            || rest[..end].contains(OPEN)
-            || rest[end + CLOSE.len()..].contains(CLOSE)
-        {
-            return None;
-        }
-        summary.push_str("\n\n");
-        summary.push_str(&delta[start..start + OPEN.len() + end + CLOSE.len()]);
-    } else if delta.contains(CLOSE) {
-        return None;
-    }
+/// The head fast-path summary. m[0] is the frozen baseline and already
+/// contains every covered compartment; m[1] is only the constant placeholder,
+/// so there is no `<new-compartments>` delta to extract. Quiet cuts derive
+/// their digest from the compartment rows directly in [`cut_fold`].
+fn checkpoint_head_summary(m0: Option<String>) -> Option<String> {
     m0
 }
 
@@ -2545,7 +2545,7 @@ async fn select_checkpoint_source(
     }
     let head = super::step::mctx_head(ctx, budget, model).await;
     let floor = head.floor;
-    let Some(summary) = checkpoint_head_summary(head.m0, head.m1.as_deref()) else {
+    let Some(summary) = checkpoint_head_summary(head.m0) else {
         return Ok(CheckpointPlan::Template);
     };
     let tail = super::step::rows_after_with_seq(&ctx.db, &ctx.session_id, floor).await?;
@@ -2929,7 +2929,8 @@ mod tests {
         let instructions = "frozen instruction baseline";
         let m0 = Some("<session-history>m0</session-history>");
         let m1 = Some("<new-compartments>m1</new-compartments>");
-        let tail = Some("<project-memory>tail memory</project-memory>");
+        let tail_text = "<project-memory>tail memory</project-memory>";
+        let tail = Some(tail_text);
         let instruction_update = Some("## Updated instructions\n- rule added mid-turn");
         let recall = "<recall>\nPossibly relevant context retrieved automatically for this turn (the user did not quote it):\n- [memory] #7: keep the prefix stable\n</recall>";
         let (tool_message, output) = long_tool_row();
@@ -2966,9 +2967,13 @@ mod tests {
         super::super::instructions::insert_update(&mut live, instruction_update.map(str::to_owned));
         assert!(
             super::super::step::append_recall_block(&mut live, recall).is_some(),
-            "the live path appends recall to the trailing plain-text user prompt"
+            "the live path appends recall as its own user message"
         );
-        super::super::step::append_tail_context(&mut live, tail.map(str::to_owned));
+        if let Some(tail) = tail {
+            live.push(ox_llm::chat_completions::wire::ChatMessage::user(
+                tail.to_owned(),
+            ));
+        }
         assert_eq!(
             request.messages.len(),
             live.len() + 1,
@@ -2996,14 +3001,43 @@ mod tests {
                 matches!(
                     message,
                     ChatMessage::User { content: UserContent::Text(text) }
-                        if text.starts_with("please summarize") && text.ends_with(recall)
+                        if text == "please summarize"
                 )
             })
-            .expect("recall is appended to the trailing user prompt");
+            .expect("the trailing user prompt keeps its original bytes");
+        assert!(
+            update_index > trailing_prompt_index,
+            "instruction update is appended after the transcript, matching its persisted seq order"
+        );
+        let recall_index = request
+            .messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ChatMessage::User { content: UserContent::Text(text) } if text == recall
+                )
+            })
+            .expect("recall is appended as its own persisted row");
         assert_eq!(
+            recall_index,
             update_index + 1,
-            trailing_prompt_index,
-            "instruction update is inserted immediately before the trailing prompt"
+            "recall follows the instruction update in durable seq order"
+        );
+        let tail_index = request
+            .messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ChatMessage::User { content: UserContent::Text(text) } if text == tail_text
+                )
+            })
+            .expect("context update follows recall");
+        assert_eq!(
+            tail_index,
+            recall_index + 1,
+            "context update is the last prefix layer before the hidden instruction"
         );
         let Some(ChatMessage::User { content }) = request.messages.last() else {
             panic!("the summary instruction must be the final user turn");
@@ -3072,13 +3106,8 @@ mod tests {
             matches!(&request.messages[0], ChatMessage::System { content } if content.is_empty()),
             "empty static layer remains the leading system message"
         );
-        assert!(
-            matches!(&request.messages[1], ChatMessage::System { content } if content == update),
-            "instruction update is inserted before the trailing prompt: {:?}",
-            request.messages
-        );
-        let Some(ChatMessage::User { content }) = request.messages.get(2) else {
-            panic!("the media-bearing user row follows the update");
+        let Some(ChatMessage::User { content }) = request.messages.get(1) else {
+            panic!("the media-bearing user row follows the leading system message");
         };
         let UserContent::Parts(parts) = content else {
             panic!("media row must stay parts-list content");
@@ -3091,13 +3120,25 @@ mod tests {
             "recall must not be appended to a parts-list user turn: {:?}",
             request.messages
         );
+        assert!(
+            matches!(&request.messages[2], ChatMessage::System { content } if content == update),
+            "instruction update is appended after the transcript: {:?}",
+            request.messages
+        );
         let Some(ChatMessage::User {
-            content: UserContent::Text(tail_text),
+            content: UserContent::Text(recall_text),
         }) = request.messages.get(3)
         else {
-            panic!("tail follows the transcript");
+            panic!("recall follows the instruction update as its own user message");
         };
-        assert_eq!(tail_text, tail, "tail is pushed after the transcript");
+        assert_eq!(recall_text, recall, "recall is a separate appended message");
+        let Some(ChatMessage::User {
+            content: UserContent::Text(tail_text),
+        }) = request.messages.get(4)
+        else {
+            panic!("context update follows recall");
+        };
+        assert_eq!(tail_text, tail, "context update is pushed after recall");
         let Some(ChatMessage::User {
             content: UserContent::Text(instruction),
         }) = request.messages.last()
@@ -3219,7 +3260,8 @@ mod tests {
         let model = test_model();
         let m0 = Some("<session-history>m0</session-history>");
         let m1 = Some("<new-compartments>m1</new-compartments>");
-        let tail = Some("<project-memory>tail memory</project-memory>");
+        let tail_text = "<project-memory>tail memory</project-memory>";
+        let tail = Some(tail_text);
         let (tool_message, output) = long_tool_row();
         let rows = vec![media_row(), tool_message];
         let request = build_flat_summary_request(&model, "session-1", m0, m1, tail, &rows);
@@ -3353,40 +3395,24 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_head_summary_keeps_new_compartments_after_memory_moves_out_of_m1() {
+    fn checkpoint_head_summary_uses_the_baseline_without_m1_delta() {
         use crate::mctx::render::M1_PLACEHOLDER;
 
         let m0 = "<session-history>old summary</session-history>";
-        let block = "<new-compartments>\n## fold\n- kept\n</new-compartments>";
-        let old_m1 = format!(
-            "<project-memory>\n<PROJECT_RULES>\n#1: rule\n</PROJECT_RULES>\n</project-memory>\n{block}"
-        );
-        let new_m1 = format!("{block}\n{M1_PLACEHOLDER}");
-        let expected = format!("{m0}\n\n{block}");
-
-        let old = checkpoint_head_summary(Some(m0.to_owned()), Some(&old_m1))
-            .expect("memory in old m1 must not hide new-compartments");
-        let new = checkpoint_head_summary(Some(m0.to_owned()), Some(&new_m1))
-            .expect("placeholder after new-compartments keeps the delta");
+        let summary = checkpoint_head_summary(Some(m0.to_owned()))
+            .expect("a non-empty baseline is a usable head summary");
         assert_eq!(
-            old, new,
-            "moving memory out of m1 must yield the same checkpoint summary digest"
+            summary, m0,
+            "m1 is only a placeholder; the head summary is the unchanged baseline"
+        );
+        assert!(
+            !summary.contains(M1_PLACEHOLDER),
+            "the placeholder never enters the checkpoint summary: {summary}"
         );
         assert_eq!(
-            new, expected,
-            "checkpoint summary appends only the new-compartments delta"
-        );
-        let block_only = checkpoint_head_summary(Some(m0.to_owned()), Some(block))
-            .expect("new-compartments without placeholder keeps the delta");
-        assert_eq!(
-            block_only, expected,
-            "memory moved out leaves a standalone new-compartments delta unchanged"
-        );
-        let placeholder = checkpoint_head_summary(Some(m0.to_owned()), Some(M1_PLACEHOLDER))
-            .expect("placeholder-only m1 falls back to m0");
-        assert_eq!(
-            placeholder, m0,
-            "only M1_PLACEHOLDER falls back to the unchanged m0 summary"
+            checkpoint_head_summary(None),
+            None,
+            "without a baseline the template fallback takes over"
         );
     }
 
@@ -3754,6 +3780,153 @@ mod tests {
         assert!(
             !after.unsupported_media,
             "the admitted request has no unsupported media"
+        );
+    }
+
+    fn completed_tool_row(id: &str, call_id: &str, output: String) -> Message {
+        Message::Assistant(Box::new(AssistantMessage {
+            id: id.to_owned(),
+            metadata: None,
+            time: AssistantTime {
+                created: 0,
+                streamed: None,
+                completed: None,
+            },
+            agent: "apex".to_owned(),
+            model: test_model(),
+            content: vec![AssistantContent::Tool {
+                id: call_id.to_owned(),
+                name: "read".to_owned(),
+                executed: None,
+                provider_state: None,
+                provider_result_state: None,
+                state: Box::new(ToolState::Completed {
+                    input: Record::new(),
+                    content: vec![Content::Text { text: output }],
+                    metadata: None,
+                }),
+                time: ToolTime {
+                    created: 0,
+                    ran: None,
+                    completed: None,
+                },
+            }],
+            snapshot: None,
+            finish: None,
+            raw_finish: None,
+            provider_state: None,
+            cost: None,
+            tokens: None,
+            error: None,
+            retry: None,
+        }))
+    }
+
+    fn executed_tool_row() -> Message {
+        Message::Assistant(Box::new(AssistantMessage {
+            id: "assistant-executed".to_owned(),
+            metadata: None,
+            time: AssistantTime {
+                created: 0,
+                streamed: None,
+                completed: None,
+            },
+            agent: "apex".to_owned(),
+            model: test_model(),
+            content: vec![AssistantContent::Tool {
+                id: "call-executed".to_owned(),
+                name: "read".to_owned(),
+                executed: Some(true),
+                provider_state: None,
+                provider_result_state: None,
+                state: Box::new(ToolState::Running {
+                    input: Record::new(),
+                    metadata: Record::new(),
+                }),
+                time: ToolTime {
+                    created: 0,
+                    ran: None,
+                    completed: None,
+                },
+            }],
+            snapshot: None,
+            finish: None,
+            raw_finish: None,
+            provider_state: None,
+            cost: None,
+            tokens: None,
+            error: None,
+            retry: None,
+        }))
+    }
+
+    #[tokio::test]
+    async fn prefixed_relief_prefix_matches_live_across_unsettled_tool_cut() {
+        let model = test_model();
+        let system_static = "static system layer";
+        let instructions = "frozen instruction baseline";
+        let head: [Option<&str>; 2] = [None, None];
+        let long = "x".repeat(32_750);
+        let rows = vec![
+            completed_tool_row("assistant-1", "call-1", long.clone()),
+            executed_tool_row(),
+            completed_tool_row("assistant-2", "call-2", long.clone()),
+            completed_tool_row("assistant-3", "call-3", long.clone()),
+            completed_tool_row("assistant-4", "call-4", long),
+        ];
+        let tools = Arc::new(Vec::new());
+        let db = Db::open_in_memory().await.expect("in-memory database");
+        let session = "session-relief-prefix";
+        super::super::output_budget::activate_relief(&db, session)
+            .await
+            .expect("activate relief");
+
+        let mut live_messages =
+            super::super::step::build_chat_messages(system_static, instructions, &head, &rows);
+        let mut summary = build_prefixed_summary_request(
+            PrefixRequest {
+                model: &model,
+                system_static,
+                instructions,
+                head: &head,
+                region: &rows,
+                tail: None,
+                instruction_update: None,
+                recall: None,
+                tools: &tools,
+                role_prompt: COMPACTION_SYSTEM,
+                instruction: summary_prompt_for_rows(&rows),
+                reasoning_effort: None,
+            },
+            session,
+        );
+        assert!(
+            summary.messages.iter().any(|message| matches!(
+                message,
+                ChatMessage::Tool { content, .. } if content.starts_with("[no result recorded")
+            )),
+            "fixture must trigger the pairing placeholder for the unanswered tool call"
+        );
+        super::super::output_budget::apply_relief_preview(&db, session, &mut summary.messages)
+            .await
+            .expect("relief preview");
+        super::super::output_budget::apply_relief_commit(&db, session, &mut live_messages)
+            .await
+            .expect("relief commit");
+        assert!(
+            live_messages.iter().all(|message| !matches!(
+                message,
+                ChatMessage::Tool { content, .. }
+                    if content == super::super::output_budget::AGGREGATE_MARKER
+            )),
+            "fixture keeps every real output within the Relief budget"
+        );
+        let live = ChatRequest::new(model.id.clone(), live_messages);
+        assert_eq!(
+            serde_json::to_vec(&summary.messages[..live.messages.len()])
+                .expect("serialize summary prefix"),
+            serde_json::to_vec(&live.messages).expect("serialize live messages"),
+            "prefixed Relief prefix must match live even when pairing inserts a placeholder"
         );
     }
 }

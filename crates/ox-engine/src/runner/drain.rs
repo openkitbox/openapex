@@ -544,7 +544,12 @@ async fn run_turn(
     let model =
         super::model_roles::turn_model(&local.model_catalog, requested, session_model.clone());
     let mut fold_outcome: Option<compaction::BudgetFold> = None;
-    let mut tool_view = ToolView::Full;
+    let mut tool_view = if super::output_budget::relief_active(&local.db, &local.session_id).await?
+    {
+        ToolView::Relief
+    } else {
+        ToolView::Full
+    };
     // Per-turn state: loop iterations started, the repeated-call detector,
     // and whether it asked for the next step to be the final one.
     let mut steps: u32 = 0;
@@ -670,6 +675,7 @@ async fn run_turn(
             super::step::StepOutcome::Overflow { mut error } => {
                 match overflow_recovery(fold_outcome) {
                     OverflowRecovery::FoldAndRetry => {
+                        super::output_budget::activate_relief(&ctx.db, &ctx.session_id).await?;
                         tool_view = ToolView::Relief;
                         // Quiet: no compaction events reach the client. A fold
                         // already in flight is waited out — its checkpoint is

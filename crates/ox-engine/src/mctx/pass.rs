@@ -7,27 +7,33 @@
 //! know:
 //!
 //! - **What the head is made of** — m[0] (baseline: the compartment history
-//!   at the session's decay budget) and m[1] (delta: compartments published
-//!   after the baseline plus the placeholder), rendered by
-//!   [`crate::mctx::render`]. The volatile memory context (pinboard, user
-//!   profile, memory index, ready notes) renders separately as the request
-//!   tail so it never moves the cached head. The kernel treats m[0] and m[1]
-//!   as opaque bytes.
+//!   at the session's decay budget) and m[1] (the constant placeholder),
+//!   rendered by [`crate::mctx::render`]. The volatile memory context
+//!   (pinboard, user profile, memory index, ready notes) renders separately as
+//!   the request tail so it never moves the cached head. The kernel treats
+//!   m[0] and m[1] as opaque bytes.
 //! - **Classification** — m[0] bytes changed ⇒ `Hard`; only m[1] changed ⇒
 //!   `Soft`; nothing changed ⇒ `SoftPlus` defer (see [`Signals`]).
 //! - **The coverage anchor and the floor** — the boundary id carries the
-//!   *coverage* ordinal (`mc:<ordinal>`): the highest transcript ordinal the
-//!   whole prefix (m[0] and m[1] together) represents. That same ordinal is the
-//!   transcript floor for request assembly — everything at or below it is
-//!   represented by the head and dropped from the tail.
+//!   *baseline* ordinal (`mc:<ordinal>`): the highest transcript ordinal m[0]
+//!   represents. On a HARD bust the floor is that coverage because m[0] absorbs
+//!   every covered compartment; on every non-HARD path the served floor stays
+//!   at `baseline_coverage`, so rows covered only by waiting compartments
+//!   remain visible in the transcript.
 //!
 //! ## Frozen baseline and new compartments
 //!
-//! New compartments ride m[1] while the baseline remains frozen. A HARD bust
-//! incorporates all covered compartments into m[0] so decay sees the complete
-//! history. The current calibration is recorded only on a HARD bust; calibration
-//! changes alone do not invalidate the existing baseline, unless its current
-//! token count exceeds the history budget.
+//! New compartments never enter m[1]: m[1] is the constant placeholder for the
+//! life of a session, so publishing a compartment leaves the cached prefix
+//! byte-identical. Pending compartments only feed the HARD trigger (their
+//! conservative token estimate or the provider's hard pressure). A HARD bust
+//! incorporates all covered compartments into m[0] once, advances the baseline
+//! and floor, and absorbs them. A legacy prefix that still carries
+//! `<new-compartments>` in m[1] takes one Soft migration back to the
+//! placeholder, drops its served floor back to the baseline, and keeps the
+//! original DB rows. The current calibration is recorded only on a HARD bust;
+//! calibration changes alone do not invalidate the existing baseline, unless
+//! its current token count exceeds the history budget.
 //!
 //! ## The drop contract, both halves
 //!
@@ -60,9 +66,9 @@ use crate::mctx::cache::{
 use crate::mctx::compartments::{self, Compartment};
 use crate::mctx::memory::{active_memories, ready_notes, select_memories, user_profile};
 use crate::mctx::render::{
-    M0Inputs, M1Parts, MemoryIndex, Shown, TailParts, assemble_m1, render_m0, render_memory_block,
-    render_memory_index, render_new_compartments, render_ready_notes_block, render_tail_context,
-    render_user_profile_block,
+    ContextParts, M0Inputs, M1_PLACEHOLDER, MemoryIndex, Shown, assemble_m1,
+    render_context_snapshot, render_m0, render_memory_block, render_memory_index,
+    render_new_compartments, render_ready_notes_block, render_user_profile_block,
 };
 use crate::mctx::tagger::{mark_drops_applied, peek_queued_drops};
 use crate::mctx::tokens;
@@ -81,10 +87,12 @@ pub struct PassResult {
     /// The delta half of the head (`m[1]`).
     pub head_m1: Option<String>,
     /// The volatile memory context (`<project-memory>`, `<user-profile>`,
-    /// `<memory-index>`, `<ready-notes>`), or `None` when every block is empty.
-    /// The request builder appends it as a trailing user message so a memory
-    /// write only moves bytes after the cached head and transcript.
-    pub tail_context: Option<String>,
+    /// `<memory-index>`, `<ready-notes>`). A successful pass always reports a
+    /// snapshot: `Some("")` when every block is empty, so an empty snapshot can
+    /// clear the delivered baseline instead of looking like an unavailable
+    /// pass. The request builder folds changes into append-only context
+    /// updates after the cached head and transcript.
+    pub context_snapshot: Option<String>,
     /// Highest transcript ordinal the head covers: rows at or below it are
     /// dropped from the request (the head represents them).
     pub floor: i64,
@@ -234,17 +242,23 @@ async fn execute_once(
         compartment_span: compartment_span(&compartments),
         notes: notes.len(),
     };
-    let tail_context = {
+    let context_snapshot = {
         let memory_block = render_memory_block(&selected_memories);
         let profile_block = render_user_profile_block(&selected_profile);
         let index_block = render_memory_index(&index);
         let notes_block = render_ready_notes_block(&notes);
-        render_tail_context(TailParts {
-            memories: &memory_block,
-            user_profile: &profile_block,
-            index: &index_block,
-            notes: &notes_block,
-        })
+        // A successful pass always yields a snapshot; `Some("")` means every
+        // block is genuinely empty and may clear the delivered baseline, while
+        // `None` is reserved for an unavailable pass (disabled or failed).
+        Some(
+            render_context_snapshot(ContextParts {
+                memories: &memory_block,
+                user_profile: &profile_block,
+                index: &index_block,
+                notes: &notes_block,
+            })
+            .unwrap_or_default(),
+        )
     };
     let state = &snapshot.state;
     let stored_baseline_coverage = read_kv_int(
@@ -335,9 +349,8 @@ async fn execute_once(
     let drops = peek_queued_drops(db, session_id).await?;
 
     let frozen_m1 = frozen_half(state.as_ref(), "m1");
-    // A hard fold must let decay see the whole currently covered history. The
-    // first plan is intentionally baseline-only so a new compartment can be
-    // classified as a delta; only a real baseline change promotes it into m0.
+    // The first plan is baseline-empty so a non-Hard pass never rewrites m0;
+    // only a real baseline rebuild promotes covered compartments into it.
     let identity_changed = state.as_ref().is_some_and(|state| {
         m0_identity_changed_without_calibration(state.m0_identity.as_ref(), &current_identity)
     });
@@ -353,8 +366,9 @@ async fn execute_once(
         .as_ref()
         .is_some_and(|state| frozen_half(Some(state), "m0").is_none());
     let reconcile_pending = state.as_ref().is_some_and(|state| state.reconcile_pending);
+    let pending_delta = render_pending_new_compartments(&compartments, baseline_coverage, coverage);
     let pressure = requires_hard_rebuild(
-        &plan.m1,
+        &pending_delta,
         frozen_half(state.as_ref(), "m0").unwrap_or(""),
         &budget,
         &count_tokens,
@@ -437,18 +451,28 @@ async fn execute_once(
         });
     }
     units.extend(drop_units(&drops));
+    // A HARD rebuild advances the floor and boundary to the current coverage;
+    // every non-HARD path stays on the baseline so rows above the baseline
+    // remain visible in the transcript. A legacy Soft migration therefore
+    // returns the served floor to the baseline without touching m[0].
+    let served_coverage = if hard_rebuild {
+        coverage
+    } else {
+        baseline_coverage
+    };
+    let boundary_id = if served_coverage == coverage {
+        live_boundary
+    } else {
+        live_boundary_id(db, session_id, served_coverage).await?
+    };
     let mut renderer = PrecomputedRenderer {
         units,
-        boundary_id: live_boundary,
+        boundary_id,
         m0_identity: hard_rebuild.then(|| current_identity.clone()),
-        materialized_floor: Some(coverage),
+        materialized_floor: Some(served_coverage),
         baseline_coverage: hard_rebuild.then_some(coverage),
     };
     let state_is_initial = state.is_none();
-    let frozen_floor = state
-        .as_ref()
-        .and_then(|state| state.materialized_floor)
-        .or_else(|| (stored_baseline_coverage > 0).then_some(stored_baseline_coverage));
 
     let outcome = match execution {
         Execution::Commit => run_snapshot(&cache, snapshot, &mut renderer, &signals).await?,
@@ -479,15 +503,11 @@ async fn execute_once(
     // rebuilt below carries no bytes).
     let (prefix, floor, outcome) = match outcome {
         PassOutcome::DeferReplayed { prefix } => {
-            // A defer replays the frozen bytes: the floor must be the one the
-            // frozen head was materialized with, not this pass's coverage.
-            let floor = match frozen_floor {
-                Some(floor) => floor,
-                None => materialized_floor(db, session_id).await?,
-            };
+            // A defer replays the frozen bytes; the served floor stays on the
+            // baseline because m[0] only represents compartments through it.
             (
                 prefix,
-                floor,
+                baseline_coverage,
                 PassOutcome::DeferReplayed {
                     prefix: String::new(),
                 },
@@ -501,18 +521,19 @@ async fn execute_once(
             // The bust froze these bytes, so the queued drops they carry are
             // now reflected in the prefix: mark them applied.
             applied = drops.iter().map(|(tag, _)| *tag).collect();
+            let floor = if hard { coverage } else { baseline_coverage };
             if execution == Execution::Commit {
                 if !applied.is_empty() {
                     mark_drops_applied(db, session_id, &applied).await?;
                 }
-                save_materialized_floor(db, session_id, coverage).await?;
-                if hard_rebuild {
+                save_materialized_floor(db, session_id, floor).await?;
+                if hard {
                     save_baseline_coverage(db, session_id, coverage).await?;
                 }
             }
             (
                 prefix,
-                coverage,
+                floor,
                 PassOutcome::BustApplied {
                     prefix: String::new(),
                     hard,
@@ -532,7 +553,7 @@ async fn execute_once(
         PassResult {
             head_m0: None,
             head_m1: None,
-            tail_context,
+            context_snapshot,
             floor,
             outcome,
         }
@@ -541,7 +562,7 @@ async fn execute_once(
         PassResult {
             head_m0: Some(head_m0),
             head_m1: Some(head_m1),
-            tail_context,
+            context_snapshot,
             floor,
             outcome,
         }
@@ -580,15 +601,6 @@ fn plan_units_with_m0_identity(
     baseline_coverage: i64,
     m0_identity: Option<&M0RenderIdentity>,
 ) -> Plan {
-    let new_compartments: Vec<_> = compartments
-        .iter()
-        .filter(|c| {
-            c.end_ordinal()
-                .is_some_and(|end| end > baseline_coverage && end <= coverage)
-        })
-        .map(Compartment::render_input)
-        .collect();
-
     let m0 = if let Some(m0_identity) = m0_identity {
         let baseline: Vec<_> = compartments
             .iter()
@@ -607,17 +619,40 @@ fn plan_units_with_m0_identity(
     } else {
         String::new()
     };
-    // m1 carries only new compartments and the non-empty placeholder; the
-    // volatile memory tiers live in the trailing request context instead.
-    let m1_body = assemble_m1(M1Parts {
-        new_compartments: &render_new_compartments(&new_compartments),
-    });
+    // m1 is always the constant placeholder; new compartments wait in the
+    // database until a HARD rebuild folds them into m0.
+    let m1_body = assemble_m1();
     Plan {
         m0,
         // The unit payload carries the blank line that separates it from m[0]:
         // the kernel concatenates frozen payloads verbatim.
         m1: format!("\n\n{m1_body}"),
     }
+}
+
+/// The pending delta block used only to estimate whether waiting compartments
+/// exceed the conservative m1 budget for the HARD trigger. It mirrors the old
+/// m1 layout (separator, compartment block, placeholder) so the trigger
+/// threshold stays as conservative as before, but these bytes never enter
+/// m[1].
+fn render_pending_new_compartments(
+    compartments: &[Compartment],
+    baseline_coverage: i64,
+    coverage: i64,
+) -> String {
+    let pending: Vec<_> = compartments
+        .iter()
+        .filter(|c| {
+            c.end_ordinal()
+                .is_some_and(|end| end > baseline_coverage && end <= coverage)
+        })
+        .map(Compartment::render_input)
+        .collect();
+    let rendered = render_new_compartments(&pending);
+    if rendered.is_empty() {
+        return String::new();
+    }
+    format!("\n\n{rendered}\n{M1_PLACEHOLDER}")
 }
 
 /// `created_at` of the oldest and newest compartment, `None` when there are
@@ -652,7 +687,7 @@ fn has_foldable_compartments(compartments: &[Compartment], baseline: i64, covera
 }
 
 fn requires_hard_rebuild(
-    m1: &str,
+    pending_delta: &str,
     m0: &str,
     budget: &Budget,
     count_tokens: &dyn Fn(&str) -> usize,
@@ -663,7 +698,8 @@ fn requires_hard_rebuild(
     // not admission: final request assembly measures the complete payload.
     let m1_budget = budget.conservative_m1_budget(count_tokens(m0));
     has_foldable_delta
-        && (usage_pct.is_some_and(|usage| usage >= budget.hard_pct) || count_tokens(m1) > m1_budget)
+        && (usage_pct.is_some_and(|usage| usage >= budget.hard_pct)
+            || count_tokens(pending_delta) > m1_budget)
 }
 
 /// The predicates that decide whether the frozen baseline must be rebuilt.
@@ -823,11 +859,6 @@ fn baseline_coverage_key(session_id: &str) -> String {
     format!("mctx_baseline_seq:{session_id}")
 }
 
-/// The transcript floor to pair with a materialized head.
-async fn materialized_floor(db: &Db, session_id: &str) -> Result<i64> {
-    read_kv_int(db, &materialized_key(session_id), "mctx materialized floor").await
-}
-
 async fn save_materialized_floor(db: &Db, session_id: &str, coverage: i64) -> Result<()> {
     write_kv_int(
         db,
@@ -955,13 +986,15 @@ async fn write_kv_int(db: &Db, key: &str, value: i64, what: &str) -> Result<()> 
 /// line that separated the halves when they were concatenated is consumed at
 /// the seam (the halves travel as their own messages now).
 fn split_prefix(prefix: &str) -> (&str, &str) {
-    // New m[1] opens with `<new-compartments>` or the since-marker. Prefixes
-    // frozen before memory moved to the request tail may still open with a
-    // memory tier (`<project-memory>`, `<user-profile>`, `<memory-index>`) or
-    // `<ready-notes>`; keeping those legacy openers lets the old head split
-    // correctly until the first pass after upgrade sees `delta_changed` and
-    // performs its one-time `Soft` rebuild (removing memory from m[1]). The
-    // separator (a blank line) belongs to neither half.
+    // New m[1] is the constant placeholder, so the normal opener is the since-
+    // marker; prefixes frozen before the placeholder change may still open with
+    // `<new-compartments>`. Prefixes frozen before memory moved to the request
+    // tail may still open with a memory tier (`<project-memory>`,
+    // `<user-profile>`, `<memory-index>`) or `<ready-notes>`; keeping those
+    // legacy openers lets the old head split correctly until the first pass
+    // after upgrade sees `delta_changed` and performs its one-time `Soft`
+    // rebuild (removing memory from m[1]). The separator (a blank line) belongs
+    // to neither half.
     const M1_OPENERS: [&str; 6] = [
         "\n\n<project-memory>",
         "\n\n<user-profile>",

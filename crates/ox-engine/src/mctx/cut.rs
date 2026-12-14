@@ -7,10 +7,12 @@
 //! checkpoint defer to the head: it may only cut as far as the head already
 //! covers. This module owns the two facts that decision needs.
 //!
-//! - [`covered_through`] is the ONLY authoritative statement of "how far the
-//!   head covers": the `materialized_floor` the transform pass froze into
-//!   `mc_frozen_state`. Coverage is never re-derived from the compartments
-//!   here, so the head and the cut cannot disagree about where the boundary is.
+//! - [`covered_through`] is the `materialized_floor` the transform pass froze
+//!   into `mc_frozen_state`, the frozen floor below which the head has
+//!   materialized history. Quiet-cut coverage may extend past it by deriving
+//!   from the latest compartment coverage (the max of floor and compartment
+//!   coverage), while the checkpoint digest renderer reads compartment rows
+//!   directly in `runner/compaction.rs`.
 //! - [`digest`] is the human-readable, budget-bounded summary a cut checkpoint
 //!   row carries. The request never re-sends it once the head covers the range;
 //!   it exists so the conversation view can show what was cut.

@@ -382,6 +382,7 @@ struct MsgRow {
     model_id: Option<String>,
     variant: Option<String>,
     tokens: TokenUsage,
+    estimated: bool,
     cost: f64,
 }
 
@@ -406,7 +407,8 @@ impl MsgRow {
                 estimated: None,
                 reasoning_reported: None,
             },
-            cost: real(&row.get_value(12)?),
+            estimated: flag(&row.get_value(12)?),
+            cost: real(&row.get_value(13)?),
         })
     }
 }
@@ -425,10 +427,12 @@ fn fold_message(acc: &mut Acc, timezone: &jiff::tz::TimeZone, row: &MsgRow) {
     }
 
     acc.steps += 1;
-    acc.add_tokens(&row.tokens);
-    acc.cost += row.cost;
     let day = date_key(timezone, row.created);
     *acc.activity.entry(day).or_insert(0) += 1;
+    if !row.estimated {
+        acc.add_tokens(&row.tokens);
+        acc.cost += row.cost;
+    }
 
     let (Some(provider_id), Some(model_id)) = (&row.provider_id, &row.model_id) else {
         return;
@@ -448,8 +452,10 @@ fn fold_message(acc: &mut Acc, timezone: &jiff::tz::TimeZone, row: &MsgRow) {
         cost: 0.0,
     });
     model.steps += 1;
-    model.cost += row.cost;
-    add_tokens(&mut model.tokens, &row.tokens);
+    if !row.estimated {
+        model.cost += row.cost;
+        add_tokens(&mut model.tokens, &row.tokens);
+    }
 }
 
 async fn earliest_message(db: &Db, project: Option<&str>, to: i64) -> AnyResult<Option<i64>> {
@@ -498,6 +504,7 @@ async fn message_rows(
            json_extract(message.data, '$.tokens.reasoning'), \
            json_extract(message.data, '$.tokens.cache.read'), \
            json_extract(message.data, '$.tokens.cache.write'), \
+           json_extract(message.data, '$.tokens.estimated'), \
            json_extract(message.data, '$.cost') \
          FROM session_message AS message \
          JOIN session_v2 AS session ON session.id = message.session_id \
@@ -639,6 +646,7 @@ async fn compaction_usage(
            json_extract(data, '$.tokens.reasoning'), \
            json_extract(data, '$.tokens.cache.read'), \
            json_extract(data, '$.tokens.cache.write'), \
+           json_extract(data, '$.tokens.estimated'), \
            json_extract(data, '$.cost') \
          FROM event \
          WHERE type = 'session.usage.recorded@v1' \
@@ -657,6 +665,9 @@ async fn compaction_usage(
     let mut tokens = empty_tokens();
     let mut cost = 0.0;
     while let Some(row) = rows.next().await? {
+        if flag(&row.get_value(5)?) {
+            continue;
+        }
         let row_tokens = TokenUsage {
             input: integer(&row.get_value(0)?),
             output: integer(&row.get_value(1)?),
@@ -669,7 +680,7 @@ async fn compaction_usage(
             reasoning_reported: None,
         };
         add_tokens(&mut tokens, &row_tokens);
-        cost += real(&row.get_value(5)?);
+        cost += real(&row.get_value(6)?);
     }
     Ok((tokens, cost))
 }
@@ -690,6 +701,17 @@ fn integer(value: &SqlValue) -> i64 {
         SqlValue::Integer(number) => *number,
         SqlValue::Real(number) => *number as i64,
         _ => 0,
+    }
+}
+
+/// SQLite's `json_extract` yields `1` for JSON `true`; text is accepted for
+/// older rows written without JSON booleans.
+fn flag(value: &SqlValue) -> bool {
+    match value {
+        SqlValue::Integer(number) => *number != 0,
+        SqlValue::Real(number) => *number != 0.0,
+        SqlValue::Text(text) => text == "true",
+        _ => false,
     }
 }
 
@@ -791,4 +813,154 @@ fn median(values: Vec<f64>) -> Option<f64> {
     } else {
         sorted[middle]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn estimated_usage_rows_are_excluded_from_token_aggregates() {
+        let db = Db::open_in_memory().await.expect("in-memory database");
+        let conn = db.acquire().await.expect("connection pool");
+        conn.execute(
+            "INSERT INTO session_v2
+               (id, project_id, slug, directory, version, time_created, time_updated)
+             VALUES ('ses_stats', 'prj_stats', 'stats', '/tmp/stats', '0.0.0', 1, 1)",
+            (),
+        )
+        .await
+        .expect("insert session row");
+        let insert_message = "INSERT INTO session_message
+               (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES (?1, 'ses_stats', 'assistant', ?2, ?3, ?3, ?4)";
+        conn.execute(
+            insert_message,
+            (
+                "msg_real",
+                1_i64,
+                10_000_i64,
+                json!({
+                    "model": {"providerID": "test-provider", "id": "test-model"},
+                    "tokens": {
+                        "input": 100,
+                        "output": 20,
+                        "reasoning": 0,
+                        "cache": {"read": 80, "write": 0}
+                    },
+                    "cost": 0.5
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .expect("insert reported assistant row");
+        conn.execute(
+            insert_message,
+            (
+                "msg_estimated",
+                2_i64,
+                10_001_i64,
+                json!({
+                    "model": {"providerID": "test-provider", "id": "test-model"},
+                    "tokens": {
+                        "input": 900,
+                        "output": 0,
+                        "reasoning": 0,
+                        "cache": {"read": 0, "write": 0},
+                        "estimated": true
+                    },
+                    "cost": 0.0
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .expect("insert estimated assistant row");
+        conn.execute(
+            "INSERT INTO event_sequence (aggregate_id, seq) VALUES ('ses_stats', 2)",
+            (),
+        )
+        .await
+        .expect("insert event sequence");
+        let insert_event = "INSERT INTO event (id, aggregate_id, seq, created, type, data)
+             VALUES (?1, 'ses_stats', ?2, ?3, 'session.usage.recorded@v1', ?4)";
+        conn.execute(
+            insert_event,
+            (
+                "evt_compaction_real",
+                1_i64,
+                10_002_i64,
+                json!({
+                    "source": "compaction",
+                    "tokens": {
+                        "input": 50,
+                        "output": 10,
+                        "reasoning": 0,
+                        "cache": {"read": 40, "write": 0}
+                    },
+                    "cost": 0.25
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .expect("insert reported compaction event");
+        conn.execute(
+            insert_event,
+            (
+                "evt_compaction_estimated",
+                2_i64,
+                10_003_i64,
+                json!({
+                    "source": "compaction",
+                    "tokens": {
+                        "input": 5000,
+                        "output": 0,
+                        "reasoning": 0,
+                        "cache": {"read": 0, "write": 0},
+                        "estimated": true
+                    },
+                    "cost": 0.75
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .expect("insert estimated compaction event");
+        drop(conn);
+
+        let stats = aggregate(
+            &db,
+            Input {
+                from: Some(0),
+                to: Some(20_000),
+                project: None,
+                timezone: "UTC".to_owned(),
+                tools: ToolMode::None,
+            },
+        )
+        .await
+        .expect("aggregate stats");
+
+        assert_eq!(
+            stats.steps, 2,
+            "estimated rows still count as steps while reporting no tokens"
+        );
+        assert_eq!(
+            stats.tokens.input, 150,
+            "reported message + compaction input"
+        );
+        assert_eq!(stats.tokens.output, 30);
+        assert_eq!(stats.tokens.cache.read, 120, "reported cache reads only");
+        assert_eq!(stats.tokens.cache.write, 0);
+        assert_eq!(stats.cost, 0.75, "estimated row cost is excluded");
+        assert_eq!(stats.models.len(), 1);
+        assert_eq!(stats.models[0].steps, 2);
+        assert_eq!(stats.models[0].tokens.input, 100);
+        assert_eq!(stats.models[0].tokens.cache.read, 80);
+        assert_eq!(stats.models[0].cost, 0.5);
+    }
 }

@@ -72,8 +72,8 @@ pub(crate) mod usage;
 pub(crate) use attempt::{StepOutcome, StepParams, fail_step, run};
 pub(crate) use content::user_prompt_text;
 pub(crate) use context::{
-    append_recall_block, append_tail_context, build_chat_messages, compaction_boundary, mctx_head,
-    mctx_head_preview, tool_input,
+    append_recall_block, build_chat_messages, compaction_boundary, mctx_head, mctx_head_preview,
+    tool_input,
 };
 pub(crate) use history::{
     decode_row, load_history_after, load_overlaid_tail, load_overlaid_tail_with_ordinals,

@@ -443,20 +443,17 @@ pub(crate) fn preview(
     })
 }
 
-/// Insert an update before the trailing user prompt, or after tool output.
-/// Shared by live assembly and read-only generate; never writes a row.
+/// Append an update after the transcript, matching the persisted row's event
+/// sequence order so this request and the next step's replay share the same
+/// message order. Shared by live assembly and read-only generate; never writes
+/// a row.
 pub(crate) fn insert_update(
     messages: &mut Vec<ox_llm::chat_completions::wire::ChatMessage>,
     text: Option<String>,
 ) {
     use ox_llm::chat_completions::wire::ChatMessage;
     if let Some(text) = text {
-        let at = if matches!(messages.last(), Some(ChatMessage::User { .. })) {
-            messages.len() - 1
-        } else {
-            messages.len()
-        };
-        messages.insert(at, ChatMessage::System { content: text });
+        messages.push(ChatMessage::System { content: text });
     }
 }
 

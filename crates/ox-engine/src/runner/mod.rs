@@ -30,6 +30,7 @@ pub use step::usage::SessionCache;
 
 pub mod compaction;
 mod compression;
+mod context_updates;
 pub mod drain;
 mod empty_input;
 mod fold_input;

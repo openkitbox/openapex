@@ -346,6 +346,12 @@ pub(crate) fn tokens_for_request(
     usage: Option<Usage>,
 ) -> TokenUsage {
     tokens_for(usage, || {
+        tracing::debug!(
+            session = %ctx.session_id,
+            provider = %provider_id,
+            model = %model_id,
+            "provider stream carried no usage; estimating prompt tokens"
+        );
         estimate_request_tokens(ctx, provider_id, model_id, request)
     })
 }

@@ -6,9 +6,10 @@
 //! owns freeze/replay/coordinator/durability/version.** This module provides:
 //!
 //! - [`classify`] — the signal → Action table (Hard on the first pass, on
-//!   boundary loss, or on an explicit forced request; Soft when the delta
-//!   changed; SoftPlus otherwise). A bust also carries the reason it was
-//!   chosen for ([`CacheBustReason`]) and whether it was Hard.
+//!   boundary loss, or on an explicit forced request; Soft only when the delta
+//!   changed, which in ox today is a legacy m[1] migration; SoftPlus
+//!   otherwise). A bust also carries the reason it was chosen for
+//!   ([`CacheBustReason`]) and whether it was Hard.
 //! - [`HeadRenderer`] — the render handoff seam (the real prompt renderer
 //!   lands with the m[0]/m[1] tasks; [`TrivialRenderer`] keeps the state
 //!   machine exercisable end-to-end until then).
@@ -118,8 +119,8 @@ pub struct Signals {
     /// memory write, or any other input the baseline is a function of. The
     /// caller compares bytes because the baseline's inputs are open-ended.
     pub head_changed: bool,
-    /// Only the delta (`m1`) differs from the frozen bytes: new coverage
-    /// arrived and the frozen baseline is still valid.
+    /// Only the delta (`m1`) differs from the frozen bytes. m[1] is normally
+    /// the constant placeholder; a difference is a legacy m[1] migration.
     pub delta_changed: bool,
     /// Why this pass busted, or a placeholder on a defer. Set by the caller
     /// from its own predicates; classification and the core never infer it.
@@ -146,7 +147,7 @@ const BOUNDARY_ABSENT: &str = "\u{0}absent";
 /// | 2 | boundary loss pending — the durable `state.reconcile_pending` flag | **Hard** | rematerialize against the live array |
 /// | 3 | `signals.forced` (explicit refresh/compaction)        | **Hard**   | the request demands a bust |
 /// | 4 | `signals.head_changed` (the m0 bytes differ)          | **Hard**   | a baseline input changed (memory write, budget) |
-/// | 5 | `signals.delta_changed` (only the m1 bytes differ)    | **Soft**   | new coverage rides the delta; the baseline stands |
+/// | 5 | `signals.delta_changed` (only the m1 bytes differ)    | **Soft**   | legacy m[1] migration; the baseline stands |
 /// | 6 | otherwise                                             | **SoftPlus** | defer: replay frozen bytes verbatim |
 ///
 /// Rules 4 and 5 are byte comparisons made by the caller ([`crate::mctx::pass`])

@@ -15,16 +15,14 @@ use ox_llm::responses::replay::{ResponsesOrigin, ResponsesReplayState};
 use ox_schema::event::SessionEventData;
 use ox_schema::message::Message;
 
+use super::super::context_updates;
 use super::super::drain::DrainCtx;
 use super::super::instructions;
-use super::super::output_budget::{
-    ToolView, bound_aggregate_shell_notices, bound_aggregate_tool_outputs,
-};
+use super::super::output_budget::{ToolView, apply_relief_commit};
 use super::super::wire_prefix::WireLayout;
 use super::attempt::StepParams;
 use super::context::{
-    append_recall_block, append_tail_context, assistant_tokens, build_chat_messages, mctx_head,
-    responses_compacted, responses_replay_state,
+    assistant_tokens, build_chat_messages, mctx_head, responses_compacted, responses_replay_state,
 };
 use super::history::load_history_after;
 use super::load_overlaid_tail;
@@ -76,7 +74,7 @@ pub(super) async fn build_request(
     let super::context::MctxHead {
         m0: head_m0,
         m1: head_m1,
-        tail_context,
+        context_snapshot,
         floor,
         diagnostic,
         applied_drops: _,
@@ -88,7 +86,7 @@ pub(super) async fn build_request(
         mctx_m0_bytes = diagnostic.m0_bytes,
         mctx_m1_bytes = diagnostic.m1_bytes,
         mctx_head_bytes = diagnostic.head_bytes,
-        mctx_tail_bytes = tail_context.as_ref().map_or(0, String::len),
+        mctx_context_snapshot_bytes = context_snapshot.as_ref().map_or(0, String::len),
         mctx_m0_hash = diagnostic.m0_hash,
         mctx_m1_hash = diagnostic.m1_hash,
         mctx_head_only_hash = diagnostic.mctx_head_hash,
@@ -138,43 +136,57 @@ pub(super) async fn build_request(
         frozen: instructions_initial.len(),
         m0: head_m0.as_ref().map_or(0, String::len),
         m1: head_m1.as_ref().map_or(0, String::len),
-        tail: tail_context.as_ref().map_or(0, String::len),
+        context_snapshot: 0,
         delta: instruction_update.as_ref().map_or(0, String::len),
         ..Default::default()
     };
     // The delta row is durable for future steps; this step's already-loaded
-    // rows predate it, so the text rides this request in memory (upstream
-    // `generate.ts:55` places `Message.system(instructionUpdate)` after the
-    // transcript and BEFORE the current prompt).
+    // rows predate it, so the text rides this request in memory after the
+    // transcript, matching the durable row's seq order.
     instructions::insert_update(&mut chat_messages, instruction_update);
     // Automatic recall: the turn's opening request gets the top few
-    // memories/notes/compartments matching the prompt's own typed text, as
-    // one compact `<recall>` block appended to that user message.
-    //
-    // The hint rides only the first request of a turn: both the trailing
-    // transcript row and the trailing chat message must be that prompt (a
-    // later step ends with tool output, and any row pushed after the prompt
-    // means this request is not the opening one). So a long tool loop pays
-    // at most one extra prefill of the trailing user message — the message
-    // the block disappeared from on step 2 — and NO stored row is touched:
-    // the bytes exist for this request only, and re-rendering the same rows
-    // yields the same content again. Putting it in the tail rather than
-    // `system`/`m[0]`/`m[1]` is what keeps the cached prefix intact.
-    if matches!(chat_messages.last(), Some(ChatMessage::User { .. }))
-        && let Some(block) = recall_block(ctx, &rows, tail_context.as_deref()).await
-        && let Some(added) = append_recall_block(&mut chat_messages, &block)
+    // memories/notes/compartments matching the prompt's own text. It is
+    // published as a durable synthetic row and appended as its own user turn,
+    // so the next step replays identical bytes and never rewrites the prompt.
+    if matches!(rows.last(), Some(Message::User { .. }))
+        && let Some(block) = recall_block(ctx, &rows, context_snapshot.as_deref()).await
     {
-        layers.recall = added;
+        let text = block.clone();
+        let mut metadata = ox_schema::support::Record::new();
+        metadata.insert(
+            "source".to_owned(),
+            serde_json::Value::String("recall".to_owned()),
+        );
+        match ctx
+            .bus
+            .publish(SessionEventData::SessionSynthetic {
+                session_id: ctx.session_id.clone(),
+                text: block,
+                description: Some("Automatic recall".to_owned()),
+                metadata: Some(metadata),
+            })
+            .await
+        {
+            Ok(()) => {
+                layers.recall = text.len();
+                chat_messages.push(ChatMessage::user(text));
+            }
+            Err(error) => {
+                tracing::warn!(session = %ctx.session_id, %error, "automatic recall publish failed; skipping append");
+            }
+        }
     }
-    // The volatile memory tail is the final user message, after the transcript,
-    // any in-history instruction update and the opening-turn recall block, so a
-    // memory write only moves bytes after the cached prefix. It lands before
-    // the final-step assistant suffix applied below.
-    let tail_index = tail_context
-        .as_ref()
-        .filter(|tail| !tail.is_empty())
-        .map(|_| chat_messages.len());
-    append_tail_context(&mut chat_messages, tail_context);
+    // Context updates: compare the current snapshot against the durable baseline
+    // and append only the changed lines (or a full snapshot after reset). The
+    // text is committed as a synthetic row before it reaches this request, so a
+    // failed commit never leaves a request byte the next step cannot replay.
+    if let Some(plan) =
+        context_updates::preview(&ctx.db, &ctx.session_id, context_snapshot.as_deref(), &rows).await
+        && let Some(text) = context_updates::commit(&ctx.bus, &ctx.db, &ctx.session_id, plan).await
+    {
+        layers.context_snapshot = text.len();
+        chat_messages.push(ChatMessage::user(text));
+    }
     // Pressure is checked after the pass: the floor it reports is what the
     // live tail is measured above. Both windows were resolved once, when the
     // budget was derived. The trigger is called here rather than next to
@@ -182,9 +194,8 @@ pub(super) async fn build_request(
     // *this* request: it reuses the frozen head, the static system layer and
     // the session's initial instruction render, so the bytes it sends are the
     // bytes this step sends up through the transcript. The volatile memory
-    // tail appended after the transcript is the deliberate suffix exception:
-    // it is not part of the shared cached prefix, so the historian's request
-    // ends with its own instruction and never carries the live tail. The head
+    // up to the transcript is the shared cached prefix; the historian's
+    // request ends with its own instruction after the current durable rows. The head
     // halves and the two static layers are handed over by move / `Arc<str>`
     // clone, so a step that fires no fold pays no copy of the prefix it just
     // rendered.
@@ -207,14 +218,13 @@ pub(super) async fn build_request(
             tools: ctx.tools.definitions_shared(),
         },
     );
-    // Relief applies only after an overflow: replace old completed tool
-    // results and background-shell notices in this request's view (durable
-    // rows stay untouched) so the retry fits while the quiet fold lands.
-    // Full mode leaves every byte as rendered, keeping the live request
-    // cache-stable.
+    // Relief applies only after an overflow: reuse the persisted projection
+    // snapshot for old completed tool results and background-shell notices
+    // (durable rows stay untouched) so the retry fits while the quiet fold
+    // lands without rewriting bytes already sent. Full mode leaves every byte
+    // as rendered, keeping the live request cache-stable.
     if params.tool_view == ToolView::Relief {
-        bound_aggregate_tool_outputs(&mut chat_messages);
-        bound_aggregate_shell_notices(&mut chat_messages);
+        apply_relief_commit(&ctx.db, &ctx.session_id, &mut chat_messages).await?;
     }
     let messages_before_pairing = chat_messages.len();
     let mut request = ChatRequest::new(
@@ -236,7 +246,7 @@ pub(super) async fn build_request(
     let layout = WireLayout::new(
         1 + usize::from(instructions_present),
         head_len,
-        tail_index.map(|index| index + paired),
+        None,
         messages_before_pairing + paired,
     );
     // The live turn owns this session: consecutive steps share the identity,
@@ -461,7 +471,7 @@ fn recall_query(rows: &[Message]) -> Option<String> {
 pub(crate) async fn recall_block(
     ctx: &DrainCtx,
     rows: &[Message],
-    tail_context: Option<&str>,
+    context_snapshot: Option<&str>,
 ) -> Option<String> {
     if !ctx.config.magic_context.enabled {
         return None;
@@ -491,7 +501,7 @@ pub(crate) async fn recall_block(
             // The tail context may already show these handles; drop them
             // before the renderer spends its three-line budget. This borrows
             // the tail before it moves into the trailing message.
-            search::retain_visible_recall(&mut hits, tail_context);
+            search::retain_visible_recall(&mut hits, context_snapshot);
             search::render_recall_block(&hits)
         }
         Err(error) => {

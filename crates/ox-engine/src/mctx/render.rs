@@ -5,9 +5,10 @@
 //!
 //! - **m[0]** — the frozen baseline: `<session-history>`, the decay-rendered
 //!   compartment set, measured against the session's history budget.
-//! - **m[1]** — the volatile head half: the `<new-compartments>` published
-//!   after the baseline, followed by the placeholder that keeps the block
-//!   non-empty.
+//! - **m[1]** — the constant placeholder that keeps the volatile head half
+//!   non-empty. New compartments never enter m[1]: they wait in the database
+//!   until a hard rebuild folds them into m[0], so publishing one leaves the
+//!   cached prefix byte-identical.
 //! - **tail context** — the volatile memory context: the `<project-memory>`
 //!   pinboard, the `<user-profile>` the user carries into every project, the
 //!   `<memory-index>`, and the surfaced `<ready-notes>`. It is appended as the
@@ -66,9 +67,9 @@ use crate::mctx::memory::{MemoryRow, ReadyNote, numeric_id};
 /// always present (never omitted) so the provider prompt cache has a stable
 /// breakpoint to anchor on — see the module docs.
 pub const M0_EMPTY_BODY: &str = "<session-history></session-history>";
-/// The non-empty placeholder for the m1 delta block when there are no new
-/// compartments. m1 is the volatile half of the cached head and must never be
-/// fully empty for the same cache-anchoring reason.
+/// The non-empty placeholder for the m1 delta block. m1 never carries new
+/// compartments, so every contract table keeps this constant non-empty for the
+/// prefix seam and cache-anchoring reason.
 pub const M1_PLACEHOLDER: &str =
     "<session-history-since>(no new content since last materialization)</session-history-since>";
 
@@ -213,7 +214,9 @@ pub(crate) fn render_ready_notes_block(notes: &[ReadyNote]) -> String {
 /// Render compartments that have not yet entered the frozen baseline.
 ///
 /// New rows stay at P1 until the next hard fold, and are ordered by the
-/// chronological order supplied by [`crate::mctx::compartments::load`].
+/// chronological order supplied by [`crate::mctx::compartments::load`]. These
+/// bytes are only the hard-rebuild pressure estimate: m[1] never carries them,
+/// so publishing a compartment does not move the cached prefix.
 pub(crate) fn render_new_compartments(compartments: &[DecayRenderCompartment<'_>]) -> String {
     let mut rendered = Vec::with_capacity(compartments.len());
     for compartment in compartments {
@@ -241,19 +244,11 @@ fn head_chars(text: &str, max: usize) -> &str {
     }
 }
 
-/// The rendered parts of m1. Borrowed from the pass's own render results;
-/// nothing is copied until the join.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct M1Parts<'a> {
-    /// `<new-compartments>` for covered rows not yet in m0.
-    pub new_compartments: &'a str,
-}
-
 /// The rendered parts of the request tail context, each an empty string when
 /// absent. Borrowed from the pass's own render results; nothing is copied
 /// until the join.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct TailParts<'a> {
+pub(crate) struct ContextParts<'a> {
     /// `<project-memory>` ([`render_memory_block`]).
     pub memories: &'a str,
     /// `<user-profile>` ([`render_user_profile_block`]).
@@ -349,9 +344,11 @@ pub(crate) fn render_memory_index(index: &MemoryIndex) -> String {
 /// memory index, then the surfaced notes, joined by newlines.
 ///
 /// Returns `None` when every block is empty so callers never append an empty
-/// user message. The order and renderer functions are preserved from the old
-/// m[1] assembly so only the placement moved, not the bytes of each block.
-pub(crate) fn render_tail_context(parts: TailParts<'_>) -> Option<String> {
+/// user message; the pass records that successful empty result as `Some("")`
+/// so it stays distinct from an unavailable snapshot. The order and renderer
+/// functions are preserved from the old m[1] assembly so only the placement
+/// moved, not the bytes of each block.
+pub(crate) fn render_context_snapshot(parts: ContextParts<'_>) -> Option<String> {
     let sections: Vec<&str> = [parts.memories, parts.user_profile, parts.index, parts.notes]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -362,19 +359,14 @@ pub(crate) fn render_tail_context(parts: TailParts<'_>) -> Option<String> {
     Some(sections.join("\n"))
 }
 
-/// Assemble the m1 body from the new compartments and the placeholder that
-/// keeps the block non-empty. Memory tiers no longer ride m1; they render into
-/// the trailing request context instead.
+/// Assemble the constant m1 body: the placeholder that keeps the block
+/// non-empty. New compartments do not ride m1; they wait for a hard rebuild so
+/// publishing one never moves the cached prefix.
 ///
-/// The placeholder is the marker the prefix split looks for at the seam when no
-/// new compartment exists, so m1 is always non-empty and recognized as the
-/// delta half.
-pub(crate) fn assemble_m1(parts: M1Parts<'_>) -> String {
-    if parts.new_compartments.is_empty() {
-        M1_PLACEHOLDER.to_string()
-    } else {
-        format!("{}\n{M1_PLACEHOLDER}", parts.new_compartments)
-    }
+/// The placeholder is the marker the prefix split looks for at the seam, so m1
+/// is always non-empty and recognized as the delta half.
+pub(crate) fn assemble_m1() -> String {
+    M1_PLACEHOLDER.to_string()
 }
 
 /// Inputs to [`render_m0`], after the caller has loaded the rows it means to
@@ -424,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn m1_carries_only_new_compartments_and_memory_lives_in_tail() {
+    fn m1_is_placeholder_and_memory_lives_in_tail() {
         let memory = memory("7", "Always run the focused test first.");
         let memories = [&memory];
         let note = ReadyNote {
@@ -442,20 +434,15 @@ mod tests {
             ..Default::default()
         });
         let notes_block = render_ready_notes_block(&[note]);
-        let tail = render_tail_context(TailParts {
+        let tail = render_context_snapshot(ContextParts {
             memories: &memory_block,
             user_profile: &profile_block,
             index: &index_block,
             notes: &notes_block,
         })
         .expect("memory blocks must produce a tail context");
-        let m1 = assemble_m1(M1Parts {
-            new_compartments: "",
-        });
-        assert_eq!(
-            m1, M1_PLACEHOLDER,
-            "m1 without new compartments is only the placeholder"
-        );
+        let m1 = assemble_m1();
+        assert_eq!(m1, M1_PLACEHOLDER, "m1 is always only the placeholder");
         assert!(
             !m1.contains("<project-memory>"),
             "m1 must not carry project memory: {m1}"
@@ -487,29 +474,22 @@ mod tests {
             "tail must carry surfaced notes: {tail}"
         );
 
-        let with_new = assemble_m1(M1Parts {
-            new_compartments: "<new-compartments>new</new-compartments>",
-        });
+        let pending = render_new_compartments(&[]);
         assert_eq!(
-            with_new,
-            format!("<new-compartments>new</new-compartments>\n{M1_PLACEHOLDER}"),
-            "new compartments stay in m1 alongside the placeholder"
-        );
-        assert!(
-            !with_new.contains("<project-memory>"),
-            "new compartments must not pull memory into m1: {with_new}"
+            pending, "",
+            "no pending compartments render no pressure block"
         );
     }
 
     #[test]
-    fn empty_tail_parts_render_none() {
+    fn empty_context_parts_render_none() {
         assert_eq!(
-            render_tail_context(TailParts::default()),
+            render_context_snapshot(ContextParts::default()),
             None,
             "all-empty blocks must not allocate an empty tail message"
         );
         assert_eq!(
-            render_tail_context(TailParts {
+            render_context_snapshot(ContextParts {
                 notes: "<ready-notes>\n#1: only note\n</ready-notes>",
                 ..Default::default()
             }),

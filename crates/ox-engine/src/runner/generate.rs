@@ -6,8 +6,8 @@
 //! (`feature-plugins/prompt/btw.tsx` → `client.session.generate`). It is a
 //! one-shot sibling of a step: the request carries the context layers a normal
 //! step sends (system[0] static, system[1] keyed instructions, the
-//! magic-context head, the wire tail, the caller's prompt as a final user
-//! message, then the volatile memory tail). The answer is not persisted as a
+//! magic-context head, the wire tail, any pending append-only context update,
+//! then the caller's prompt as the final user message). The answer is not persisted as a
 //! transcript message; its usage is
 //! recorded in the session totals. No tool loop runs (upstream notes that a tool
 //! call "would surface as an empty answer"). Deliberate safety deviation:
@@ -31,6 +31,7 @@ use ox_schema::support::{Finite, MoneyUsd, TokenUsage};
 
 use super::Inner;
 
+use super::context_updates;
 use super::drain::DrainCtx;
 use super::instructions;
 use super::step::usage;
@@ -98,7 +99,7 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
     let observed = ctx.observe_sources().await?;
     instructions::load_for_read(&ctx.db, &ctx.instruction_baselines, session_id).await;
     let budget = ctx.budget_for(&model, system_static.len());
-    let (head_m0, head_m1, tail_context, rows) = ctx.preview_context(budget, &model).await?;
+    let (head_m0, head_m1, context_snapshot, rows) = ctx.preview_context(budget, &model).await?;
 
     // Shared admission rejects BudgetExceeded before constructing a preview;
     // unlike transient Unavailable it cannot fall back to prior instructions.
@@ -119,35 +120,29 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
     );
     let update =
         (!preview.deltas.is_empty()).then(|| instructions::render_updates(&preview.deltas));
-    let layers = super::request_budget::Layers {
+    let mut layers = super::request_budget::Layers {
         system_static: system_static.len(),
         frozen: preview.initial.len(),
         m0: head_m0.as_ref().map_or(0, String::len),
         m1: head_m1.as_ref().map_or(0, String::len),
-        tail: tail_context.as_ref().map_or(0, String::len),
+        context_snapshot: 0,
         delta: update.as_ref().map_or(0, String::len),
         ..Default::default()
     };
     instructions::insert_update(&mut messages, update);
+    // Read-only preview of the append-only context update the live path would
+    // deliver next: compute it against the durable baseline, but never publish
+    // a row or write `kv`. The caller's prompt stays the final message.
+    if let Some(plan) =
+        context_updates::preview(&ctx.db, session_id, context_snapshot.as_deref(), &rows).await
+    {
+        layers.context_snapshot = plan.text.len();
+        messages.push(ChatMessage::user(plan.text));
+    }
     messages.push(ChatMessage::user(prompt));
-    let tail_index = tail_context
-        .as_ref()
-        .filter(|tail| !tail.is_empty())
-        .map(|_| messages.len());
-    super::step::append_tail_context(&mut messages, tail_context);
 
-    let messages_before_pairing = messages.len();
     let mut request = ChatRequest::new(model.id.clone(), messages);
-    let paired = request
-        .messages
-        .len()
-        .saturating_sub(messages_before_pairing);
-    let layout = WireLayout::new(
-        head_start,
-        head_len,
-        tail_index.map(|index| index + paired),
-        request.messages.len(),
-    );
+    let layout = WireLayout::new(head_start, head_len, None, request.messages.len());
     // A side question still belongs to the session whose context it reads.
     request.set_routing_session_id(session_id);
     request.tools = ctx.tools.definitions_shared();

@@ -25,7 +25,7 @@ pub(crate) struct Layers {
     pub frozen: usize,
     pub m0: usize,
     pub m1: usize,
-    pub tail: usize,
+    pub context_snapshot: usize,
     pub delta: usize,
     pub recall: usize,
     pub final_step: usize,
@@ -37,7 +37,7 @@ impl Layers {
             + self.frozen
             + self.m0
             + self.m1
-            + self.tail
+            + self.context_snapshot
             + self.delta
             + self.recall
             + self.final_step
@@ -282,13 +282,13 @@ mod tests {
     }
 
     #[test]
-    fn layers_attribution_includes_tail_bytes() {
+    fn layers_attribution_includes_context_snapshot_bytes() {
         let base = Layers {
             system_static: 1,
             frozen: 2,
             m0: 3,
             m1: 4,
-            tail: 0,
+            context_snapshot: 0,
             delta: 5,
             recall: 6,
             final_step: 7,
@@ -298,7 +298,10 @@ mod tests {
             28,
             "sum covers the seven non-tail layers"
         );
-        let with_tail = Layers { tail: 9, ..base };
+        let with_tail = Layers {
+            context_snapshot: 9,
+            ..base
+        };
         assert_eq!(
             with_tail.attributed_bytes(),
             37,
