@@ -60,6 +60,28 @@ pub(crate) struct RequestBill {
 #[error("request needs compaction: {0}")]
 pub(crate) struct NeedsCompaction(pub &'static str);
 
+struct Counter(usize);
+
+impl std::io::Write for Counter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Byte length of `value` as a JSON string, including its quotes and escaping.
+fn json_string_len(value: &str) -> usize {
+    let mut counter = Counter(0);
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        return value.len() + 2;
+    }
+    counter.0
+}
+
 pub(crate) fn measure(request: &ChatRequest, ratio: f64) -> Result<RequestBill, serde_json::Error> {
     let mut content_bytes = 0usize;
     let mut replay_bytes = 0usize;
@@ -95,11 +117,15 @@ pub(crate) fn measure(request: &ChatRequest, ratio: f64) -> Result<RequestBill, 
                 content_bytes += content.as_ref().map_or(0, String::len);
                 content_bytes += reasoning_content.as_ref().map_or(0, String::len);
                 // serde skips this internal field, but the Messages writer
-                // adds the blocks to the real request. Count them so input
-                // admission can never budget less than the wire carries.
-                replay_bytes += replay_state
-                    .as_deref()
-                    .map_or(0, |state| state.extra_wire_bytes());
+                // adds the native blocks in place of `reasoning_content` when
+                // they match the endpoint. Count only the excess over that
+                // already-serialized reasoning field, so replayed thinking is
+                // never charged twice while the bytes still stay bounded above
+                // what the wire carries.
+                if let Some(state) = replay_state.as_deref() {
+                    let reasoning_json = reasoning_content.as_deref().map_or(0, json_string_len);
+                    replay_bytes += state.extra_wire_bytes().saturating_sub(reasoning_json);
+                }
                 for call in tool_calls.iter().flatten() {
                     content_bytes += call.function.name.len() + call.function.arguments.len();
                 }
@@ -117,16 +143,6 @@ pub(crate) fn measure(request: &ChatRequest, ratio: f64) -> Result<RequestBill, 
     // Count them once in content bytes and mirror them into the serialized
     // total, leaving the framing remainder unchanged.
     content_bytes += replay_bytes;
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let mut schema = Counter(0);
     if !request.tools.is_empty() {
         serde_json::to_writer(&mut schema, request.tools.as_slice())?;
@@ -225,7 +241,11 @@ pub(crate) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
     use ox_llm::chat_completions::wire::ImageUrl;
+    use ox_llm::messages::MessagesReplayState;
+    use ox_llm::messages::ReplayBlock;
     use ox_llm::model_catalog::Limit;
 
     fn limits(input: u64, window: u64, output: u64) -> RuntimeLimits {
@@ -283,6 +303,44 @@ mod tests {
             with_tail.attributed_bytes(),
             37,
             "tail bytes must be attributed so history_bytes does not double-count them"
+        );
+    }
+
+    #[test]
+    fn native_messages_replay_is_not_charged_twice_against_reasoning_content() {
+        let reasoning = "r".repeat(800_000);
+        let replay = MessagesReplayState::new(
+            "cardinal",
+            "https://example.invalid/v1/messages",
+            "deepseek-flash",
+            vec![ReplayBlock::Thinking {
+                index: 0,
+                thinking: reasoning.clone(),
+                signature: "sig".to_owned(),
+            }],
+            None,
+            None,
+        );
+        let request = ChatRequest::new(
+            "deepseek-flash",
+            vec![ChatMessage::Assistant {
+                content: Some("done".to_owned()),
+                tool_calls: None,
+                reasoning_content: Some(reasoning),
+                replay_state: Some(Arc::new(replay)),
+            }],
+        );
+        let bill = measure(&request, 1.0).expect("measure request");
+        assert!(
+            bill.guarded_input < 250_000,
+            "the replayed thinking must be counted once, got {} guarded tokens",
+            bill.guarded_input
+        );
+        let selected = output(&bill, limits(320_000, 320_000, 393_216), Some(393_216))
+            .expect("replayed thinking history fits the window");
+        assert!(
+            selected.is_some(),
+            "a request with native replay must keep output room, got {selected:?}"
         );
     }
 
