@@ -19,12 +19,11 @@ impl Tool for WriteTool {
     fn definition(&self) -> ToolDef {
         ToolDef::function(
             "write",
-            "Writes a file to the local filesystem, overwriting if one exists.\n\nMissing parent \
-             directories are created automatically.\n\nUse this tool to create new files or \
-             overwrite existing files. For partial changes, use the edit tool instead.\n\n\
-             When to use: add a new file, or intentionally replace a whole file whose full \
-             contents you have already decided.\n\
-             When NOT to use: change part of an existing file (use edit), rewrite a file you \
+            "Writes a new file to the local filesystem and creates missing parent \
+             directories automatically.\n\nUse this tool only to create new files. To modify an \
+             existing file, use the edit tool instead.\n\n\
+             When to use: add a new file whose full contents you have already decided.\n\
+             When NOT to use: modify or overwrite an existing file (use edit), write a file you \
              have not read, or append output that belongs in shell.",
             object_param(
                 vec![

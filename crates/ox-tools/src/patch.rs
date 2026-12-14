@@ -29,7 +29,7 @@ impl Tool for PatchTool {
     fn definition(&self) -> ToolDef {
         ToolDef::function(
             "patch",
-            "Use the `patch` tool to edit files. Your patch language is a stripped\u{2011}down, \
+            "Use the `patch` tool to apply a multi-file file-operation envelope. Your patch language is a stripped\u{2011}down, \
              file\u{2011}oriented diff format designed to be easy to parse and safe to apply. You can think \
              of it as a high\u{2011}level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End \
              Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a \
@@ -42,9 +42,9 @@ impl Tool for PatchTool {
              world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\nIt is important to \
              remember:\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You \
              must prefix new lines with `+` even when creating a new file\\n\\n\
-             When to use: change several files or several separated regions of one file in a \
-             single call, or rename a file while editing it (Move to).\\n\
-             When NOT to use: one small change in one file (use edit), creating a file whose \
+             When to use: rename or delete multiple files or apply an operation that cannot be \
+             expressed with the edit tool.\\n\
+             When NOT to use: edit existing file contents (use edit), create a file whose \
              full contents you already know (use write), or text you have not read.",
             object_param(
                 vec![(

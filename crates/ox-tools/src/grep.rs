@@ -105,7 +105,7 @@ impl Tool for GrepTool {
              When to use: find an exact symbol, string, TODO, or usage site.\n\
              When NOT to use: regex is not supported with literal=true; avoid unknown-concept \
              exploration, filename lookup (use glob), reading a known path (use read), and \
-             shell grep or rg. Do not repeat an equivalent search after one only found a \
+             shell search (use shell `rg` for content search). Do not repeat an equivalent search after one only found a \
              definition: the callers may simply not exist, so report that instead.",
             object_param(
                 vec![

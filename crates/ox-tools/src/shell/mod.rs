@@ -135,7 +135,7 @@ impl Tool for ShellTool {
             self.sessions.shell_name()
         ));
         lines.push("Quote file paths containing spaces or special characters.".to_owned());
-        lines.push("Prefer dedicated tools over shell commands when possible.".to_owned());
+        lines.push("Prefer dedicated tools over shell commands when possible, except content search, which uses `rg`.".to_owned());
         lines.push(
             "When output is large, the full result is saved to a file and a truncated preview is returned."
                 .to_owned(),
@@ -163,7 +163,7 @@ impl Tool for ShellTool {
                 .to_owned(),
         );
         lines.push(
-            "When NOT to use: read, write, edit, glob, or grep a file (each has a dedicated tool), print a file with cat, or search text with grep or rg. Never detach with &, nohup, or setsid; pass yield_time_ms=0 instead."
+            "When NOT to use: read, write, edit, glob, or grep a file (each has a dedicated tool), print a file with cat, or search text with grep (use `rg`). Never detach with &, nohup, or setsid; pass yield_time_ms=0 instead."
                 .to_owned(),
         );
         ToolDef::function(

@@ -266,14 +266,14 @@ fn tool_guidance(tools: &[(&str, Option<&'static str>)]) -> String {
     let has = |name: &str| tools.iter().any(|(candidate, _)| *candidate == name);
     let mut instructions: Vec<&str> = Vec::new();
     if has("shell") {
-        instructions.push("- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.");
+        instructions.push("- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need. Exception: search file contents by running `rg` through the shell, not with the built-in `grep` tool.");
         instructions.push("- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.");
     }
     if has("write") {
-        instructions.push("- Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.");
+        instructions.push("- Use the write tool only to create new files. Never use it to overwrite or modify an existing file; use the edit tool instead.");
     }
     if has("edit") {
-        instructions.push("- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more surrounding context to make it unique or set `replaceAll` to true to replace every occurrence.");
+        instructions.push("- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more surrounding context to make it unique or set `replaceAll` to true to replace every occurrence. Edit existing files only with this tool; do not use write, patch, or shell commands to modify an existing file.");
     }
     let mut own: Vec<(&str, &'static str)> = tools
         .iter()

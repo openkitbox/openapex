@@ -42,7 +42,7 @@ impl Tool for EditTool {
              should apply to every occurrence, such as renaming a variable.\n\n\
              When to use: make a focused change to an existing file after reading the exact \
              text you are replacing.\n\
-             When NOT to use: create a file (use write), rewrite most of a file, or edit text \
+             When NOT to use: create a file (use write), or edit text \
              you have not read; do not guess indentation or invent line-number prefixes.",
             object_param(
                 vec![
