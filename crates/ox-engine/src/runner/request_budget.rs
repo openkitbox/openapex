@@ -1,9 +1,22 @@
 //! Whole-request estimates, separate from provider-reported usage and mctx policy.
 //! Pure measurement borrows the final paired request. `apply` owns logging and
-//! wiring; unsupported media disables input admission, never output limits.
+//! wiring. Media parts get a fixed conservative input reservation instead of their
+//! base64 wire bytes; `unsupported_media` stays set for callers that require a
+//! media-free request (hidden compaction).
 
 use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest, UserContent, UserPart};
 use ox_llm::model_catalog::RuntimeLimits;
+
+/// Conservative input reservation per image part.
+///
+/// Providers tokenize images by their decoded picture, not by the base64 text
+/// that carries them: charging the data URL's wire bytes (a multi-megabyte
+/// screenshot is hundreds of thousands of `bytes / 4` tokens) would reject
+/// ordinary image turns, while skipping media admission entirely lets an
+/// over-window history through unchecked. One fixed reservation per image
+/// keeps media-bearing requests inside the same admission guard without
+/// charging the transport encoding.
+const IMAGE_INPUT_TOKENS: u64 = 8_192;
 
 /// Assembler-owned content attribution; history is the remainder after pairing.
 #[derive(Debug, Default, Clone, Copy)]
@@ -37,6 +50,8 @@ pub(crate) fn measure(request: &ChatRequest, ratio: f64) -> Result<RequestBill, 
     let mut content_bytes = 0usize;
     let mut replay_bytes = 0usize;
     let mut unsupported_media = false;
+    let mut image_count = 0u64;
+    let mut image_url_bytes = 0usize;
     for message in &request.messages {
         match message {
             ChatMessage::System { content } | ChatMessage::Tool { content, .. } => {
@@ -48,7 +63,11 @@ pub(crate) fn measure(request: &ChatRequest, ratio: f64) -> Result<RequestBill, 
                     for part in parts {
                         match part {
                             UserPart::Text { text } => content_bytes += text.len(),
-                            UserPart::Image { .. } => unsupported_media = true,
+                            UserPart::Image { image_url } => {
+                                unsupported_media = true;
+                                image_count += 1;
+                                image_url_bytes += image_url.url.len();
+                            }
                         }
                     }
                 }
@@ -103,18 +122,23 @@ pub(crate) fn measure(request: &ChatRequest, ratio: f64) -> Result<RequestBill, 
     // `replay_bytes` is already in `content_bytes`; mirrored into the
     // serialized total because the actual wire includes what serde skipped.
     let serialized_bytes = serialized.0 + replay_bytes;
-    let local_tokens = crate::mctx::tokens::heuristic_bytes(serialized_bytes);
+    // Base64 image URLs are transport encoding, not model input tokens. Size
+    // the text estimate from the wire minus those URLs, then reserve one fixed
+    // conservative input cost per image below.
+    let text_bytes = serialized_bytes.saturating_sub(image_url_bytes);
+    let local_tokens = crate::mctx::tokens::heuristic_bytes(text_bytes);
     let ratio = if ratio.is_finite() && ratio > 0.0 {
         ratio
     } else {
         1.0
     };
-    let estimated_input = (local_tokens as f64 * ratio).ceil() as u64;
+    let estimated_input = (local_tokens as f64 * ratio).ceil() as u64
+        + image_count.saturating_mul(IMAGE_INPUT_TOKENS);
     Ok(RequestBill {
         serialized_bytes,
-        content_bytes,
+        content_bytes: content_bytes + image_url_bytes,
         schema_bytes: schema.0,
-        framing_bytes: serialized_bytes.saturating_sub(content_bytes + schema.0),
+        framing_bytes: serialized_bytes.saturating_sub(content_bytes + image_url_bytes + schema.0),
         local_tokens,
         estimated_input,
         guarded_input: (estimated_input as f64 * 1.15).ceil() as u64,
@@ -128,22 +152,20 @@ pub(crate) fn output(
     requested: Option<u64>,
 ) -> Result<Option<u64>, NeedsCompaction> {
     let mut cap = limits.output.tokens();
-    if !bill.unsupported_media {
-        if limits
-            .input
-            .tokens()
-            .is_some_and(|input| bill.guarded_input > input)
-        {
-            return Err(NeedsCompaction("input limit exceeded"));
-        }
-        if let Some(window) = limits.shared_context.tokens() {
-            let usable = window / 100 * 99 + window % 100 * 99 / 100;
-            let room = usable
-                .checked_sub(bill.guarded_input)
-                .filter(|room| *room > 0)
-                .ok_or(NeedsCompaction("no positive output room"))?;
-            cap = Some(cap.map_or(room, |output| output.min(room)));
-        }
+    if limits
+        .input
+        .tokens()
+        .is_some_and(|input| bill.guarded_input > input)
+    {
+        return Err(NeedsCompaction("input limit exceeded"));
+    }
+    if let Some(window) = limits.shared_context.tokens() {
+        let usable = window / 100 * 99 + window % 100 * 99 / 100;
+        let room = usable
+            .checked_sub(bill.guarded_input)
+            .filter(|room| *room > 0)
+            .ok_or(NeedsCompaction("no positive output room"))?;
+        cap = Some(cap.map_or(room, |output| output.min(room)));
     }
     let selected = match (cap, requested) {
         (Some(cap), Some(requested)) => Some(cap.min(requested)),
@@ -190,4 +212,88 @@ pub(crate) fn apply(
         selected_output = ?selected, "request geometry estimate (not reported usage)");
     request.max_tokens = selected?;
     Ok(bill)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ox_llm::chat_completions::wire::ImageUrl;
+    use ox_llm::model_catalog::Limit;
+
+    fn limits(input: u64, window: u64, output: u64) -> RuntimeLimits {
+        RuntimeLimits {
+            shared_context: Limit::Known {
+                tokens: window,
+                source: "test",
+            },
+            input: Limit::Known {
+                tokens: input,
+                source: "test",
+            },
+            output: Limit::Known {
+                tokens: output,
+                source: "test",
+            },
+            candidates: 1,
+            stale: false,
+        }
+    }
+
+    fn media_request(text: String, url: String) -> ChatRequest {
+        ChatRequest::new(
+            "deepseek-flash",
+            vec![ChatMessage::User {
+                content: UserContent::Parts(vec![
+                    UserPart::Text { text },
+                    UserPart::Image {
+                        image_url: ImageUrl { url },
+                    },
+                ]),
+            }],
+        )
+    }
+
+    #[test]
+    fn media_request_still_enforces_input_admission() {
+        // 1.5M ASCII bytes is ~375k tokens, over the 320k window; the image
+        // must not bypass the input guard just because it carries media.
+        let request = media_request("x".repeat(1_500_000), "data:image/png;base64,AA".to_owned());
+        let bill = measure(&request, 1.0).expect("measure request");
+        assert!(
+            bill.unsupported_media,
+            "the test request carries an image part"
+        );
+        let error = output(&bill, limits(320_000, 320_000, 393_216), Some(393_216))
+            .expect_err("over-window media history must not be admitted");
+        assert_eq!(
+            error.0, "input limit exceeded",
+            "the guard rejects the oversized media request locally: {}",
+            error.0
+        );
+    }
+
+    #[test]
+    fn media_request_does_not_charge_base64_wire_bytes() {
+        let request = media_request(
+            "look at this".to_owned(),
+            format!("data:image/png;base64,{}", "A".repeat(2_000_000)),
+        );
+        let bill = measure(&request, 1.0).expect("measure request");
+        assert!(
+            bill.guarded_input < 20_000,
+            "a 2 MB base64 screenshot must not become hundreds of thousands of tokens, got {}",
+            bill.guarded_input
+        );
+        assert!(
+            bill.guarded_input >= IMAGE_INPUT_TOKENS,
+            "the image still carries its conservative input reservation, got {}",
+            bill.guarded_input
+        );
+        let selected = output(&bill, limits(320_000, 320_000, 393_216), Some(393_216))
+            .expect("small media request is admitted");
+        assert!(
+            selected.is_some_and(|tokens| tokens < 393_216),
+            "output is capped to the window room even with media, got {selected:?}"
+        );
+    }
 }
