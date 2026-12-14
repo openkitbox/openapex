@@ -48,6 +48,7 @@ mod services;
 pub mod step;
 mod tasks;
 pub mod title;
+pub(crate) mod wire_prefix;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};

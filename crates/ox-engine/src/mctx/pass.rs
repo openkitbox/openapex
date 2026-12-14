@@ -7,10 +7,12 @@
 //! know:
 //!
 //! - **What the head is made of** — m[0] (baseline: the compartment history
-//!   at the session's decay budget) and m[1] (delta: the memory pinboard,
-//!   surfaced notes, and compartments published after the baseline),
-//!   rendered by [`crate::mctx::render`]. The kernel treats both as opaque
-//!   bytes.
+//!   at the session's decay budget) and m[1] (delta: compartments published
+//!   after the baseline plus the placeholder), rendered by
+//!   [`crate::mctx::render`]. The volatile memory context (pinboard, user
+//!   profile, memory index, ready notes) renders separately as the request
+//!   tail so it never moves the cached head. The kernel treats m[0] and m[1]
+//!   as opaque bytes.
 //! - **Classification** — m[0] bytes changed ⇒ `Hard`; only m[1] changed ⇒
 //!   `Soft`; nothing changed ⇒ `SoftPlus` defer (see [`Signals`]).
 //! - **The coverage anchor and the floor** — the boundary id carries the
@@ -56,12 +58,10 @@ use crate::mctx::cache::{
     run_snapshot,
 };
 use crate::mctx::compartments::{self, Compartment};
-use crate::mctx::memory::{
-    MemoryRow, ReadyNote, active_memories, ready_notes, select_memories, user_profile,
-};
+use crate::mctx::memory::{active_memories, ready_notes, select_memories, user_profile};
 use crate::mctx::render::{
-    M0Inputs, M1Parts, MemoryIndex, Shown, assemble_m1, render_m0, render_memory_block,
-    render_memory_index, render_new_compartments, render_ready_notes_block,
+    M0Inputs, M1Parts, MemoryIndex, Shown, TailParts, assemble_m1, render_m0, render_memory_block,
+    render_memory_index, render_new_compartments, render_ready_notes_block, render_tail_context,
     render_user_profile_block,
 };
 use crate::mctx::tagger::{mark_drops_applied, peek_queued_drops};
@@ -80,6 +80,11 @@ pub struct PassResult {
     pub head_m0: Option<String>,
     /// The delta half of the head (`m[1]`).
     pub head_m1: Option<String>,
+    /// The volatile memory context (`<project-memory>`, `<user-profile>`,
+    /// `<memory-index>`, `<ready-notes>`), or `None` when every block is empty.
+    /// The request builder appends it as a trailing user message so a memory
+    /// write only moves bytes after the cached head and transcript.
+    pub tail_context: Option<String>,
     /// Highest transcript ordinal the head covers: rows at or below it are
     /// dropped from the request (the head represents them).
     pub floor: i64,
@@ -191,7 +196,7 @@ async fn execute_once(
     let mut snapshot = cache.load_snapshot().await?;
     let compartments = compartments::load(db, session_id).await?;
     // A session with memory switched off reads none: both tiers stay empty
-    // (and are not even loaded), so the head carries no memory at all.
+    // (and are not even loaded), so the request tail carries no memory at all.
     let memory_on = crate::mctx::memory_mode::mode_of(db, session_id)
         .await?
         .is_on();
@@ -200,16 +205,47 @@ async fn execute_once(
     } else {
         Vec::new()
     };
-    // The user's own tier rides beside the pinboard: same half, same bust
-    // class, its own (smaller) budget.
+    // The user's own tier rides beside the pinboard: rendered in the same
+    // request tail, with its own (smaller) budget.
     let profile = if memory_on {
         user_profile(db).await?
     } else {
         Vec::new()
     };
-    // Surfaced smart notes ride the same volatile half as the pinboard: a
-    // note that becomes `ready` is a `Soft` bust, never a rebuild of m[0].
+    // Surfaced smart notes ride the volatile request tail with the pinboard: a
+    // note that becomes `ready` changes only bytes after the cached prefix.
     let notes = ready_notes(db, session_id).await?;
+    // The tail context is computed once per pass from the loaded rows. It is
+    // deliberately not part of `Plan`: the frozen head units carry m[0]/m[1]
+    // only, so memory writes never move the cached prefix.
+    let history = f64::from(budget.history);
+    let selected_memories = select_memories(&memories, memory_budget(history), &count_tokens);
+    let selected_profile = select_memories(&profile, user_profile_budget(history), &count_tokens);
+    let index = MemoryIndex {
+        project: Shown {
+            active: memories.len(),
+            shown: selected_memories.len(),
+        },
+        profile: Shown {
+            active: profile.len(),
+            shown: selected_profile.len(),
+        },
+        compartments: compartments.len(),
+        compartment_span: compartment_span(&compartments),
+        notes: notes.len(),
+    };
+    let tail_context = {
+        let memory_block = render_memory_block(&selected_memories);
+        let profile_block = render_user_profile_block(&selected_profile);
+        let index_block = render_memory_index(&index);
+        let notes_block = render_ready_notes_block(&notes);
+        render_tail_context(TailParts {
+            memories: &memory_block,
+            user_profile: &profile_block,
+            index: &index_block,
+            notes: &notes_block,
+        })
+    };
     let state = &snapshot.state;
     let stored_baseline_coverage = read_kv_int(
         db,
@@ -290,19 +326,7 @@ async fn execute_once(
         calibration,
         tools_identity_bits(tools),
     );
-    let mut plan = plan_units_with_m0_identity(
-        &compartments,
-        M1Sources {
-            memories: &memories,
-            profile: &profile,
-            notes: &notes,
-        },
-        coverage,
-        budget.history,
-        &count_tokens,
-        baseline_coverage,
-        None,
-    );
+    let mut plan = plan_units_with_m0_identity(&compartments, coverage, baseline_coverage, None);
 
     // Queued drops ride the planned units, not the kernel's defer queue: our
     // durable `mc_drop` rows are the carrier ("queued, not immediate" — the
@@ -359,19 +383,8 @@ async fn execute_once(
         drops_pending: !drops.is_empty(),
     });
     if hard_rebuild {
-        plan = plan_units_with_m0_identity(
-            &compartments,
-            M1Sources {
-                memories: &memories,
-                profile: &profile,
-                notes: &notes,
-            },
-            coverage,
-            budget.history,
-            &count_tokens,
-            coverage,
-            Some(&current_identity),
-        );
+        plan =
+            plan_units_with_m0_identity(&compartments, coverage, coverage, Some(&current_identity));
     }
     let head_changed = hard_rebuild || forced || stale || identity_changed;
     let delta_changed = Some(plan.m1.as_str()) != frozen_m1;
@@ -519,6 +532,7 @@ async fn execute_once(
         PassResult {
             head_m0: None,
             head_m1: None,
+            tail_context,
             floor,
             outcome,
         }
@@ -527,6 +541,7 @@ async fn execute_once(
         PassResult {
             head_m0: Some(head_m0),
             head_m1: Some(head_m1),
+            tail_context,
             floor,
             outcome,
         }
@@ -559,23 +574,9 @@ struct Plan {
     m1: String,
 }
 
-/// The loaded rows m[1] is rendered from, borrowed for one pass.
-#[derive(Clone, Copy)]
-struct M1Sources<'a> {
-    /// The project's active memories.
-    memories: &'a [MemoryRow],
-    /// The user's active profile memories.
-    profile: &'a [MemoryRow],
-    /// The session's surfaced notes.
-    notes: &'a [ReadyNote],
-}
-
 fn plan_units_with_m0_identity(
     compartments: &[Compartment],
-    sources: M1Sources<'_>,
     coverage: i64,
-    history_budget_tokens: u32,
-    count_tokens: &dyn Fn(&str) -> usize,
     baseline_coverage: i64,
     m0_identity: Option<&M0RenderIdentity>,
 ) -> Plan {
@@ -606,34 +607,9 @@ fn plan_units_with_m0_identity(
     } else {
         String::new()
     };
-    // The pinboard rides the volatile half: a memory write must not rebuild the
-    // provider's cache anchor. It is also the one section that grows with the
-    // project's lifetime, so it is selected under its own budget first — a
-    // memory that does not fit is skipped, the rest of the list still renders.
-    let history = f64::from(history_budget_tokens);
-    let selected = select_memories(sources.memories, memory_budget(history), count_tokens);
-    let profile = select_memories(sources.profile, user_profile_budget(history), count_tokens);
-    // The index counts what the model cannot see from the blocks alone: the
-    // memories the budget (or the confirmation rule) left out, and the folded
-    // history `ctx_search` can reach.
-    let index = MemoryIndex {
-        project: Shown {
-            active: sources.memories.len(),
-            shown: selected.len(),
-        },
-        profile: Shown {
-            active: sources.profile.len(),
-            shown: profile.len(),
-        },
-        compartments: compartments.len(),
-        compartment_span: compartment_span(compartments),
-        notes: sources.notes.len(),
-    };
+    // m1 carries only new compartments and the non-empty placeholder; the
+    // volatile memory tiers live in the trailing request context instead.
     let m1_body = assemble_m1(M1Parts {
-        memories: &render_memory_block(&selected),
-        user_profile: &render_user_profile_block(&profile),
-        index: &render_memory_index(&index),
-        notes: &render_ready_notes_block(sources.notes),
         new_compartments: &render_new_compartments(&new_compartments),
     });
     Plan {
@@ -979,13 +955,18 @@ async fn write_kv_int(db: &Db, key: &str, value: i64, what: &str) -> Result<()> 
 /// line that separated the halves when they were concatenated is consumed at
 /// the seam (the halves travel as their own messages now).
 fn split_prefix(prefix: &str) -> (&str, &str) {
-    // m[1] opens with a memory tier when there is one (the pinboard, else the
-    // user profile) and with the since-marker otherwise; the separator (a
-    // blank line) belongs to neither.
-    const M1_OPENERS: [&str; 5] = [
+    // New m[1] opens with `<new-compartments>` or the since-marker. Prefixes
+    // frozen before memory moved to the request tail may still open with a
+    // memory tier (`<project-memory>`, `<user-profile>`, `<memory-index>`) or
+    // `<ready-notes>`; keeping those legacy openers lets the old head split
+    // correctly until the first pass after upgrade sees `delta_changed` and
+    // performs its one-time `Soft` rebuild (removing memory from m[1]). The
+    // separator (a blank line) belongs to neither half.
+    const M1_OPENERS: [&str; 6] = [
         "\n\n<project-memory>",
         "\n\n<user-profile>",
         "\n\n<memory-index>",
+        "\n\n<ready-notes>",
         "\n\n<new-compartments>",
         "\n\n<session-history-since>",
     ];
@@ -1052,5 +1033,49 @@ fn delta_diagnostic(changed: bool, coverage_advanced: bool) -> &'static str {
         (false, _) => "none",
         (true, true) => "coverage_and_other_or_unknown",
         (true, false) => "other_or_unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mctx::render::M1_PLACEHOLDER;
+
+    #[test]
+    fn split_prefix_accepts_legacy_memory_and_new_compartment_openers() {
+        let legacy = "m0\n\n<project-memory>\n<PROJECT_RULES>\n#1: rule\n</PROJECT_RULES>\n</project-memory>";
+        assert_eq!(
+            split_prefix(legacy),
+            (
+                "m0",
+                "<project-memory>\n<PROJECT_RULES>\n#1: rule\n</PROJECT_RULES>\n</project-memory>"
+            ),
+            "legacy m1 opening with project memory still splits from m0"
+        );
+        for opener in [
+            "<user-profile>\n</user-profile>",
+            "<memory-index>\n</memory-index>",
+            "<ready-notes>\n</ready-notes>",
+        ] {
+            let frozen = format!("m0\n\n{opener}");
+            let (m0, m1) = split_prefix(&frozen);
+            assert_eq!(m0, "m0", "legacy opener must split from m0: {opener}");
+            assert_eq!(m1, opener, "legacy opener keeps its m1 body: {opener}");
+        }
+        let new = format!(
+            "m0\n\n<new-compartments>\n<compartment/>\n</new-compartments>\n{M1_PLACEHOLDER}"
+        );
+        let (m0, m1) = split_prefix(&new);
+        assert_eq!(m0, "m0", "new compartments open the m1 half");
+        assert!(
+            m1.starts_with("<new-compartments>"),
+            "m1 begins with the new-compartments tag: {m1}"
+        );
+        let placeholder = format!("m0\n\n{M1_PLACEHOLDER}");
+        assert_eq!(
+            split_prefix(&placeholder),
+            ("m0", M1_PLACEHOLDER),
+            "placeholder-only m1 still splits at the since-marker"
+        );
     }
 }

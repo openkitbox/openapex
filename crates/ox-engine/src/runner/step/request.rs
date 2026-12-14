@@ -1,12 +1,13 @@
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 
 use crate::mctx::search;
 use crate::prompt;
 use ox_core::copied_tags::strip_copied_tag_notation;
-use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest, ToolChoice, UserContent};
+use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest, ToolChoice};
 use ox_llm::config::Protocol;
 use ox_llm::responses::client::responses_url;
 use ox_llm::responses::options::{ResponsesStateMode, merge_options};
@@ -19,9 +20,11 @@ use super::super::instructions;
 use super::super::output_budget::{
     ToolView, bound_aggregate_shell_notices, bound_aggregate_tool_outputs,
 };
+use super::super::wire_prefix::WireLayout;
 use super::attempt::StepParams;
 use super::context::{
-    assistant_tokens, build_chat_messages, mctx_head, responses_compacted, responses_replay_state,
+    append_recall_block, append_tail_context, assistant_tokens, build_chat_messages, mctx_head,
+    responses_compacted, responses_replay_state,
 };
 use super::history::load_history_after;
 use super::load_overlaid_tail;
@@ -47,7 +50,10 @@ const MAX_STEPS_PROMPT: &str = "The maximum number of steps allowed for this tas
 /// the durable rows (upstream refreshes context on retry and continuation),
 /// so a continuation attempt observes the settled partial row plus the
 /// continuation prompt.
-pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Result<ChatRequest> {
+pub(super) async fn build_request(
+    ctx: &DrainCtx,
+    params: &StepParams<'_>,
+) -> Result<(ChatRequest, WireLayout)> {
     // The transcript is rebuilt per attempt (upstream refreshes context
     // on retry and continuation): a continuation attempt must observe
     // the settled partial row plus the continuation prompt.
@@ -56,19 +62,24 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
     // starts after the covered range.
     let system_static = ctx.system_static();
     let observed = ctx.observe_sources().await?;
-    {
-        let mut baselines = super::super::lock(&ctx.instruction_baselines);
-        baselines
-            .entry(ctx.session_id.clone())
-            .or_insert_with(|| instructions::baseline(&observed));
-    }
+    let fresh_baseline =
+        instructions::cached_initial(&ctx.instruction_baselines, &ctx.session_id).is_none();
+    instructions::ensure(
+        &ctx.db,
+        &ctx.instruction_baselines,
+        &ctx.session_id,
+        &observed,
+    )
+    .await;
     let budget = ctx.budget_for(params.model, system_static.len());
     let head = mctx_head(ctx, budget, params.model).await;
     let super::context::MctxHead {
         m0: head_m0,
         m1: head_m1,
+        tail_context,
         floor,
         diagnostic,
+        applied_drops: _,
     } = head;
     tracing::debug!(
         session = %ctx.session_id,
@@ -77,6 +88,7 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
         mctx_m0_bytes = diagnostic.m0_bytes,
         mctx_m1_bytes = diagnostic.m1_bytes,
         mctx_head_bytes = diagnostic.head_bytes,
+        mctx_tail_bytes = tail_context.as_ref().map_or(0, String::len),
         mctx_m0_hash = diagnostic.m0_hash,
         mctx_m1_hash = diagnostic.m1_hash,
         mctx_head_only_hash = diagnostic.mctx_head_hash,
@@ -101,8 +113,20 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
     // The baseline log needs the static layer's size, so it is built
     // before the sync: assembling it is pure string work over the
     // registry's guidance, unaffected by the keyed sources.
-    let (instructions_initial, instruction_update) =
-        sync_instructions(ctx, &observed, &rows, system_static.len(), tool_count).await?;
+    let (instructions_initial, instruction_update) = sync_instructions(
+        ctx,
+        &observed,
+        &rows,
+        system_static.len(),
+        tool_count,
+        fresh_baseline,
+    )
+    .await?;
+    let instructions_present = !instructions_initial.is_empty();
+    let head_len = [head_m0.as_deref(), head_m1.as_deref()]
+        .iter()
+        .flatten()
+        .count();
     let mut chat_messages = build_chat_messages(
         &system_static,
         &instructions_initial,
@@ -114,6 +138,7 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
         frozen: instructions_initial.len(),
         m0: head_m0.as_ref().map_or(0, String::len),
         m1: head_m1.as_ref().map_or(0, String::len),
+        tail: tail_context.as_ref().map_or(0, String::len),
         delta: instruction_update.as_ref().map_or(0, String::len),
         ..Default::default()
     };
@@ -135,69 +160,34 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
     // the bytes exist for this request only, and re-rendering the same rows
     // yields the same content again. Putting it in the tail rather than
     // `system`/`m[0]`/`m[1]` is what keeps the cached prefix intact.
-    if ctx.config.magic_context.enabled
-        && matches!(chat_messages.last(), Some(ChatMessage::User { .. }))
-        && let Some(query) = recall_query(&rows)
+    if matches!(chat_messages.last(), Some(ChatMessage::User { .. }))
+        && let Some(block) = recall_block(ctx, &rows, tail_context.as_deref()).await
+        && let Some(added) = append_recall_block(&mut chat_messages, &block)
     {
-        let project = ctx.directory.to_string_lossy();
-        // A session with memory switched off recalls no memories; a failed
-        // read of the switch is treated as "on" (the hint is best-effort).
-        let sources = match crate::mctx::memory_mode::mode_of(&ctx.db, &ctx.session_id).await {
-            Ok(mode) if !mode.is_on() => {
-                search::SourceFilter::RECALL.without(search::Source::Memory)
-            }
-            _ => search::SourceFilter::RECALL,
-        };
-        let request = search::SearchRequest {
-            project: project.as_ref(),
-            session_id: &ctx.session_id,
-            // Recall stays on this session: a wider scope adds noise and
-            // puts a project-wide scan on every turn.
-            compartment_scope: search::CompartmentScope::Session,
-            query: &query,
-            sources,
-            limit: RECALL_CANDIDATE_LIMIT,
-            from_ms: None,
-            to_ms: None,
-        };
-        // No embedder on this path (it belongs to the `ctx_search` tool), so
-        // a hint is lexical. A failed query is silent by design: a turn must
-        // never stall or fail because a hint could not be retrieved, and the
-        // request is still well-formed without it.
-        match search::search(&ctx.db, None, &request).await {
-            Ok(mut hits) => {
-                // m[1] may already show these handles; drop them before the
-                // renderer spends its three-line budget. This borrows m[1]
-                // before the historian trigger moves it below.
-                search::retain_visible_recall(&mut hits, head_m1.as_deref());
-                if let Some(block) = search::render_recall_block(&hits)
-                    && let Some(ChatMessage::User {
-                        content: UserContent::Text(text),
-                    }) = chat_messages.last_mut()
-                {
-                    // Move the text out and put the appended version back:
-                    // the only string this path rewrites is that one, and it
-                    // is not cloned on the way. A parts-list user turn (prompt
-                    // + media) keeps its bytes: the block is plain text.
-                    let content = std::mem::take(text);
-                    layers.recall = block.len() + if content.is_empty() { 0 } else { 2 };
-                    *text = append_recall(content, &block);
-                }
-            }
-            Err(error) => {
-                tracing::debug!(session = %ctx.session_id, error = %error, "automatic recall failed");
-            }
-        }
+        layers.recall = added;
     }
+    // The volatile memory tail is the final user message, after the transcript,
+    // any in-history instruction update and the opening-turn recall block, so a
+    // memory write only moves bytes after the cached prefix. It lands before
+    // the final-step assistant suffix applied below.
+    let tail_index = tail_context
+        .as_ref()
+        .filter(|tail| !tail.is_empty())
+        .map(|_| chat_messages.len());
+    append_tail_context(&mut chat_messages, tail_context);
     // Pressure is checked after the pass: the floor it reports is what the
     // live tail is measured above. Both windows were resolved once, when the
     // budget was derived. The trigger is called here rather than next to
     // `mctx_head`, because the historian's prefix-reusing request continues
     // *this* request: it reuses the frozen head, the static system layer and
     // the session's initial instruction render, so the bytes it sends are the
-    // bytes this step sends — with the one exception below. The head halves and
-    // the two static layers are handed over by move / `Arc<str>` clone, so a
-    // step that fires no fold pays no copy of the prefix it just rendered.
+    // bytes this step sends up through the transcript. The volatile memory
+    // tail appended after the transcript is the deliberate suffix exception:
+    // it is not part of the shared cached prefix, so the historian's request
+    // ends with its own instruction and never carries the live tail. The head
+    // halves and the two static layers are handed over by move / `Arc<str>`
+    // clone, so a step that fires no fold pays no copy of the prefix it just
+    // rendered.
     //
     super::super::historian_trigger::mctx_historian(
         ctx,
@@ -226,12 +216,28 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
         bound_aggregate_tool_outputs(&mut chat_messages);
         bound_aggregate_shell_notices(&mut chat_messages);
     }
+    let messages_before_pairing = chat_messages.len();
     let mut request = ChatRequest::new(
         // The router resolves the bare model id; the providerID/modelID
         // qualified form is upstream's provider-adapter vocabulary and
         // has no route here.
         params.model.id.clone(),
         chat_messages,
+    );
+    // `ChatRequest::new` pairs tool calls by splicing placeholder results into
+    // the body, so indices after an assistant message shift. Head layers are
+    // before the body; the tail stays immediately after the body.
+    let paired = request
+        .messages
+        .len()
+        .saturating_sub(messages_before_pairing);
+    // `prefix_end` excludes the final-step assistant suffix appended below:
+    // that request-only suffix is never part of the cached transcript prefix.
+    let layout = WireLayout::new(
+        1 + usize::from(instructions_present),
+        head_len,
+        tail_index.map(|index| index + paired),
+        messages_before_pairing + paired,
     );
     // The live turn owns this session: consecutive steps share the identity,
     // so the endpoint can keep their cache prefix on one key.
@@ -267,7 +273,7 @@ pub(super) async fn build_request(ctx: &DrainCtx, params: &StepParams<'_>) -> Re
     if super::super::compression::fold_due(&budget, usage_pct) {
         super::super::compaction::spawn_background_fold(ctx);
     }
-    Ok(request)
+    Ok((request, layout))
 }
 
 /// Replay state is attached only when the current route still points at the
@@ -446,37 +452,104 @@ fn recall_query(rows: &[Message]) -> Option<String> {
     Some(query)
 }
 
-/// Append the recall block to a user message's content: one blank line between
-/// the prompt and the block, no trailing newline.
-fn append_recall(mut content: String, block: &str) -> String {
-    if !content.is_empty() {
-        content.push_str("\n\n");
+/// The automatic-recall block for this request, or `None` when recall is
+/// inactive or nothing matched. Search is read-only and best-effort: a turn
+/// must never stall or fail because a hint could not be retrieved, and a
+/// session with memory switched off recalls no memories (a failed read of the
+/// switch is treated as "on"). Shared by live assembly and the same-model
+/// compaction prefix so both see the same block.
+pub(crate) async fn recall_block(
+    ctx: &DrainCtx,
+    rows: &[Message],
+    tail_context: Option<&str>,
+) -> Option<String> {
+    if !ctx.config.magic_context.enabled {
+        return None;
     }
-    content.push_str(block);
-    content
+    let query = recall_query(rows)?;
+    let project = ctx.directory.to_string_lossy();
+    let sources = match crate::mctx::memory_mode::mode_of(&ctx.db, &ctx.session_id).await {
+        Ok(mode) if !mode.is_on() => search::SourceFilter::RECALL.without(search::Source::Memory),
+        _ => search::SourceFilter::RECALL,
+    };
+    let request = search::SearchRequest {
+        project: project.as_ref(),
+        session_id: &ctx.session_id,
+        // Recall stays on this session: a wider scope adds noise and
+        // puts a project-wide scan on every turn.
+        compartment_scope: search::CompartmentScope::Session,
+        query: &query,
+        sources,
+        limit: RECALL_CANDIDATE_LIMIT,
+        from_ms: None,
+        to_ms: None,
+    };
+    // No embedder on this path (it belongs to the `ctx_search` tool), so a
+    // hint is lexical.
+    match search::search(&ctx.db, None, &request).await {
+        Ok(mut hits) => {
+            // The tail context may already show these handles; drop them
+            // before the renderer spends its three-line budget. This borrows
+            // the tail before it moves into the trailing message.
+            search::retain_visible_recall(&mut hits, tail_context);
+            search::render_recall_block(&hits)
+        }
+        Err(error) => {
+            tracing::debug!(session = %ctx.session_id, error = %error, "automatic recall failed");
+            None
+        }
+    }
+}
+
+/// Read-only preview of the live request's in-memory instruction update: the
+/// same `instructions::preview` + `render_updates` decision `sync_instructions`
+/// makes, without publishing, applying or persisting anything. The baseline
+/// must already be seeded/loaded by `instructions::ensure`; a missing entry
+/// fails closed.
+pub(crate) fn instruction_update_preview(
+    observed: &[prompt::Observed],
+    rows: &[Message],
+    baselines: &Mutex<HashMap<String, instructions::Baseline>>,
+    session_id: &str,
+) -> Result<Option<String>> {
+    let baselines = super::super::lock(baselines);
+    let Some(baseline) = baselines.get(session_id) else {
+        anyhow::bail!("instruction baseline missing for session {session_id} after ensure");
+    };
+    let preview = instructions::preview(observed, rows, Some(baseline))?;
+    if preview.deltas.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(instructions::render_updates(&preview.deltas)))
 }
 
 /// Per-step keyed-instruction sync: diff current sources against what the
 /// wire shows, publish durable delta rows, and return the update text for
-/// this request's tail. The first step of a session builds its baseline and
-/// logs the injection-surface accounting once (`injection baseline`).
+/// this request's tail. The baseline is seeded/loaded by `instructions::ensure`
+/// in `build_request`; a fresh one logs the injection-surface accounting once
+/// (`injection baseline`). If the baseline entry vanished concurrently, fail
+/// closed rather than creating an unpersisted baseline here.
 async fn sync_instructions(
     ctx: &DrainCtx,
     observed: &[prompt::Observed],
     rows: &[Message],
     system0_bytes: usize,
     tool_count: usize,
+    fresh_baseline: bool,
 ) -> Result<(Arc<str>, Option<String>)> {
     let (preview, baseline_sizes) = {
-        let mut baselines = super::super::lock(&ctx.instruction_baselines);
+        let baselines = super::super::lock(&ctx.instruction_baselines);
+        let Some(baseline) = baselines.get(&ctx.session_id) else {
+            anyhow::bail!(
+                "instruction baseline missing for session {} after ensure",
+                ctx.session_id
+            );
+        };
         // The sizes are pure from `observed`, so they can be reported after
         // the lock is released: tracing must not hold the baseline mutex.
-        let fresh = !baselines.contains_key(&ctx.session_id);
-        let baseline = baselines
-            .entry(ctx.session_id.clone())
-            .or_insert_with(|| instructions::baseline(observed));
         let preview = instructions::preview(observed, rows, Some(baseline))?;
-        let sizes = fresh.then(|| prompt::injection_sizes(observed, system0_bytes, tool_count));
+        let sizes =
+            fresh_baseline.then(|| prompt::injection_sizes(observed, system0_bytes, tool_count));
         (preview, sizes)
     };
     if let Some(sizes) = baseline_sizes {
@@ -514,9 +587,16 @@ async fn sync_instructions(
         tracing::warn!(session = %ctx.session_id, %error, "instruction update publish failed");
         return Ok((initial, None));
     }
-    let mut baselines = super::super::lock(&ctx.instruction_baselines);
-    if let Some(baseline) = baselines.get_mut(&ctx.session_id) {
+    {
+        let mut baselines = super::super::lock(&ctx.instruction_baselines);
+        let Some(baseline) = baselines.get_mut(&ctx.session_id) else {
+            anyhow::bail!(
+                "instruction baseline missing for session {} while applying deltas",
+                ctx.session_id
+            );
+        };
         instructions::apply(deltas, baseline);
     }
+    instructions::persist(&ctx.db, &ctx.instruction_baselines, &ctx.session_id).await;
     Ok((initial, Some(text)))
 }

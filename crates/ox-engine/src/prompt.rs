@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use ox_tools::agent::Agent;
 use ox_tools::agent::Mode;
@@ -335,7 +335,7 @@ fn render_code_mode(catalog: &str) -> String {
 /// The policy rides inside the observed `skills` value, so a tier change
 /// mid-session hashes differently and the keyed framework fires exactly one
 /// delta — there is no second delivery path to keep in sync.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CatalogPolicy {
     /// Every entry's id, name, and description (upstream's only form).
@@ -553,7 +553,7 @@ fn catalog_bytes(skills: &[SkillSummary]) -> usize {
 /// One keyed source's value. Struct variants throughout: serde's internally
 /// tagged representation (`tag = "kind"`) cannot serialize newtype variants
 /// holding a `String`/`Vec`, and later steps hash this JSON.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum SourceValue {
     /// The default Code Mode catalog: invariant instructions plus one line per
@@ -589,15 +589,21 @@ pub(crate) enum SourceValue {
 /// projected system row's metadata (batch I); it never renders to the model,
 /// so it is excluded from the hashed value — two file lists that render
 /// identically must hash identically.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InstructionFile {
     pub path: String,
     pub content: String,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing, default = "default_instruction_kind")]
     pub kind: ox_schema::event::InstructionSourceKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// `kind` is display metadata and is not serialized; restored baselines use
+/// the neutral non-file classification rather than claiming a file origin.
+fn default_instruction_kind() -> ox_schema::event::InstructionSourceKind {
+    ox_schema::event::InstructionSourceKind::Config
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SkillSummary {
     pub id: String,
     pub name: String,

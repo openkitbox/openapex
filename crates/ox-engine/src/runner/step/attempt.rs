@@ -12,11 +12,14 @@ use ox_schema::support::{FinishReason, ModelRef, SessionError, SnapshotId, Token
 use super::super::drain::DrainCtx;
 use super::super::output_budget::ToolView;
 use super::super::retry::{self, RetryKind};
+use super::super::wire_prefix::WireLayout;
 use super::error::{
     invalid_output_error, pairing_rejection_ids, to_session_error, tool_call_digest,
 };
 use super::request::build_request;
 use super::stream::consume;
+use super::usage;
+use super::usage::RequestKind;
 /// Upstream `STEP_INTERRUPTED` (runner/step.ts).
 const STEP_INTERRUPTED: &str = "Step interrupted";
 /// Upstream `TOOLS_INTERRUPTED` (runner/step.ts).
@@ -205,18 +208,19 @@ pub(crate) async fn run(
     // Retry delay and caps; `attempt` stays monotonic for the events.
     let mut backoff = retry::Backoff::default();
     // The request of the previous attempt, kept when that attempt produced no
-    // output so the retry does not re-read the transcript.
-    let mut prepared: Option<ChatRequest> = None;
+    // output so the retry does not re-read the transcript. Its layout travels
+    // with it so the retry diagnostic reads the same boundaries.
+    let mut prepared: Option<(ChatRequest, WireLayout)> = None;
     let mut perturbed = false;
     loop {
         attempt += 1;
         // A no-output retry normally reuses the request; from the second such
         // failure one in-memory user turn is appended so a deterministic
         // empty stream is not replayed verbatim. Published failures continue.
-        let mut request = match prepared.take() {
-            Some(request) => request,
+        let (mut request, layout) = match prepared.take() {
+            Some(prepared) => prepared,
             None => match build_request(ctx, params).await {
-                Ok(request) => request,
+                Ok(prepared) => prepared,
                 Err(error) if error.is::<super::super::request_budget::NeedsCompaction>() => {
                     return Ok(StepOutcome::Overflow {
                         error: SessionError {
@@ -230,6 +234,10 @@ pub(crate) async fn run(
                 Err(error) => return Err(error),
             },
         };
+        let diagnostic =
+            ctx.cache_ledger
+                .observe_wire(&ctx.session_id, RequestKind::Live, &request, &layout);
+        usage::log_wire_diagnostic(&ctx.session_id, RequestKind::Live, &diagnostic);
 
         // The connect / endpoint-queue phase is interruptible too: a request
         // parked behind a concurrency gate (or a hung connect) must not pin
@@ -291,7 +299,7 @@ pub(crate) async fn run(
                     if !sleep_backoff(token, delay).await {
                         return settle_interrupted(ctx, params, started, None).await;
                     }
-                    prepared = Some(request);
+                    prepared = Some((request, layout));
                     continue;
                 }
                 return fail_step(ctx, params, to_session_error(&error), None, started).await;
@@ -366,7 +374,9 @@ pub(crate) async fn run(
                                 .push(ChatMessage::user(CONTINUE_AFTER_INCOMPLETE_STREAM));
                             perturbed = true;
                         }
-                        prepared = Some(request);
+                        // The perturbation appends after `prefix_end`, so the
+                        // cached prefix bounds stay valid.
+                        prepared = Some((request, layout));
                     }
                     continue;
                 }

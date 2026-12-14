@@ -125,7 +125,7 @@ pub(crate) async fn load_overlaid_tail(
 }
 
 /// The request tail using locally planned tags and locally applied preview drops.
-pub(super) async fn preview_overlaid_tail(
+pub(crate) async fn preview_overlaid_tail(
     db: &ox_db::Db,
     session_id: &str,
     floor: i64,

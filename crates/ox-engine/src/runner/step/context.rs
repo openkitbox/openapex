@@ -6,7 +6,7 @@ use anyhow::Result;
 use crate::mctx::cache::{CacheBustReason, PassOutcome};
 use crate::mctx::temporal;
 use ox_llm::chat_completions::wire::{
-    ChatMessage, FunctionCall, FunctionType, ImageUrl, ToolCall, UserPart,
+    ChatMessage, FunctionCall, FunctionType, ImageUrl, ToolCall, UserContent, UserPart,
 };
 use ox_llm::messages::replay::from_provider_state;
 use ox_llm::responses::replay::{
@@ -42,7 +42,12 @@ pub(crate) struct MctxDiagnostic {
 pub(crate) struct MctxHead {
     pub m0: Option<String>,
     pub m1: Option<String>,
+    /// Volatile memory context consumed by the trailing user message.
+    pub tail_context: Option<String>,
     pub floor: i64,
+    /// Drop tags applied by the preview pass, so a previewing caller can render
+    /// the same overlaid tail the live request sees after commit.
+    pub applied_drops: Vec<u64>,
     pub diagnostic: MctxDiagnostic,
 }
 
@@ -98,10 +103,12 @@ enum Execution {
     Preview,
 }
 
-/// The magic-context head for one step: the frozen `m[0]`/`m[1]` halves plus
-/// the transcript floor they cover, or `(None, None, 0)` when the integration
-/// is off or the pass failed (the prompt then stays byte-identical to the
-/// integration-off one — a broken head must never fail the turn).
+/// The magic-context head for one step: the frozen `m[0]`/`m[1]` halves, the
+/// volatile tail context consumed by the trailing user message, and the
+/// transcript floor the head covers. When the integration is off or the pass
+/// failed the head is empty (`m0`/`m1`/`tail_context` `None`, floor `0`), so
+/// the prompt stays byte-identical to the integration-off one — a broken head
+/// must never fail the turn.
 pub(crate) async fn mctx_head(
     ctx: &DrainCtx,
     budget: crate::mctx::budget::Budget,
@@ -130,7 +137,9 @@ async fn mctx_head_with(
         return MctxHead {
             m0: None,
             m1: None,
+            tail_context: None,
             floor: 0,
+            applied_drops: Vec::new(),
             diagnostic: mctx_diagnostic(None, None, "disabled", None),
         };
     }
@@ -141,7 +150,9 @@ async fn mctx_head_with(
             return MctxHead {
                 m0: None,
                 m1: None,
+                tail_context: None,
                 floor: 0,
+                applied_drops: Vec::new(),
                 diagnostic: mctx_diagnostic(None, None, "failed", None),
             };
         }
@@ -169,13 +180,13 @@ async fn mctx_head_with(
         tools: &tools,
     };
     let result = match execution {
-        Execution::Commit => crate::mctx::pass::run(request).await,
-        Execution::Preview => crate::mctx::pass::preview(request)
+        Execution::Commit => crate::mctx::pass::run(request)
             .await
-            .map(|(result, _applied)| result),
+            .map(|result| (result, Vec::new())),
+        Execution::Preview => crate::mctx::pass::preview(request).await,
     };
     match result {
-        Ok(result) => {
+        Ok((result, applied_drops)) => {
             let bust = match &result.outcome {
                 PassOutcome::DeferReplayed { .. } => None,
                 PassOutcome::BustApplied { hard, reason, .. } => Some((*reason, *hard)),
@@ -199,7 +210,9 @@ async fn mctx_head_with(
             MctxHead {
                 m0: result.head_m0,
                 m1: result.head_m1,
+                tail_context: result.tail_context,
                 floor: result.floor,
+                applied_drops,
                 diagnostic,
             }
         }
@@ -212,7 +225,9 @@ async fn mctx_head_with(
             MctxHead {
                 m0: None,
                 m1: None,
+                tail_context: None,
                 floor: 0,
+                applied_drops: Vec::new(),
                 diagnostic: mctx_diagnostic(None, None, "failed", None),
             }
         }
@@ -220,7 +235,8 @@ async fn mctx_head_with(
 }
 
 impl DrainCtx {
-    /// Preview the live head and tail together without persisting their decisions.
+    /// Preview the live head, tail context and tail rows together without
+    /// persisting their decisions. Returned as `(m0, m1, tail_context, rows)`.
     pub(crate) async fn preview_context(
         &self,
         budget: crate::mctx::budget::Budget,
@@ -228,11 +244,12 @@ impl DrainCtx {
     ) -> Result<(
         Option<String>,
         Option<String>,
+        Option<String>,
         Vec<ox_schema::message::Message>,
     )> {
         if !self.config.magic_context.enabled {
             let rows = super::history::load_history_after(&self.db, &self.session_id, 0).await?;
-            return Ok((None, None, rows));
+            return Ok((None, None, None, rows));
         }
         let project = self.directory.to_string_lossy();
         let tools = self.tools.definitions_shared();
@@ -254,17 +271,24 @@ impl DrainCtx {
             model_id: &model.id,
             tools: &tools,
         };
-        let (m0, m1, floor, applied) = match crate::mctx::pass::preview(request).await {
-            Ok((head, applied)) => (head.head_m0, head.head_m1, head.floor, applied),
+        let (m0, m1, tail_context, floor, applied) = match crate::mctx::pass::preview(request).await
+        {
+            Ok((head, applied)) => (
+                head.head_m0,
+                head.head_m1,
+                head.tail_context,
+                head.floor,
+                applied,
+            ),
             Err(error) => {
                 tracing::warn!(session = %self.session_id, error = %error, "mctx preview failed; continuing without a head");
-                (None, None, 0, Vec::new())
+                (None, None, None, 0, Vec::new())
             }
         };
         let rows =
             super::history::preview_overlaid_tail(&self.db, &self.session_id, floor, &applied)
                 .await?;
-        Ok((m0, m1, rows))
+        Ok((m0, m1, tail_context, rows))
     }
 }
 
@@ -640,6 +664,53 @@ pub(crate) fn build_chat_messages(
         }
     }
     out
+}
+
+/// Append the volatile memory tail as the final user message, after the
+/// transcript, instruction update and opening-turn recall. Keeping it last
+/// means a memory write changes only bytes after the cached prefix; an absent
+/// or empty tail adds no message.
+pub(crate) fn append_tail_context(messages: &mut Vec<ChatMessage>, tail: Option<String>) {
+    if let Some(tail) = tail
+        && !tail.is_empty()
+    {
+        messages.push(ChatMessage::user(tail));
+    }
+}
+
+/// Append the automatic-recall block to the trailing plain-text user message:
+/// one blank line between the prompt and the block, no trailing newline.
+/// Returns the bytes this request adds for [`Layers::recall`] attribution, or
+/// `None` when the list is empty, the trailing message is not a user turn, or
+/// it carries parts-list content (prompt + media keeps its bytes; the block is
+/// plain text). Shared by live assembly and [`prefixed_request`] so a hidden
+/// summary reproduces the live request with the same rule.
+///
+/// [`Layers::recall`]: crate::runner::request_budget::Layers
+/// [`prefixed_request`]: crate::mctx::historian::prefixed_request
+pub(crate) fn append_recall_block(messages: &mut [ChatMessage], block: &str) -> Option<usize> {
+    let ChatMessage::User {
+        content: UserContent::Text(text),
+    } = messages.last_mut()?
+    else {
+        return None;
+    };
+    // Move the text out and put the appended version back: the only string
+    // this path rewrites is that one, and it is not cloned on the way.
+    let content = std::mem::take(text);
+    let added = block.len() + if content.is_empty() { 0 } else { 2 };
+    *text = append_recall(content, block);
+    Some(added)
+}
+
+/// Join the prompt and recall block with one blank line unless the prompt is
+/// empty.
+fn append_recall(mut content: String, block: &str) -> String {
+    if !content.is_empty() {
+        content.push_str("\n\n");
+    }
+    content.push_str(block);
+    content
 }
 
 /// A tool part's call input for the wire: parsed from the streaming state's
@@ -1070,6 +1141,66 @@ mod tests {
             mentioning(&request, &format!("turn {FOLLOWING_TURN}")),
             1,
             "the row after the checkpoint is sent once: {request:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tail_context_follows_transcript_and_leaves_prefix_stable() {
+        let db = seeded_session().await;
+        let rows = history::load_overlaid_tail(&db, SESSION, 0)
+            .await
+            .expect("load the live tail");
+        let head = [Some(HEAD_BASELINE), Some(HEAD_DELTA)];
+        let prefix = build_chat_messages(SYSTEM, "", &head, &rows);
+        let prefix_len = prefix.len();
+        assert_eq!(
+            prefix_len,
+            1 + head.len() + rows.len(),
+            "system + two head halves + transcript rows"
+        );
+
+        let first_tail = "<project-memory>\n<PROJECT_RULES>\n#1: first rule\n</PROJECT_RULES>\n</project-memory>";
+        let mut first = prefix.clone();
+        append_tail_context(&mut first, Some(first_tail.to_owned()));
+        assert_eq!(
+            first.len(),
+            prefix_len + 1,
+            "tail appends exactly one trailing user message"
+        );
+        assert_eq!(
+            &first[..prefix_len],
+            &prefix[..],
+            "appending tail context must not rewrite system/head/transcript bytes"
+        );
+        let tail = first
+            .last()
+            .and_then(text_of)
+            .expect("tail message must carry user text");
+        assert!(
+            tail.contains("<project-memory>") && tail.contains("#1: first rule"),
+            "tail message carries the memory block: {tail}"
+        );
+
+        let updated_tail = "<project-memory>\n<PROJECT_RULES>\n#1: changed rule\n</PROJECT_RULES>\n</project-memory>";
+        let mut second = prefix.clone();
+        append_tail_context(&mut second, Some(updated_tail.to_owned()));
+        assert_eq!(
+            &first[..prefix_len],
+            &second[..prefix_len],
+            "a memory write must leave every byte before the tail unchanged"
+        );
+        assert_ne!(
+            first.last(),
+            second.last(),
+            "a memory write changes only the tail message"
+        );
+
+        let mut none = prefix.clone();
+        append_tail_context(&mut none, None);
+        append_tail_context(&mut none, Some(String::new()));
+        assert_eq!(
+            none, prefix,
+            "no tail content must not create an empty user message"
         );
     }
 }

@@ -25,9 +25,23 @@ pub(crate) struct Layers {
     pub frozen: usize,
     pub m0: usize,
     pub m1: usize,
+    pub tail: usize,
     pub delta: usize,
     pub recall: usize,
     pub final_step: usize,
+}
+
+impl Layers {
+    fn attributed_bytes(&self) -> usize {
+        self.system_static
+            + self.frozen
+            + self.m0
+            + self.m1
+            + self.tail
+            + self.delta
+            + self.recall
+            + self.final_step
+    }
 }
 
 #[derive(Debug)]
@@ -196,13 +210,7 @@ pub(crate) fn apply(
     );
     let bill = measure(request, ratio)?;
     let selected = output(&bill, limits, request.max_tokens);
-    let attributed = layers.system_static
-        + layers.frozen
-        + layers.m0
-        + layers.m1
-        + layers.delta
-        + layers.recall
-        + layers.final_step;
+    let attributed = layers.attributed_bytes();
     tracing::debug!(model = %request.model, ?limits, ratio, ?layers,
         history_bytes = bill.content_bytes.saturating_sub(attributed),
         serialized_bytes = bill.serialized_bytes, content_bytes = bill.content_bytes, schema_bytes = bill.schema_bytes,
@@ -251,6 +259,31 @@ mod tests {
                 ]),
             }],
         )
+    }
+
+    #[test]
+    fn layers_attribution_includes_tail_bytes() {
+        let base = Layers {
+            system_static: 1,
+            frozen: 2,
+            m0: 3,
+            m1: 4,
+            tail: 0,
+            delta: 5,
+            recall: 6,
+            final_step: 7,
+        };
+        assert_eq!(
+            base.attributed_bytes(),
+            28,
+            "sum covers the seven non-tail layers"
+        );
+        let with_tail = Layers { tail: 9, ..base };
+        assert_eq!(
+            with_tail.attributed_bytes(),
+            37,
+            "tail bytes must be attributed so history_bytes does not double-count them"
+        );
     }
 
     #[test]

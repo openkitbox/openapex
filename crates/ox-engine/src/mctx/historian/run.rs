@@ -7,6 +7,10 @@ use crate::completion::collect_text;
 use crate::mctx::compartments::{self, NewCompartment, Tiers};
 use crate::mctx::historian_validate::{self, ValidateOptions};
 use crate::mctx::promotion;
+use crate::runner::step::usage;
+use crate::runner::step::usage::{RequestKind, WireDiagnostic};
+use crate::runner::wire_prefix;
+use crate::runner::wire_prefix::WireLayout;
 use ox_core::config::Config;
 use ox_llm::chat_completions::chat::Chat;
 use ox_llm::chat_completions::wire::{ChatRequest, ToolDef};
@@ -475,26 +479,51 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
         // attempt sends the same prefix with a different tail, which is still a
         // cache hit on everything before the instruction. The flat shape sends
         // the chunk as the prompt's own transcript, with no live prefix at all.
-        let mut request = match &plan.prefix {
+        let (mut request, layout, kind) = match &plan.prefix {
             Some(prefix) if matches!(attempt_shape, AttemptShape::Prefixed(_)) => {
-                prefixed_request(PrefixRequest {
+                let request = prefixed_request(PrefixRequest {
                     model,
                     system_static: prefix.system_static,
                     instructions: prefix.instructions,
                     head: &prefix.head,
                     region: prefix.region,
+                    tail: None,
+                    instruction_update: None,
+                    recall: None,
                     tools: prefix.tools,
                     role_prompt: HISTORIAN_SYSTEM_PROMPT,
                     instruction: &user_prompt,
                     reasoning_effort: ctx.reasoning_effort,
-                })
+                });
+                let head_len = prefix.head.iter().flatten().count();
+                let layout = WireLayout::prefixed(
+                    request.messages.len(),
+                    !prefix.instructions.is_empty(),
+                    head_len,
+                    false,
+                );
+                (request, layout, RequestKind::HistorianPrefixed)
             }
-            _ => historian_request_with_prompt(model, &user_prompt, ctx.reasoning_effort),
+            _ => {
+                let request =
+                    historian_request_with_prompt(model, &user_prompt, ctx.reasoning_effort);
+                let layout = WireLayout::flat_hidden(request.messages.len());
+                (request, layout, RequestKind::HistorianFlat)
+            }
         };
         // Both shapes are hidden completions for this session; the prefix
         // shape reuses its live cache key, the flat shape gets the same stable
         // identity instead of a body-derived guess.
         request.set_routing_session_id(plan.session_id);
+        let fingerprint = wire_prefix::fingerprint(&request, &layout);
+        usage::log_wire_diagnostic(
+            plan.session_id,
+            kind,
+            &WireDiagnostic {
+                fingerprint,
+                drift: None,
+            },
+        );
 
         let text = match collect_text_bounded(ctx.chat, &request, &model.provider_id).await {
             Ok(text) => text,

@@ -6,8 +6,9 @@
 //! (`feature-plugins/prompt/btw.tsx` → `client.session.generate`). It is a
 //! one-shot sibling of a step: the request carries the context layers a normal
 //! step sends (system[0] static, system[1] keyed instructions, the
-//! magic-context head, the wire tail) plus the caller's prompt as a final user
-//! message. The answer is not persisted as a transcript message; its usage is
+//! magic-context head, the wire tail, the caller's prompt as a final user
+//! message, then the volatile memory tail). The answer is not persisted as a
+//! transcript message; its usage is
 //! recorded in the session totals. No tool loop runs (upstream notes that a tool
 //! call "would surface as an empty answer"). Deliberate safety deviation:
 //! tool calls and incomplete completions return an error rather than an empty
@@ -15,8 +16,11 @@
 //!
 //! Instruction decisions share the live path's pure preview: frozen initial
 //! bytes plus any currently needed delta, without publishing or applying it.
-//! Equality is defined only for the same sources/history/head snapshot; the
-//! caller's final prompt and live automatic recall intentionally differ.
+//! A persisted baseline is loaded so system[1] and the budget's frozen byte
+//! count match the session's live prefix; there is no KV write or event, though
+//! `load_for_read` may populate the in-process baseline map. Equality is defined
+//! only for the same sources/history/head snapshot; the caller's final prompt
+//! and live automatic recall intentionally differ.
 
 use std::sync::Arc;
 
@@ -29,6 +33,9 @@ use super::Inner;
 
 use super::drain::DrainCtx;
 use super::instructions;
+use super::step::usage;
+use super::step::usage::RequestKind;
+use super::wire_prefix::WireLayout;
 
 /// The owned result of one transient session generation request.
 #[derive(Debug, PartialEq)]
@@ -39,7 +46,7 @@ pub struct GenerateResult {
 }
 
 /// Answer `prompt` from the session's current context. Read-only: the session
-/// transcript, the instruction baseline and the event log are untouched.
+/// transcript, the persisted instruction baseline and the event log are untouched.
 pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result<GenerateResult> {
     let svc = inner.live.current();
     let (_agent, model) =
@@ -89,8 +96,9 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
 
     let system_static = ctx.system_static();
     let observed = ctx.observe_sources().await?;
+    instructions::load_for_read(&ctx.db, &ctx.instruction_baselines, session_id).await;
     let budget = ctx.budget_for(&model, system_static.len());
-    let (head_m0, head_m1, rows) = ctx.preview_context(budget, &model).await?;
+    let (head_m0, head_m1, tail_context, rows) = ctx.preview_context(budget, &model).await?;
 
     // Shared admission rejects BudgetExceeded before constructing a preview;
     // unlike transient Unavailable it cannot fall back to prior instructions.
@@ -98,6 +106,11 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
         let baselines = super::lock(&ctx.instruction_baselines);
         instructions::preview(&observed, &rows, baselines.get(session_id))?
     };
+    let head_start = 1 + usize::from(!preview.initial.is_empty());
+    let head_len = [head_m0.as_deref(), head_m1.as_deref()]
+        .iter()
+        .flatten()
+        .count();
     let mut messages = super::step::build_chat_messages(
         &system_static,
         &preview.initial,
@@ -111,18 +124,39 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
         frozen: preview.initial.len(),
         m0: head_m0.as_ref().map_or(0, String::len),
         m1: head_m1.as_ref().map_or(0, String::len),
+        tail: tail_context.as_ref().map_or(0, String::len),
         delta: update.as_ref().map_or(0, String::len),
         ..Default::default()
     };
     instructions::insert_update(&mut messages, update);
     messages.push(ChatMessage::user(prompt));
+    let tail_index = tail_context
+        .as_ref()
+        .filter(|tail| !tail.is_empty())
+        .map(|_| messages.len());
+    super::step::append_tail_context(&mut messages, tail_context);
 
+    let messages_before_pairing = messages.len();
     let mut request = ChatRequest::new(model.id.clone(), messages);
+    let paired = request
+        .messages
+        .len()
+        .saturating_sub(messages_before_pairing);
+    let layout = WireLayout::new(
+        head_start,
+        head_len,
+        tail_index.map(|index| index + paired),
+        request.messages.len(),
+    );
     // A side question still belongs to the session whose context it reads.
     request.set_routing_session_id(session_id);
     request.tools = ctx.tools.definitions_shared();
     request.apply_reasoning_effort(model.variant.as_deref());
     let _bill = super::request_budget::apply(&ctx, &mut request, &model.provider_id, layers)?;
+    let diagnostic =
+        ctx.cache_ledger
+            .observe_wire(session_id, RequestKind::Generate, &request, &layout);
+    usage::log_wire_diagnostic(session_id, RequestKind::Generate, &diagnostic);
     let completion = crate::completion::collect_with_deltas(
         &ctx.chat,
         &request,

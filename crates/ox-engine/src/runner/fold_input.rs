@@ -2,12 +2,17 @@
 //! as opposed to what the live request carries.
 //!
 //! The live renderer ([`super::step::build_chat_messages`]) is byte-stable
-//! on purpose — the historian's prefix reuse depends on it — so a
-//! summarization request is rendered by it and then *tiered* here, in place,
-//! before it goes out. Two degrees, both over the `tool` role only, because
-//! that is where a transcript's bytes are and where its narrative is not:
+//! on purpose — the historian's and compaction's prefix reuse depends on it —
+//! so flat summarization renders through it and then tiers here, in place,
+//! before it goes out. A same-model compaction summary instead starts as an
+//! exact prefix of the live request and does not call [`tighten_tool_outputs`]
+//! on its first attempt; only when local admission or the provider's overflow
+//! ladder cannot fit the request does it fall back to [`elide_tool_outputs`],
+//! logging an explicit cache-busting warning. Both degrees work over the `tool`
+//! role only, because that is where a transcript's bytes are and where its
+//! narrative is not:
 //!
-//! - [`tighten_tool_outputs`] — every request. A summary needs to know what
+//! - [`tighten_tool_outputs`] — every flat request. A summary needs to know what
 //!   a tool was asked and roughly what came back, not the 32 KiB the live
 //!   request keeps for the model to act on. The cap here is a few KiB, head
 //!   and tail, with the same marker shape the live view uses.

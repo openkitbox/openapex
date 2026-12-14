@@ -620,6 +620,19 @@ pub struct PrefixRequest<'a> {
     pub instructions: &'a str,
     pub head: &'a [Option<&'a str>],
     pub region: &'a [Message],
+    /// Volatile tail context inserted after `region` and before the hidden
+    /// instruction. Historian runs pass `None`: their region ends inside the
+    /// live transcript, before the live tail. A same-model compaction summary
+    /// passes the live tail so its prefix matches the live request byte for byte.
+    pub tail: Option<&'a str>,
+    /// Live in-memory instruction update inserted before the trailing user
+    /// prompt, exactly as the live step places it. `None` when no update is
+    /// pending or the caller does not reproduce the live request.
+    pub instruction_update: Option<&'a str>,
+    /// Live opening-turn recall block appended to the trailing plain-text user
+    /// prompt. `None` when recall is inactive or the caller does not reproduce
+    /// the live request.
+    pub recall: Option<&'a str>,
     pub tools: &'a Arc<Vec<ToolDef>>,
     pub role_prompt: &'a str,
     pub instruction: &'a str,
@@ -686,6 +699,13 @@ pub fn build_prefixed_instruction(
 /// here, and the prefix is rendered by
 /// [`build_chat_messages`](crate::runner::step::build_chat_messages) rather
 /// than re-implemented here, so a rendering change moves both paths at once.
+/// The live request's in-memory transforms ride the same shared helpers in the
+/// same order after that render: [`insert_update`] places
+/// `instruction_update` before the trailing prompt, and
+/// [`append_recall_block`] appends `recall` to a trailing plain-text user turn,
+/// before `tail` and the hidden instruction. Callers that cannot vouch for the
+/// live transform bytes (historian runs and the global consolidation) pass
+/// `None` for both.
 ///
 /// Nothing may be inserted *before* that prefix, and the tail must not be an
 /// interleaved `System` message: a Messages endpoint reads an in-history system
@@ -710,7 +730,9 @@ pub fn build_prefixed_instruction(
 /// all. `tool_choice` is forced to `None` (a separate body field, so the prompt
 /// prefix is untouched) because nothing here executes a call: without it a fold
 /// could answer with a tool call, which [`crate::completion::collect_text`] rejects, burning
-/// every attempt.
+/// every attempt. This is a recorded deliberate deviation for compaction: a
+/// tool call fails the hidden completion outright, and an auto-then-none retry
+/// is deferred until wire diagnostics measure its effect on DeepSeek.
 ///
 /// The constructor's tool-result pairing stays inside the prefix too: a settled
 /// tool result is rendered from the assistant row that called it
@@ -727,6 +749,16 @@ pub fn prefixed_request(input: PrefixRequest<'_>) -> ChatRequest {
         input.head,
         input.region,
     );
+    crate::runner::instructions::insert_update(
+        &mut messages,
+        input.instruction_update.map(str::to_owned),
+    );
+    if let Some(recall) = input.recall {
+        crate::runner::step::append_recall_block(&mut messages, recall);
+    }
+    if let Some(tail) = input.tail.filter(|tail| !tail.is_empty()) {
+        messages.push(ChatMessage::user(tail.to_owned()));
+    }
     // The task rides *after* the prefix as a single user turn, carrying the
     // historian's role prompt in its text. It must not be an interleaved
     // `System` message: a Messages endpoint reads an in-history system as the

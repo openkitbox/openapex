@@ -46,7 +46,10 @@ use super::fold_input;
 use super::historian_trigger::prompt_tokens;
 use super::instructions;
 use super::resolve_selection;
+use super::step::usage;
+use super::step::usage::RequestKind;
 use super::unknown_error;
+use super::wire_prefix::WireLayout;
 use crate::mctx::historian::{PrefixRequest, prefixed_request};
 
 /// The compaction request's system prompt. Upstream routes the summarization
@@ -449,6 +452,15 @@ impl SummaryBudget<'_> {
     }
 }
 
+/// A prefixed summary that carries media cannot pass the local hidden-completion
+/// media guard (`request_budget::RequestBill::unsupported_media`). Typed so
+/// `stream_until_fits` can turn that local admission result into the
+/// cache-busting media fallback before any provider call; it is not a provider
+/// rejection.
+#[derive(Debug, thiserror::Error)]
+#[error("media input cannot be estimated")]
+struct UnsupportedMedia;
+
 /// Apply admission and output reservation to the actual compaction request.
 fn apply_compaction_budget(
     ctx: &DrainCtx,
@@ -486,8 +498,12 @@ fn apply_compaction_budget(
         provider,
         super::request_budget::Layers::default(),
     )?;
+    // Local hidden-completion media guard, not a provider rejection: when
+    // admission succeeds the bill still reports unsupported media, so fail here
+    // before any provider call and let `stream_until_fits` strip media before
+    // falling back to tool-output elision.
     if bill.unsupported_media {
-        anyhow::bail!("media input cannot be estimated");
+        return Err(UnsupportedMedia.into());
     }
     if ladder.base_max_tokens.is_none() && ladder.shrink_step == 0 {
         ladder.base_max_tokens = request.max_tokens;
@@ -540,21 +556,41 @@ fn without_media(message: &ChatMessage) -> ChatMessage {
     }
 }
 
+/// Whether a message carries any image content part.
+fn message_has_media(message: &ChatMessage) -> bool {
+    matches!(
+        message,
+        ChatMessage::User {
+            content: UserContent::Parts(parts)
+        } if parts.iter().any(|part| matches!(part, UserPart::Image { .. }))
+    )
+}
+
+/// Whether the request currently contains any image content part.
+fn request_has_media(request: &ChatRequest) -> bool {
+    request.messages.iter().any(message_has_media)
+}
+
 /// Strip media from the exact request admitted to the hidden completion.
 /// Replacing an image changes the bytes rendered from the live prefix, so a
-/// media-bearing request may lose its cache prefix; correctness wins here —
-/// local admission cannot estimate media and an unsupported image has no
-/// recoverable rung. Messages without images are left untouched, and the
-/// replacement reuses [`without_media`] rather than a second media policy.
+/// media-bearing request loses its cache prefix; correctness wins here — the
+/// hidden summarization completion must be media-free, and local admission
+/// reserves a fixed cost per image rather than its base64 wire bytes. Flat
+/// requests call this before their first attempt. Prefixed requests keep their
+/// exact-prefix first attempt and call this only after a local admission
+/// failure, with a cache-busting warning that names the cause: the
+/// hidden-completion media guard (`UnsupportedMedia` from
+/// `request_budget::RequestBill::unsupported_media`) or a recoverable
+/// admission failure (`NeedsCompaction`) on a media-bearing request, where
+/// removing media may admit the request before tool-output elision. Messages
+/// without images are left untouched, and the replacement reuses
+/// [`without_media`] rather than a second media policy.
 fn drop_media_before_admission(request: &mut ChatRequest) {
+    if !request_has_media(request) {
+        return;
+    }
     for message in &mut request.messages {
-        let has_image = matches!(
-            message,
-            ChatMessage::User {
-                content: UserContent::Parts(parts)
-            } if parts.iter().any(|part| matches!(part, UserPart::Image { .. }))
-        );
-        if has_image {
+        if message_has_media(message) {
             *message = without_media(&*message);
         }
     }
@@ -617,7 +653,12 @@ async fn stream_summary(
     request: &ChatRequest,
     provider: &str,
     emit_deltas: bool,
+    wire: SummaryWire,
 ) -> std::result::Result<String, SessionError> {
+    let diagnostic =
+        ctx.cache_ledger
+            .observe_wire(&ctx.session_id, wire.kind, request, &wire.layout);
+    usage::log_wire_diagnostic(&ctx.session_id, wire.kind, &diagnostic);
     let failure = |kind: &str, message: String| SessionError {
         kind: kind.to_owned(),
         message,
@@ -687,7 +728,13 @@ pub(crate) async fn compact(
             .map_err(|error| unknown_error(error.to_string()))?;
     // The summary lands in the session model's requests, so the ceiling and the
     // count that measures it both come from that same model — resolved here,
-    // once, before the compaction role consumes `session_model`.
+    // once, before the compaction role consumes `session_model`. Seed/load the
+    // frozen instruction baseline before measuring, as the live step does, so
+    // the frozen byte count matches live.
+    summary_instructions(ctx)
+        .await
+        .map_err(|error| unknown_error(error.to_string()))?;
+    let system_static = ctx.system_static();
     let count_tokens = crate::mctx::tokens::counter_fn(crate::mctx::calibration::ratio_for(
         &ctx.calibrations,
         &ctx.session_id,
@@ -695,18 +742,22 @@ pub(crate) async fn compact(
         &session_model.id,
     ));
     let budget = SummaryBudget {
-        tokens: summary_token_budget(&ctx.budget_for(&session_model, COMPACTION_SYSTEM.len())),
+        tokens: summary_token_budget(&ctx.budget_for(&session_model, system_static.len())),
         count: &count_tokens,
     };
-    let model =
-        super::model_roles::compaction_model(&ctx.config, &ctx.model_catalog, turn, session_model);
+    let model = super::model_roles::compaction_model(
+        &ctx.config,
+        &ctx.model_catalog,
+        turn,
+        session_model.clone(),
+    );
 
     publish_started(ctx, reason, input_id.clone()).await?;
     // An interrupt cancels the summarization here, inside `compact`, so the
     // `running` row opened above still settles (as failed/interrupted)
     // through `publish_outcome` instead of dangling until the next start.
     let run = tokio::select! {
-        run = summarize(ctx, &model) => run,
+        run = summarize(ctx, &model, &session_model) => run,
         () = token.cancelled() => Err(SessionError {
             kind: "compaction.interrupted".to_owned(),
             message: "Compaction was interrupted".to_owned(),
@@ -733,30 +784,172 @@ pub(crate) async fn compact(
 pub(crate) async fn summarize(
     ctx: &DrainCtx,
     model: &ModelRef,
+    session_model: &ModelRef,
 ) -> std::result::Result<String, SessionError> {
-    // Preview the same head and floor the live step would render, but on the
-    // compaction model and without committing any mctx cache/drop decision.
-    // The head stands in for everything at or below its floor, so only the
-    // tail above it is loaded — never the whole transcript.
-    let budget = ctx.budget_for(model, COMPACTION_SYSTEM.len());
-    let head = super::step::mctx_head_preview(ctx, budget, model).await;
-    let rows = super::step::load_history_after(&ctx.db, &ctx.session_id, head.floor)
+    let same_model = same_session_model(model, session_model);
+    // Seed/load the persisted instruction baseline before measuring the budget
+    // and previewing the head, so frozen bytes and system[1] match the live
+    // step request for the same session.
+    let instructions = summary_instructions(ctx)
         .await
-        .map_err(|error| SessionError {
-            kind: "unknown".to_owned(),
-            message: error.to_string(),
-            status: None,
-            response: None,
-        })?;
-    summarize_transcript(
-        ctx,
-        model,
-        head.m0.as_deref(),
-        head.m1.as_deref(),
-        &rows,
-        true,
+        .map_err(|error| unknown_error(error.to_string()))?;
+    let system_static = ctx.system_static();
+    // Preview the same head and floor the live step would render, without
+    // committing any mctx cache/drop decision. The live step's head budget is
+    // derived from the session model and the live static layer even when the
+    // summary itself runs on a different compaction model, so the preview head
+    // and floor match the live session.
+    let budget = ctx.budget_for(session_model, system_static.len());
+    let head = super::step::mctx_head_preview(ctx, budget, session_model).await;
+    let rows = if ctx.config.magic_context.enabled {
+        // Apply the same preview drops the committed pass would apply, so the
+        // rows match what `load_overlaid_tail` renders for the live request
+        // after commit.
+        super::step::preview_overlaid_tail(
+            &ctx.db,
+            &ctx.session_id,
+            head.floor,
+            &head.applied_drops,
+        )
+        .await
+    } else {
+        super::step::load_history_after(&ctx.db, &ctx.session_id, head.floor).await
+    }
+    .map_err(|error| unknown_error(error.to_string()))?;
+    if same_model {
+        // Reproduce the live request's in-memory transforms read-only: observe
+        // the instruction sources after the rows are loaded (the baseline was
+        // already ensured before budgeting), preview the same update delta the
+        // live step would publish without writing or emitting anything, and
+        // compute the same opening-turn recall block.
+        let observed = ctx
+            .observe_sources()
+            .await
+            .map_err(|error| unknown_error(error.to_string()))?;
+        let instruction_update = super::step::instruction_update_preview(
+            &observed,
+            &rows,
+            &ctx.instruction_baselines,
+            &ctx.session_id,
+        )
+        .map_err(|error| unknown_error(error.to_string()))?;
+        let recall = if ctx.config.magic_context.enabled
+            && matches!(rows.last(), Some(Message::User { .. }))
+        {
+            super::step::recall_block(ctx, &rows, head.tail_context.as_deref()).await
+        } else {
+            None
+        };
+        let tools = ctx.tools.definitions_shared();
+        let request = build_prefixed_summary_request(
+            PrefixRequest {
+                model,
+                system_static: system_static.as_ref(),
+                instructions: instructions.as_ref(),
+                head: &[head.m0.as_deref(), head.m1.as_deref()],
+                region: &rows,
+                tail: head.tail_context.as_deref(),
+                instruction_update: instruction_update.as_deref(),
+                recall: recall.as_deref(),
+                tools: &tools,
+                role_prompt: COMPACTION_SYSTEM,
+                instruction: summary_prompt_for_rows(&rows),
+                reasoning_effort: model.variant.as_deref(),
+            },
+            &ctx.session_id,
+        );
+        let layout = prefixed_wire_layout(
+            &request,
+            instructions.as_ref(),
+            &[head.m0.as_deref(), head.m1.as_deref()],
+            head.tail_context.as_deref(),
+        );
+        summarized_reply(
+            ctx,
+            request,
+            &model.provider_id,
+            true,
+            SummaryShape::Prefixed,
+            SummaryWire {
+                kind: RequestKind::CompactionPrefixed,
+                layout,
+            },
+        )
+        .await
+    } else {
+        let request = build_flat_summary_request(
+            model,
+            &ctx.session_id,
+            head.m0.as_deref(),
+            head.m1.as_deref(),
+            head.tail_context.as_deref(),
+            &rows,
+        );
+        let layout = WireLayout::flat_hidden(request.messages.len());
+        summarized_reply(
+            ctx,
+            request,
+            &model.provider_id,
+            true,
+            SummaryShape::Flat,
+            SummaryWire {
+                kind: RequestKind::CompactionFlat,
+                layout,
+            },
+        )
+        .await
+    }
+}
+
+/// How a summarization request relates to the live session prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SummaryShape {
+    /// A same-model compaction summary whose leading bytes equal the live
+    /// request. Its first attempt keeps tool outputs and media untouched; any
+    /// rewrite that busts the prefix is an explicit, warned fallback.
+    Prefixed,
+    /// A flat summary (off-boundary segment or cross-model fallback). It never
+    /// claims the live prefix, so it tiers tool outputs and strips media upfront.
+    Flat,
+}
+
+/// The wire diagnostic path and layout for one summarizing request.
+///
+/// The layout is computed after `ChatRequest::new` (post tool-result pairing).
+/// Compaction transforms either edit message contents in place or append the
+/// nudge after the request's instruction suffix, outside `prefix_end`; message
+/// count and prefix indices therefore stay valid for every retry.
+#[derive(Debug, Clone, Copy)]
+struct SummaryWire {
+    kind: RequestKind,
+    layout: WireLayout,
+}
+
+/// Layout of a prefixed summarizing request built through `prefixed_request`:
+/// system layers, head halves, body, optional tail, then the hidden instruction
+/// as the final user message.
+fn prefixed_wire_layout(
+    request: &ChatRequest,
+    instructions: &str,
+    head: &[Option<&str>],
+    tail: Option<&str>,
+) -> WireLayout {
+    let head_len = head.iter().flatten().count();
+    let tail_present = tail.is_some_and(|tail| !tail.is_empty());
+    WireLayout::prefixed(
+        request.messages.len(),
+        !instructions.is_empty(),
+        head_len,
+        tail_present,
     )
-    .await
+}
+
+/// Apply the first-attempt lossy policy for `shape`. Prefixed summaries leave
+/// tool outputs and media intact; flat summaries strip media before admission.
+fn prepare_first_attempt(request: &mut ChatRequest, shape: SummaryShape) {
+    if shape == SummaryShape::Flat {
+        drop_media_before_admission(request);
+    }
 }
 
 /// The hidden-completion core every summarization shares (upstream
@@ -768,6 +961,8 @@ async fn summarized_reply(
     mut request: ChatRequest,
     provider: &str,
     emit_deltas: bool,
+    shape: SummaryShape,
+    wire: SummaryWire,
 ) -> std::result::Result<String, SessionError> {
     let failure = |kind: &str, message: String| SessionError {
         kind: kind.to_owned(),
@@ -775,19 +970,23 @@ async fn summarized_reply(
         status: None,
         response: None,
     };
-    let mut ladder = OverflowLadder::new(request.max_tokens);
-    // Admission measures this exact request; strip media before it can reject
-    // an image as unsupported. Flat, prefixed and consolidation calls all
-    // converge here, so the media policy lives in one place.
-    drop_media_before_admission(&mut request);
+    let mut ladder = OverflowLadder::new(request.max_tokens, shape);
+    // A prefixed summary keeps its exact live prefix on the first attempt; a
+    // flat summary strips media up front as before. Prefixed media is handled
+    // below by the explicit cache-busting fallback when local admission
+    // rejects a media-bearing request (the media guard or a recoverable
+    // admission failure).
+    prepare_first_attempt(&mut request, shape);
     let mut summary =
-        stream_until_fits(ctx, &mut request, provider, &mut ladder, emit_deltas).await?;
+        stream_until_fits(ctx, &mut request, provider, &mut ladder, emit_deltas, wire).await?;
     // Upstream `send` (compaction.ts): a reply that ignores the summary
     // template gets one nudge before it counts as a failure. Re-admit the
-    // changed request without increasing an already-shrunken output cap.
+    // changed request without increasing an already-shrunken output cap. The
+    // nudge appends after `wire.layout.prefix_end`, so the layout still holds.
     if !filled(&summary) {
         append_nudge(&mut request);
-        summary = stream_until_fits(ctx, &mut request, provider, &mut ladder, emit_deltas).await?;
+        summary =
+            stream_until_fits(ctx, &mut request, provider, &mut ladder, emit_deltas, wire).await?;
         if !filled(&summary) {
             return Err(failure(
                 "compaction.failed",
@@ -814,13 +1013,76 @@ fn recoverable_admission(error: &anyhow::Error) -> bool {
         })
 }
 
+/// Why a prefixed summary strips media before admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaFallbackReason {
+    /// The local hidden-completion media guard returned
+    /// `RequestBill::unsupported_media` (`UnsupportedMedia`).
+    UnsupportedMediaLocalGuard,
+    /// A recoverable local admission failure (`NeedsCompaction`) hit a
+    /// media-bearing request; stripping the media reservation may admit it
+    /// before tool-output elision.
+    LocalAdmissionWithMedia,
+}
+
+impl MediaFallbackReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedMediaLocalGuard => "unsupported_media_local_guard",
+            Self::LocalAdmissionWithMedia => "local_admission_with_media",
+        }
+    }
+}
+
+/// What one failed admission should retry with, decided before any mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmissionRecovery {
+    /// Drop media once and retry (prefixed, before elision), carrying why.
+    StripMedia(MediaFallbackReason),
+    /// Elide tool outputs once and retry.
+    Elide,
+    /// Return the admission error.
+    Fail,
+}
+
+/// Decide the fallback for a failed compaction admission. A prefixed request
+/// reproduces the live prefix, so media stripping is a warned cache-busting
+/// fallback and wins over tool-output elision in two local cases: the
+/// hidden-completion media guard fires (`UnsupportedMedia`), or a recoverable
+/// admission failure (`NeedsCompaction`) hits a media-bearing request and
+/// removing media may admit it. Flat requests already stripped media before
+/// admission and only elide.
+fn admission_recovery(
+    shape: SummaryShape,
+    error: &anyhow::Error,
+    has_media: bool,
+    media_fallback: bool,
+    elided: bool,
+) -> AdmissionRecovery {
+    let recoverable = recoverable_admission(error);
+    if shape == SummaryShape::Prefixed && !media_fallback {
+        if error.downcast_ref::<UnsupportedMedia>().is_some() {
+            return AdmissionRecovery::StripMedia(MediaFallbackReason::UnsupportedMediaLocalGuard);
+        }
+        if recoverable && has_media {
+            return AdmissionRecovery::StripMedia(MediaFallbackReason::LocalAdmissionWithMedia);
+        }
+    }
+    if recoverable && !elided {
+        return AdmissionRecovery::Elide;
+    }
+    AdmissionRecovery::Fail
+}
+
 async fn stream_until_fits(
     ctx: &DrainCtx,
     request: &mut ChatRequest,
     provider: &str,
     ladder: &mut OverflowLadder,
     emit_deltas: bool,
+    wire: SummaryWire,
 ) -> std::result::Result<String, SessionError> {
+    let mut media_fallback = false;
     loop {
         ctx.model_catalog
             .refresh_if_stale()
@@ -834,12 +1096,26 @@ async fn stream_until_fits(
                 response: None,
             })?;
         if let Err(error) = apply_compaction_budget(ctx, request, provider, ladder) {
-            // A local guard rejection is a recoverable rung, not a dead end:
-            // elide tool outputs once, then re-admit the smaller request. The
-            // guard itself (1.15 / 99% room) is unchanged; neither the output
-            // cap nor the retry count is relaxed.
-            if recoverable_admission(&error) && !ladder.elided && ladder.elide(request) {
-                continue;
+            match admission_recovery(
+                ladder.shape,
+                &error,
+                request_has_media(request),
+                media_fallback,
+                ladder.elided,
+            ) {
+                AdmissionRecovery::StripMedia(reason) => {
+                    media_fallback = true;
+                    tracing::warn!(
+                        reason = reason.as_str(),
+                        "compaction prefix fallback: local admission rejected a media-bearing request (not a provider rejection); stripping media busts the cached prefix"
+                    );
+                    drop_media_before_admission(request);
+                    continue;
+                }
+                AdmissionRecovery::Elide if ladder.elide(request, "local_admission") => {
+                    continue;
+                }
+                AdmissionRecovery::Elide | AdmissionRecovery::Fail => {}
             }
             return Err(SessionError {
                 kind: "compaction.admission".to_owned(),
@@ -848,7 +1124,7 @@ async fn stream_until_fits(
                 response: None,
             });
         }
-        match stream_summary(ctx, request, provider, emit_deltas).await {
+        match stream_summary(ctx, request, provider, emit_deltas, wire).await {
             Ok(summary) => return Ok(summary),
             Err(error) if error.kind == "compaction.overflow" && ladder.descend(request) => {}
             Err(error) => return Err(error),
@@ -865,17 +1141,19 @@ struct OverflowLadder {
     base_max_tokens: Option<u64>,
     shrink_step: usize,
     elided: bool,
+    shape: SummaryShape,
 }
 
 impl OverflowLadder {
     const SHRINKS_BEFORE_ELISION: usize = 2;
     const MAX_SHRINKS: usize = 4;
 
-    fn new(base_max_tokens: Option<u64>) -> Self {
+    fn new(base_max_tokens: Option<u64>, shape: SummaryShape) -> Self {
         Self {
             base_max_tokens,
             shrink_step: 0,
             elided: false,
+            shape,
         }
     }
 
@@ -886,23 +1164,32 @@ impl OverflowLadder {
         if self.shrink_step < Self::SHRINKS_BEFORE_ELISION && can_shrink(self.shrink_step) {
             return self.shrink(request);
         }
-        if self.elide(request) {
+        if self.elide(request, "provider_overflow") {
             return true;
         }
         can_shrink(self.shrink_step) && self.shrink(request)
     }
 
-    fn elide(&mut self, request: &mut ChatRequest) -> bool {
+    fn elide(&mut self, request: &mut ChatRequest, reason: &'static str) -> bool {
         if self.elided {
             return false;
         }
         self.elided = true;
         let count = fold_input::elide_tool_outputs(&mut request.messages);
         if count > 0 {
-            tracing::warn!(
-                tool_outputs = count,
-                "compaction overflow ladder elided tool outputs; summary input is lossy"
-            );
+            if self.shape == SummaryShape::Prefixed {
+                tracing::warn!(
+                    tool_outputs = count,
+                    reason,
+                    "compaction prefix fallback: elided tool outputs; summary prefix is lossy"
+                );
+            } else {
+                tracing::warn!(
+                    tool_outputs = count,
+                    reason,
+                    "compaction overflow ladder elided tool outputs; summary input is lossy"
+                );
+            }
         }
         count > 0
     }
@@ -919,89 +1206,133 @@ impl OverflowLadder {
 
 /// The session's frozen instruction render, reused byte-for-byte as system[1]
 /// of a cache-safe summary. A compaction can run in a fresh process where no
-/// step has baselined the session yet; in that case observe the sources and
-/// install the same baseline the next step would use (fails closed if the
-/// observations cannot be read).
+/// step has baselined the session yet; in that case load the persisted
+/// baseline, or observe the sources and seed and persist the same baseline the
+/// next step would use (fails closed if the observations cannot be read).
 async fn summary_instructions(ctx: &DrainCtx) -> anyhow::Result<std::sync::Arc<str>> {
-    if let Some(baseline) = super::lock(&ctx.instruction_baselines).get(&ctx.session_id) {
-        return Ok(std::sync::Arc::clone(&baseline.initial_render));
+    if let Some(initial) = instructions::cached_initial(&ctx.instruction_baselines, &ctx.session_id)
+    {
+        return Ok(initial);
     }
     let observed = ctx.observe_sources().await?;
-    let mut baselines = super::lock(&ctx.instruction_baselines);
-    Ok(std::sync::Arc::clone(
-        &baselines
-            .entry(ctx.session_id.clone())
-            .or_insert_with(|| instructions::baseline(&observed))
-            .initial_render,
-    ))
+    Ok(instructions::ensure(
+        &ctx.db,
+        &ctx.instruction_baselines,
+        &ctx.session_id,
+        &observed,
+    )
+    .await)
 }
 
-/// The cache-safe summarization request: the same system layers, head and
-/// tools the live step sent, followed by the role-scoped summary instruction
-/// as one user turn. The region is the already-loaded transcript; the shared
-/// builder renders it exactly once here, and tool outputs are tiered in place
-/// on the finished request. The instruction is chosen from the raw rows, so
-/// a completed checkpoint cannot be missed by skipping the render.
-async fn prefixed_summary_request(
-    ctx: &DrainCtx,
+/// Whether a compaction request can claim to be an exact prefix of the live
+/// session request. Provider, model id and reasoning variant must all match:
+/// a different model or variant changes the endpoint cache key and/or wire
+/// dialect, so a "prefixed" summary there would be a false claim.
+#[must_use]
+fn same_session_model(compaction: &ModelRef, session: &ModelRef) -> bool {
+    compaction.provider_id == session.provider_id
+        && compaction.id == session.id
+        && compaction.variant == session.variant
+}
+
+/// The same-model cache-safe summarization request: the same system layers,
+/// instructions, head, overlaid transcript region, tail context, tools and
+/// reasoning effort the live step sent, followed by the role-scoped summary
+/// instruction as one user turn. Its leading messages are byte-identical to
+/// the live request; `prefixed_request` leaves `tool_choice = None`, a recorded
+/// deliberate deviation for hidden summaries. The instruction is chosen from
+/// the raw rows, so a completed checkpoint cannot be missed by skipping the
+/// render.
+fn build_prefixed_summary_request(input: PrefixRequest<'_>, session_id: &str) -> ChatRequest {
+    let mut request = prefixed_request(input);
+    // The summary continues this session's prefix through a hidden completion;
+    // identity keeps it on the same endpoint cache key.
+    request.set_routing_session_id(session_id);
+    request
+}
+
+/// The flat summary fallback for a different-model blocking compaction or an
+/// off-boundary chunk: summary system prompt alone, no tools, tiered tool
+/// outputs and media replaced. It keeps the preview head, overlaid rows and
+/// tail content visible, but makes no live-prefix claim, so tightening and
+/// media stripping are flat policy rather than cache-busting fallbacks.
+fn build_flat_summary_request(
     model: &ModelRef,
+    session_id: &str,
     m0: Option<&str>,
     m1: Option<&str>,
+    tail: Option<&str>,
     rows: &[Message],
-) -> anyhow::Result<ChatRequest> {
-    let system_static = ctx.system_static();
-    let instructions = summary_instructions(ctx).await?;
-    let tools = ctx.tools.definitions_shared();
-    let mut request = prefixed_request(PrefixRequest {
-        model,
-        system_static: &system_static,
-        instructions: &instructions,
-        head: &[m0, m1],
-        region: rows,
-        tools: &tools,
-        role_prompt: COMPACTION_SYSTEM,
-        instruction: summary_prompt_for_rows(rows),
-        reasoning_effort: model.variant.as_deref(),
-    });
-    fold_input::tighten_tool_outputs(&mut request.messages);
-    // The summary continues this session's prefix through a hidden completion;
-    // identity keeps it on the same endpoint cache key. The static layer here
-    // is the hidden-scope render (no enforcement paragraph), so the fold pays
-    // a cache miss in exchange for a request whose instruction does not order
-    // a tool call the completion would reject.
-    request.set_routing_session_id(&ctx.session_id);
-    Ok(request)
+) -> ChatRequest {
+    let mut messages = super::step::build_chat_messages("", "", &[m0, m1], rows);
+    if let Some(tail) = tail.filter(|tail| !tail.is_empty()) {
+        messages.push(ChatMessage::user(tail.to_owned()));
+    }
+    fold_input::tighten_tool_outputs(&mut messages);
+    let mut request = summarization_request(model, &messages);
+    request.set_routing_session_id(session_id);
+    request
 }
 
-/// The summarization proper over a given transcript: reuse the live prefix,
-/// stream it, re-ask once when the reply skipped the template. Split from
-/// [`summarize`] so the background fold can feed its snapshot (plan D4).
-/// `emit_deltas` is the blocking path's wire contract (`started → delta →
-/// ended`); the fold passes `false` — its deltas must not broadcast.
-///
-/// The transcript is the live renderer's output, tiered for a summary
-/// ([`fold_input::tighten_tool_outputs`]): a result's body is the request's
-/// bulk and the summary's least useful input.
+/// The global consolidation's summarization over its synthetic input region:
+/// reuse the live system layers and tools with no head or tail, stream it,
+/// re-ask once when the reply skipped the template. The background fold has no
+/// session-model snapshot, so this path has no same-model gate and does not
+/// claim exact live-prefix alignment; it keeps the prefixed system/tools shape
+/// only for cache reuse of those leading layers. `emit_deltas` is the blocking
+/// path's wire contract (`started → delta → ended`); the fold passes `false` —
+/// its deltas must not broadcast.
 async fn summarize_transcript(
     ctx: &DrainCtx,
     model: &ModelRef,
     m0: Option<&str>,
     m1: Option<&str>,
+    tail: Option<&str>,
     rows: &[Message],
     emit_deltas: bool,
 ) -> std::result::Result<String, SessionError> {
-    let request = prefixed_summary_request(ctx, model, m0, m1, rows)
+    let system_static = ctx.system_static();
+    let instructions = summary_instructions(ctx)
         .await
         .map_err(|error| unknown_error(error.to_string()))?;
-    summarized_reply(ctx, request, &model.provider_id, emit_deltas).await
+    let tools = ctx.tools.definitions_shared();
+    let request = build_prefixed_summary_request(
+        PrefixRequest {
+            model,
+            system_static: system_static.as_ref(),
+            instructions: instructions.as_ref(),
+            head: &[m0, m1],
+            region: rows,
+            tail,
+            instruction_update: None,
+            recall: None,
+            tools: &tools,
+            role_prompt: COMPACTION_SYSTEM,
+            instruction: summary_prompt_for_rows(rows),
+            reasoning_effort: model.variant.as_deref(),
+        },
+        &ctx.session_id,
+    );
+    let layout = prefixed_wire_layout(&request, instructions.as_ref(), &[m0, m1], tail);
+    summarized_reply(
+        ctx,
+        request,
+        &model.provider_id,
+        emit_deltas,
+        SummaryShape::Prefixed,
+        SummaryWire {
+            kind: RequestKind::CompactionGlobal,
+            layout,
+        },
+    )
+    .await
 }
 
-/// The flat fallback for one off-boundary chunk: the transcript is rendered
-/// under the compaction system prompt alone, with no tools. A segment starts
-/// at an arbitrary row, not at the live head boundary, so its bytes cannot
-/// match the live prefix — pretending otherwise would only produce a full
-/// miss. The blocking path and the final consolidation use
-/// [`summarize_transcript`] instead.
+/// The flat summarization of one off-boundary chunk: the transcript is
+/// rendered under the compaction system prompt alone, with no tools. A segment
+/// starts at an arbitrary row, not at the live head boundary, so its bytes
+/// cannot match the live prefix — pretending otherwise would only produce a
+/// full miss. The global consolidation uses [`summarize_transcript`] instead.
 async fn summarize_flat(
     ctx: &DrainCtx,
     model: &ModelRef,
@@ -1010,7 +1341,19 @@ async fn summarize_flat(
 ) -> std::result::Result<String, SessionError> {
     let mut request = summarization_request(model, messages);
     request.set_routing_session_id(&ctx.session_id);
-    summarized_reply(ctx, request, &model.provider_id, emit_deltas).await
+    let layout = WireLayout::flat_hidden(request.messages.len());
+    summarized_reply(
+        ctx,
+        request,
+        &model.provider_id,
+        emit_deltas,
+        SummaryShape::Flat,
+        SummaryWire {
+            kind: RequestKind::CompactionFlat,
+            layout,
+        },
+    )
+    .await
 }
 
 /// Render one off-boundary chunk the flat way: summary system prompt, no
@@ -1095,7 +1438,10 @@ async fn summarize_hierarchical(
     // No head preview exists on this background path, so the prefix ends at
     // system[1]. The segment text rides as one synthetic user row — the
     // builder renders it as the region before the instruction tail, with the
-    // session's live system layers and tools intact.
+    // session's live system layers and tools intact. There is no session-model
+    // snapshot here, so this path bypasses the same-model gate and passes no
+    // tail; it reuses the leading system/tools layers without claiming the
+    // region is the live head/tail.
     let region = [Message::Synthetic {
         id: "hierarchical-summary-input".to_owned(),
         metadata: None,
@@ -1103,7 +1449,7 @@ async fn summarize_hierarchical(
         text: input,
         description: None,
     }];
-    let global = summarize_transcript(ctx, model, None, None, &region, false).await?;
+    let global = summarize_transcript(ctx, model, None, None, None, &region, false).await?;
     // The consolidation is the checkpoint. The segment count is the one number
     // that says whether the fold's input range was right: an incremental fold
     // sees one or two segments, and a rising count means it is re-reading rows
@@ -2421,8 +2767,14 @@ async fn settle_quiet_summary(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use ox_context::budget::BudgetConfig;
-    use ox_schema::support::{FileAttachment, FileSource, Prompt};
+    use ox_llm::chat_completions::wire::ToolDef;
+    use ox_schema::message::{
+        AssistantContent, AssistantMessage, AssistantTime, ToolState, ToolTime,
+    };
+    use ox_schema::support::{Content, FileAttachment, FileSource, Prompt};
 
     use super::*;
 
@@ -2459,6 +2811,20 @@ mod tests {
         }
     }
 
+    fn user_row(id: &str, text: &str) -> Message {
+        Message::User {
+            id: id.to_owned(),
+            metadata: None,
+            time: TimeCreated { created: 0 },
+            prompt: Prompt {
+                text: text.to_owned(),
+                files: None,
+                agents: None,
+                skills: None,
+            },
+        }
+    }
+
     fn fold_budget() -> Budget {
         Budget::derive(
             BudgetConfig {
@@ -2468,6 +2834,574 @@ mod tests {
             Some(200_000),
             None,
         )
+    }
+
+    /// A real assistant tool-call row with a long completed output (above the
+    /// flat 4 KiB summary cap, below the live 32 KiB cap), plus that output.
+    fn long_tool_row() -> (Message, String) {
+        let output = "x".repeat(8 * 1024);
+        let message = Message::Assistant(Box::new(AssistantMessage {
+            id: "assistant-tool".to_owned(),
+            metadata: None,
+            time: AssistantTime {
+                created: 0,
+                streamed: None,
+                completed: None,
+            },
+            agent: "apex".to_owned(),
+            model: test_model(),
+            content: vec![AssistantContent::Tool {
+                id: "call_1".to_owned(),
+                name: "read".to_owned(),
+                executed: None,
+                provider_state: None,
+                provider_result_state: None,
+                state: Box::new(ToolState::Completed {
+                    input: Record::new(),
+                    content: vec![Content::Text {
+                        text: output.clone(),
+                    }],
+                    metadata: None,
+                }),
+                time: ToolTime {
+                    created: 0,
+                    ran: None,
+                    completed: None,
+                },
+            }],
+            snapshot: None,
+            finish: None,
+            raw_finish: None,
+            provider_state: None,
+            cost: None,
+            tokens: None,
+            error: None,
+            retry: None,
+        }));
+        (message, output)
+    }
+
+    #[test]
+    fn prefixed_summary_matches_live_prefix_and_keeps_tools_and_media() {
+        let model = ModelRef {
+            variant: Some("high".to_owned()),
+            ..test_model()
+        };
+        let system_static = "static system layer";
+        let instructions = "frozen instruction baseline";
+        let m0 = Some("<session-history>m0</session-history>");
+        let m1 = Some("<new-compartments>m1</new-compartments>");
+        let tail = Some("<project-memory>tail memory</project-memory>");
+        let instruction_update = Some("## Updated instructions\n- rule added mid-turn");
+        let recall = "<recall>\nPossibly relevant context retrieved automatically for this turn (the user did not quote it):\n- [memory] #7: keep the prefix stable\n</recall>";
+        let (tool_message, output) = long_tool_row();
+        let rows = vec![
+            media_row(),
+            tool_message,
+            user_row("prompt-row", "please summarize"),
+        ];
+        let tools = Arc::new(vec![ToolDef::function(
+            "read",
+            "read a file",
+            serde_json::json!({"type": "object"}),
+        )]);
+        let request = build_prefixed_summary_request(
+            PrefixRequest {
+                model: &model,
+                system_static,
+                instructions,
+                head: &[m0, m1],
+                region: &rows,
+                tail,
+                instruction_update,
+                recall: Some(recall),
+                tools: &tools,
+                role_prompt: COMPACTION_SYSTEM,
+                instruction: summary_prompt_for_rows(&rows),
+                reasoning_effort: model.variant.as_deref(),
+            },
+            "session-1",
+        );
+
+        let mut live =
+            super::super::step::build_chat_messages(system_static, instructions, &[m0, m1], &rows);
+        super::super::instructions::insert_update(&mut live, instruction_update.map(str::to_owned));
+        assert!(
+            super::super::step::append_recall_block(&mut live, recall).is_some(),
+            "the live path appends recall to the trailing plain-text user prompt"
+        );
+        super::super::step::append_tail_context(&mut live, tail.map(str::to_owned));
+        assert_eq!(
+            request.messages.len(),
+            live.len() + 1,
+            "prefixed summary must be the live prefix plus exactly one instruction turn"
+        );
+        assert_eq!(
+            serde_json::to_vec(&request.messages[..live.len()]).expect("serialize summary prefix"),
+            serde_json::to_vec(&live).expect("serialize live messages"),
+            "same-model summary prefix (system/instructions/m0/m1/rows/update/recall/tail) must match live bytes"
+        );
+        let update_index = request
+            .messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ChatMessage::System { content } if Some(content.as_str()) == instruction_update
+                )
+            })
+            .expect("the instruction update rides the summary prefix");
+        let trailing_prompt_index = request
+            .messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ChatMessage::User { content: UserContent::Text(text) }
+                        if text.starts_with("please summarize") && text.ends_with(recall)
+                )
+            })
+            .expect("recall is appended to the trailing user prompt");
+        assert_eq!(
+            update_index + 1,
+            trailing_prompt_index,
+            "instruction update is inserted immediately before the trailing prompt"
+        );
+        let Some(ChatMessage::User { content }) = request.messages.last() else {
+            panic!("the summary instruction must be the final user turn");
+        };
+        assert!(
+            content.as_str().starts_with(COMPACTION_SYSTEM),
+            "the final turn carries the role-scoped summary instruction"
+        );
+
+        let wire = serde_json::to_string(&request).expect("serialize summary request");
+        assert!(
+            wire.contains(&output),
+            "prefixed first attempt must not tighten the 8 KiB tool output"
+        );
+        assert!(
+            !wire.contains("output truncated for summary"),
+            "the flat 4 KiB summary cap must not rewrite the prefixed prefix: {wire:.200}"
+        );
+        assert!(
+            wire.contains("image_url"),
+            "prefixed first attempt must keep media until the local media guard triggers fallback"
+        );
+        assert!(
+            !wire.contains(IMAGE_PLACEHOLDER),
+            "the prefixed first attempt must not replace media: {wire:.200}"
+        );
+        assert!(
+            Arc::ptr_eq(&request.tools, &tools),
+            "summary tools must reuse the live step's shared definitions"
+        );
+        assert_eq!(
+            request.tool_choice,
+            ox_llm::chat_completions::wire::ToolChoice::None,
+            "hidden summary completion keeps the recorded tool_choice=None deviation"
+        );
+        assert_eq!(
+            request.reasoning_effort.as_deref(),
+            Some("high"),
+            "same-model summary must forward the session model's reasoning effort"
+        );
+    }
+
+    #[test]
+    fn prefixed_request_recall_skips_parts_user_and_keeps_live_order() {
+        let model = test_model();
+        let rows = [media_row()];
+        let tools = Arc::new(Vec::new());
+        let update = "instruction delta";
+        let recall = "<recall>\n- #[memory] #1: hidden\n</recall>";
+        let tail = "tail memory";
+        let request = prefixed_request(PrefixRequest {
+            model: &model,
+            system_static: "",
+            instructions: "",
+            head: &[],
+            region: &rows,
+            tail: Some(tail),
+            instruction_update: Some(update),
+            recall: Some(recall),
+            tools: &tools,
+            role_prompt: COMPACTION_SYSTEM,
+            instruction: SUMMARY_PROMPT,
+            reasoning_effort: None,
+        });
+        assert!(
+            matches!(&request.messages[0], ChatMessage::System { content } if content.is_empty()),
+            "empty static layer remains the leading system message"
+        );
+        assert!(
+            matches!(&request.messages[1], ChatMessage::System { content } if content == update),
+            "instruction update is inserted before the trailing prompt: {:?}",
+            request.messages
+        );
+        let Some(ChatMessage::User { content }) = request.messages.get(2) else {
+            panic!("the media-bearing user row follows the update");
+        };
+        let UserContent::Parts(parts) = content else {
+            panic!("media row must stay parts-list content");
+        };
+        assert!(
+            !parts.iter().any(|part| matches!(
+                part,
+                UserPart::Text { text } if text.contains("<recall>")
+            )),
+            "recall must not be appended to a parts-list user turn: {:?}",
+            request.messages
+        );
+        let Some(ChatMessage::User {
+            content: UserContent::Text(tail_text),
+        }) = request.messages.get(3)
+        else {
+            panic!("tail follows the transcript");
+        };
+        assert_eq!(tail_text, tail, "tail is pushed after the transcript");
+        let Some(ChatMessage::User {
+            content: UserContent::Text(instruction),
+        }) = request.messages.last()
+        else {
+            panic!("summary instruction is the final user turn");
+        };
+        assert!(
+            instruction.starts_with(COMPACTION_SYSTEM),
+            "summary instruction follows the live prefix: {instruction:.100}"
+        );
+    }
+
+    #[test]
+    fn instruction_update_preview_matches_preview_without_applying() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        use crate::prompt::{
+            InstructionFile, KEY_INSTRUCTIONS, Observed, ObservedValue, SourceValue,
+        };
+        use ox_schema::event::InstructionSourceKind;
+
+        fn file_observed(content: &str) -> Observed {
+            Observed {
+                key: KEY_INSTRUCTIONS,
+                value: ObservedValue::Present(SourceValue::Files {
+                    files: vec![InstructionFile {
+                        path: "/project/AGENTS.md".to_owned(),
+                        content: content.to_owned(),
+                        kind: InstructionSourceKind::Project,
+                    }],
+                }),
+            }
+        }
+
+        let session = "ses_preview";
+        let initial = [file_observed("one")];
+        let baseline = super::super::instructions::baseline(&initial);
+        let baselines = Mutex::new(HashMap::from([(session.to_owned(), baseline)]));
+        let rows: [Message; 0] = [];
+        let changed = [file_observed("two")];
+        let update =
+            super::super::step::instruction_update_preview(&changed, &rows, &baselines, session)
+                .expect("preview update");
+        let expected = {
+            let guard = baselines.lock().expect("lock baselines");
+            let baseline = guard.get(session).expect("baseline seeded by caller");
+            let preview = super::super::instructions::preview(&changed, &rows, Some(baseline))
+                .expect("shared preview");
+            (!preview.deltas.is_empty())
+                .then(|| super::super::instructions::render_updates(&preview.deltas))
+        };
+        assert_eq!(
+            update, expected,
+            "the read-only helper renders exactly the shared preview's update"
+        );
+        assert!(
+            update.as_deref().is_some_and(|text| text.contains("two")),
+            "changed source produces the live update text: {update:?}"
+        );
+        let unchanged =
+            super::super::step::instruction_update_preview(&initial, &rows, &baselines, session)
+                .expect("unchanged preview");
+        assert_eq!(
+            unchanged, None,
+            "an unchanged source emits no instruction update"
+        );
+        assert!(
+            super::super::step::instruction_update_preview(
+                &changed,
+                &rows,
+                &baselines,
+                "missing-session"
+            )
+            .is_err(),
+            "a missing baseline must fail closed"
+        );
+    }
+
+    #[test]
+    fn same_model_gate_requires_provider_id_and_variant() {
+        let session = ModelRef {
+            id: "model-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            variant: Some("high".to_owned()),
+        };
+        assert!(
+            same_session_model(&session, &session),
+            "identical provider/id/variant is the same model"
+        );
+        let different_variant = ModelRef {
+            variant: Some("low".to_owned()),
+            ..session.clone()
+        };
+        assert!(
+            !same_session_model(&different_variant, &session),
+            "a different variant changes the cache key and must not claim a live prefix"
+        );
+        let different_id = ModelRef {
+            id: "model-b".to_owned(),
+            ..session.clone()
+        };
+        assert!(
+            !same_session_model(&different_id, &session),
+            "a different model id must not claim a live prefix"
+        );
+        let different_provider = ModelRef {
+            provider_id: "provider-b".to_owned(),
+            ..session.clone()
+        };
+        assert!(
+            !same_session_model(&different_provider, &session),
+            "a different provider must not claim a live prefix"
+        );
+    }
+
+    #[test]
+    fn flat_fallback_keeps_head_tail_content_without_claiming_live_prefix() {
+        let model = test_model();
+        let m0 = Some("<session-history>m0</session-history>");
+        let m1 = Some("<new-compartments>m1</new-compartments>");
+        let tail = Some("<project-memory>tail memory</project-memory>");
+        let (tool_message, output) = long_tool_row();
+        let rows = vec![media_row(), tool_message];
+        let request = build_flat_summary_request(&model, "session-1", m0, m1, tail, &rows);
+
+        let Some(ChatMessage::System { content }) = request.messages.first() else {
+            panic!("flat summary opens with its system prompt");
+        };
+        assert_eq!(
+            content, COMPACTION_SYSTEM,
+            "flat summary uses the compaction system prompt, not the live static layer"
+        );
+        assert!(
+            request.tools.as_ref().is_empty(),
+            "flat summary must not advertise tools"
+        );
+        let wire = serde_json::to_string(&request).expect("serialize flat request");
+        for needle in [
+            "<session-history>m0</session-history>",
+            "<new-compartments>m1</new-compartments>",
+            "<project-memory>tail memory</project-memory>",
+        ] {
+            assert!(
+                wire.contains(needle),
+                "flat fallback must keep preview content {needle}: {wire:.200}"
+            );
+        }
+        assert!(
+            !wire.contains(&output),
+            "flat fallback tiers tool outputs and must not carry the 8 KiB body"
+        );
+        assert!(
+            wire.contains("output truncated for summary"),
+            "flat fallback keeps the 4 KiB tool-output cap: {wire:.200}"
+        );
+        assert!(
+            !wire.contains("image_url") && wire.contains(IMAGE_PLACEHOLDER),
+            "flat fallback replaces media up front: {wire:.200}"
+        );
+    }
+
+    #[test]
+    fn prefixed_first_attempt_keeps_media_until_explicit_fallback() {
+        let model = test_model();
+        let rows = [media_row()];
+        let tools = Arc::new(Vec::new());
+        let mut request = prefixed_request(PrefixRequest {
+            model: &model,
+            system_static: "",
+            instructions: "",
+            head: &[],
+            region: &rows,
+            tail: None,
+            instruction_update: None,
+            recall: None,
+            tools: &tools,
+            role_prompt: COMPACTION_SYSTEM,
+            instruction: SUMMARY_PROMPT,
+            reasoning_effort: None,
+        });
+        let before =
+            crate::runner::request_budget::measure(&request, 1.0).expect("measure request");
+        assert!(
+            before.unsupported_media,
+            "the fixture must actually carry unsupported media"
+        );
+        prepare_first_attempt(&mut request, SummaryShape::Prefixed);
+        let kept = crate::runner::request_budget::measure(&request, 1.0).expect("measure request");
+        assert!(
+            kept.unsupported_media,
+            "prefixed first attempt must keep media for an exact live prefix"
+        );
+        let wire = serde_json::to_string(&request).expect("serialize request");
+        assert!(
+            wire.contains("image_url"),
+            "prefixed first attempt keeps the image part: {wire:.200}"
+        );
+
+        prepare_first_attempt(&mut request, SummaryShape::Flat);
+        let after = crate::runner::request_budget::measure(&request, 1.0).expect("measure request");
+        assert!(
+            !after.unsupported_media,
+            "flat policy strips media before admission"
+        );
+        let wire = serde_json::to_string(&request).expect("serialize request");
+        assert!(
+            !wire.contains("image_url") && wire.contains(IMAGE_PLACEHOLDER),
+            "flat policy replaces the image with its placeholder: {wire:.200}"
+        );
+    }
+
+    #[test]
+    fn admission_recovery_strips_media_before_tool_output_elision() {
+        let media_guard: anyhow::Error = UnsupportedMedia.into();
+        let budget_error: anyhow::Error =
+            crate::runner::request_budget::NeedsCompaction("input limit exceeded").into();
+        assert_eq!(
+            admission_recovery(SummaryShape::Prefixed, &media_guard, true, false, false),
+            AdmissionRecovery::StripMedia(MediaFallbackReason::UnsupportedMediaLocalGuard),
+            "an explicit local media guard result strips media first and reports its own reason"
+        );
+        assert_eq!(
+            admission_recovery(SummaryShape::Prefixed, &budget_error, true, false, false),
+            AdmissionRecovery::StripMedia(MediaFallbackReason::LocalAdmissionWithMedia),
+            "a recoverable admission failure on a media request strips media before eliding tool output"
+        );
+        assert_eq!(
+            admission_recovery(SummaryShape::Prefixed, &budget_error, false, false, false),
+            AdmissionRecovery::Elide,
+            "a media-free recoverable failure falls back to eliding tool outputs"
+        );
+        assert_eq!(
+            admission_recovery(SummaryShape::Prefixed, &budget_error, true, true, false),
+            AdmissionRecovery::Elide,
+            "after the one media fallback, a recoverable failure may still elide"
+        );
+        assert_eq!(
+            admission_recovery(SummaryShape::Prefixed, &media_guard, true, true, false),
+            AdmissionRecovery::Fail,
+            "the media guard is not retried twice"
+        );
+        assert_eq!(
+            admission_recovery(SummaryShape::Flat, &budget_error, false, false, false),
+            AdmissionRecovery::Elide,
+            "flat requests already stripped media and keep their elision fallback"
+        );
+        assert_eq!(
+            admission_recovery(SummaryShape::Prefixed, &budget_error, false, false, true),
+            AdmissionRecovery::Fail,
+            "tool outputs are elided only once"
+        );
+    }
+
+    #[test]
+    fn checkpoint_head_summary_keeps_new_compartments_after_memory_moves_out_of_m1() {
+        use crate::mctx::render::M1_PLACEHOLDER;
+
+        let m0 = "<session-history>old summary</session-history>";
+        let block = "<new-compartments>\n## fold\n- kept\n</new-compartments>";
+        let old_m1 = format!(
+            "<project-memory>\n<PROJECT_RULES>\n#1: rule\n</PROJECT_RULES>\n</project-memory>\n{block}"
+        );
+        let new_m1 = format!("{block}\n{M1_PLACEHOLDER}");
+        let expected = format!("{m0}\n\n{block}");
+
+        let old = checkpoint_head_summary(Some(m0.to_owned()), Some(&old_m1))
+            .expect("memory in old m1 must not hide new-compartments");
+        let new = checkpoint_head_summary(Some(m0.to_owned()), Some(&new_m1))
+            .expect("placeholder after new-compartments keeps the delta");
+        assert_eq!(
+            old, new,
+            "moving memory out of m1 must yield the same checkpoint summary digest"
+        );
+        assert_eq!(
+            new, expected,
+            "checkpoint summary appends only the new-compartments delta"
+        );
+        let block_only = checkpoint_head_summary(Some(m0.to_owned()), Some(block))
+            .expect("new-compartments without placeholder keeps the delta");
+        assert_eq!(
+            block_only, expected,
+            "memory moved out leaves a standalone new-compartments delta unchanged"
+        );
+        let placeholder = checkpoint_head_summary(Some(m0.to_owned()), Some(M1_PLACEHOLDER))
+            .expect("placeholder-only m1 falls back to m0");
+        assert_eq!(
+            placeholder, m0,
+            "only M1_PLACEHOLDER falls back to the unchanged m0 summary"
+        );
+    }
+
+    #[test]
+    fn prefixed_ladder_elides_tool_outputs_only_as_fallback() {
+        let model = test_model();
+        let (tool_message, output) = long_tool_row();
+        let rows = [tool_message];
+        let tools = Arc::new(Vec::new());
+        let mut request = build_prefixed_summary_request(
+            PrefixRequest {
+                model: &model,
+                system_static: "system",
+                instructions: "",
+                head: &[],
+                region: &rows,
+                tail: None,
+                instruction_update: None,
+                recall: None,
+                tools: &tools,
+                role_prompt: COMPACTION_SYSTEM,
+                instruction: summary_prompt_for_rows(&rows),
+                reasoning_effort: None,
+            },
+            "session-1",
+        );
+        let before = serde_json::to_string(&request).expect("serialize request");
+        assert!(
+            before.contains(&output),
+            "the prefixed request starts with the full tool output"
+        );
+
+        let mut ladder = OverflowLadder::new(request.max_tokens, SummaryShape::Prefixed);
+        assert!(
+            ladder.elide(&mut request, "local_admission"),
+            "the overflow ladder can fall back by eliding tool outputs"
+        );
+        let after = serde_json::to_string(&request).expect("serialize request");
+        assert!(
+            !after.contains(&output),
+            "the elision fallback removes the long tool output"
+        );
+        assert!(
+            request.messages.iter().any(|message| matches!(
+                message,
+                ChatMessage::Tool { content, .. } if content == fold_input::ELIDED_TOOL_OUTPUT
+            )),
+            "the elision fallback replaces it with the fixed marker"
+        );
+        assert!(
+            !ladder.elide(&mut request, "local_admission"),
+            "the ladder elides only once"
+        );
     }
 
     #[test]
@@ -2695,7 +3629,7 @@ mod tests {
     }
 
     #[test]
-    fn summarized_reply_drops_media_before_admission() {
+    fn flat_summary_prepare_drops_media_before_admission() {
         let model = test_model();
         let rows = [media_row()];
         let tools = std::sync::Arc::new(Vec::new());
@@ -2705,33 +3639,15 @@ mod tests {
             instructions: "",
             head: &[],
             region: &rows,
+            tail: None,
+            instruction_update: None,
+            recall: None,
             tools: &tools,
             role_prompt: COMPACTION_SYSTEM,
             instruction: SUMMARY_PROMPT,
             reasoning_effort: None,
         });
         let image_url = "data:image/png;base64,do-not-copy-me";
-        // Pin the production call site, not just the helper: summarized_reply
-        // must strip media before its first admission (the same call is reused
-        // for the nudge).
-        let source = include_str!("compaction.rs");
-        let start = source
-            .find("async fn summarized_reply(")
-            .expect("summarized_reply source");
-        let end = source[start..]
-            .find("async fn stream_until_fits(")
-            .expect("stream_until_fits source");
-        let body = &source[start..start + end];
-        let drop = body
-            .find("drop_media_before_admission(&mut request);")
-            .expect("summarized_reply strips media");
-        let admission = body
-            .find("stream_until_fits(ctx, &mut request")
-            .expect("summarized_reply admits the request");
-        assert!(
-            drop < admission,
-            "media must be dropped before summarized_reply admits the request"
-        );
 
         let before =
             crate::runner::request_budget::measure(&request, 1.0).expect("measure request");
@@ -2741,7 +3657,7 @@ mod tests {
         );
 
         // The single helper `summarized_reply` invokes before `stream_until_fits`.
-        drop_media_before_admission(&mut request);
+        prepare_first_attempt(&mut request, SummaryShape::Flat);
 
         let wire = serde_json::to_string(&request).expect("serialize request");
         assert!(

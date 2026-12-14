@@ -1,23 +1,28 @@
-//! Deterministic m[0]/m[1] head composition.
+//! Deterministic m[0]/m[1] head and request-tail composition.
 //!
-//! The request head is two blocks the model sees before the live transcript:
+//! The request carries two frozen head blocks before the live transcript and a
+//! volatile tail block after it:
 //!
 //! - **m[0]** — the frozen baseline: `<session-history>`, the decay-rendered
 //!   compartment set, measured against the session's history budget.
-//! - **m[1]** — the volatile half: the `<project-memory>` pinboard, the
-//!   `<user-profile>` the user carries into every project, then the surfaced
-//!   `<ready-notes>` and the placeholder that keeps the block non-empty.
+//! - **m[1]** — the volatile head half: the `<new-compartments>` published
+//!   after the baseline, followed by the placeholder that keeps the block
+//!   non-empty.
+//! - **tail context** — the volatile memory context: the `<project-memory>`
+//!   pinboard, the `<user-profile>` the user carries into every project, the
+//!   `<memory-index>`, and the surfaced `<ready-notes>`. It is appended as the
+//!   final user message after the transcript, never inside the cached head.
 //!
 //! Everything that folds — and only folding — changes m[0]: it is a pure
 //! function of the compartment rows and the budget, so a fold and nothing else
 //! moves the cache anchor.
 //!
-//! The pinboard lives in m[1], not m[0], and that placement is a cache
-//! decision: m[0] is the provider's cache anchor, so anything that changes with
-//! a memory write must not be part of it. A memory write is a `Soft` bust
-//! (the delta changes, the baseline does not), which keeps the cached prefix
-//! intact; putting the pinboard in m[0] made every write a `Hard` rebuild for
-//! every session of the project — including the dreamer's background writes.
+//! Memory lives in the request tail, not in m[1] or m[0], and that placement is
+//! a cache decision: the head and transcript before the tail are the provider's
+//! cached prefix, so a memory write must not sit in front of them. Putting the
+//! pinboard in m[1] made every memory write shift the entire transcript that
+//! followed it (including the dreamer's background writes); the tail keeps the
+//! cached prefix intact and changes only bytes after the transcript.
 //!
 //! Faithful port of the reference `mc-module/src/memory_render.rs` composition
 //! (`render_m0` / `assemble_m1` / `render_memory_block`). Pure functions over
@@ -35,15 +40,13 @@
 //!   carry upstream's docs injection and covered system-role messages; ox has
 //!   no source for them yet (they land with the historian/system-message work
 //!   if needed), so the m0 section list here is `<session-history>` alone.
-//! - **`<user-profile>` lives in m[1], not m[0]**, for the same cache reason
-//!   as the pinboard: it is a memory tier ([`crate::mctx::memory::USER_SCOPE`])
-//!   and changes with memory writes.
+//! - **`<user-profile>` lives in the request tail, not m[0]**; it is a memory
+//!   tier ([`crate::mctx::memory::USER_SCOPE`]) and changes with memory writes.
 //! - **No m[1] `<memory-updates>` corrections block.** The reference freezes the
 //!   pinboard inside m[0] and patches it with per-entry mutations in m[1]. ox
-//!   instead renders the pinboard once, in m[1], so there is a single
+//!   instead renders the pinboard once in the request tail, so there is a single
 //!   authoritative rendering and no stale-frozen-vs-delta disagreement to
-//!   reconcile. The cost of that simplification is paid only when a memory
-//!   changes: the delta's bytes shift from the pinboard onwards, one turn.
+//!   reconcile.
 //! - **No workspace memory union** (the reference's `source_name_by_id` /
 //!   `WorkspaceMembership`): ox memories are scoped to one project directory.
 //! - **A `<memory-index>` after the memory tiers** ([`render_memory_index`]):
@@ -63,9 +66,9 @@ use crate::mctx::memory::{MemoryRow, ReadyNote, numeric_id};
 /// always present (never omitted) so the provider prompt cache has a stable
 /// breakpoint to anchor on — see the module docs.
 pub const M0_EMPTY_BODY: &str = "<session-history></session-history>";
-/// The non-empty placeholder for the m1 delta block when there is no pinboard.
-/// m1 is the volatile half of the cached prefix and must never be fully empty
-/// for the same cache-anchoring reason.
+/// The non-empty placeholder for the m1 delta block when there are no new
+/// compartments. m1 is the volatile half of the cached head and must never be
+/// fully empty for the same cache-anchoring reason.
 pub const M1_PLACEHOLDER: &str =
     "<session-history-since>(no new content since last materialization)</session-history-since>";
 
@@ -238,10 +241,19 @@ fn head_chars(text: &str, max: usize) -> &str {
     }
 }
 
-/// The rendered parts of m1, each an empty string when absent. Borrowed from
-/// the pass's own render results; nothing is copied until the join.
+/// The rendered parts of m1. Borrowed from the pass's own render results;
+/// nothing is copied until the join.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct M1Parts<'a> {
+    /// `<new-compartments>` for covered rows not yet in m0.
+    pub new_compartments: &'a str,
+}
+
+/// The rendered parts of the request tail context, each an empty string when
+/// absent. Borrowed from the pass's own render results; nothing is copied
+/// until the join.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TailParts<'a> {
     /// `<project-memory>` ([`render_memory_block`]).
     pub memories: &'a str,
     /// `<user-profile>` ([`render_user_profile_block`]).
@@ -250,8 +262,6 @@ pub(crate) struct M1Parts<'a> {
     pub index: &'a str,
     /// `<ready-notes>` ([`render_ready_notes_block`]).
     pub notes: &'a str,
-    /// `<new-compartments>` for covered rows not yet in m0.
-    pub new_compartments: &'a str,
 }
 
 /// What the `<memory-index>` tells the model about the archive it cannot see:
@@ -335,36 +345,35 @@ pub(crate) fn render_memory_index(index: &MemoryIndex) -> String {
     lines.join("\n")
 }
 
-/// Assemble the m1 body: the pinboard, the user profile, the memory index,
-/// then the surfaced notes, or the placeholder when none exists.
+/// Assemble the request tail context: the pinboard, the user profile, the
+/// memory index, then the surfaced notes, joined by newlines.
 ///
-/// The placeholder is the marker the prefix split looks for at the seam, so it
-/// is load-bearing in exactly one case: when nothing but notes is shown it
-/// leads the half (`{M1_PLACEHOLDER}\n{notes}`), because a delta opening with
-/// `<ready-notes>` would not be recognized as m[1] at all (the two memory
-/// tiers are recognized openers). Byte stability is the other half of the
-/// contract: with no profile and no surfaced notes the output is byte-for-byte
-/// what it was before either existed.
-pub(crate) fn assemble_m1(parts: M1Parts<'_>) -> String {
-    let memory_tiers: Vec<&str> = [parts.memories, parts.user_profile, parts.index]
+/// Returns `None` when every block is empty so callers never append an empty
+/// user message. The order and renderer functions are preserved from the old
+/// m[1] assembly so only the placement moved, not the bytes of each block.
+pub(crate) fn render_tail_context(parts: TailParts<'_>) -> Option<String> {
+    let sections: Vec<&str> = [parts.memories, parts.user_profile, parts.index, parts.notes]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect();
-    let mut sections = memory_tiers;
-    if !parts.new_compartments.is_empty() {
-        sections.push(parts.new_compartments);
+    if sections.is_empty() {
+        return None;
     }
-    match (sections.is_empty(), parts.notes.is_empty()) {
-        (true, true) => M1_PLACEHOLDER.to_string(),
-        (true, false) => format!("{M1_PLACEHOLDER}\n{}", parts.notes),
-        (false, true) => {
-            sections.push(M1_PLACEHOLDER);
-            sections.join("\n")
-        }
-        (false, false) => {
-            sections.push(parts.notes);
-            sections.join("\n")
-        }
+    Some(sections.join("\n"))
+}
+
+/// Assemble the m1 body from the new compartments and the placeholder that
+/// keeps the block non-empty. Memory tiers no longer ride m1; they render into
+/// the trailing request context instead.
+///
+/// The placeholder is the marker the prefix split looks for at the seam when no
+/// new compartment exists, so m1 is always non-empty and recognized as the
+/// delta half.
+pub(crate) fn assemble_m1(parts: M1Parts<'_>) -> String {
+    if parts.new_compartments.is_empty() {
+        M1_PLACEHOLDER.to_string()
+    } else {
+        format!("{}\n{M1_PLACEHOLDER}", parts.new_compartments)
     }
 }
 
@@ -393,4 +402,119 @@ pub(crate) fn render_m0(inputs: &M0Inputs<'_>) -> String {
         return M0_EMPTY_BODY.to_string();
     }
     format!("<session-history>\n{history}\n</session-history>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mctx::memory::MemorySource;
+
+    fn memory(id: &str, content: &str) -> MemoryRow {
+        MemoryRow {
+            id: id.to_owned(),
+            category: "PROJECT_RULES".to_owned(),
+            content: content.to_owned(),
+            importance: 0.0,
+            updated_at: 0,
+            verified_at: 0,
+            last_used_at: 0,
+            seen_count: 1,
+            source: MemorySource::Manual,
+        }
+    }
+
+    #[test]
+    fn m1_carries_only_new_compartments_and_memory_lives_in_tail() {
+        let memory = memory("7", "Always run the focused test first.");
+        let memories = [&memory];
+        let note = ReadyNote {
+            id: "3".to_owned(),
+            title: "follow up".to_owned(),
+            body: "verify the tail".to_owned(),
+        };
+        let memory_block = render_memory_block(&memories);
+        let profile_block = render_user_profile_block(&[]);
+        let index_block = render_memory_index(&MemoryIndex {
+            project: Shown {
+                active: 1,
+                shown: 1,
+            },
+            ..Default::default()
+        });
+        let notes_block = render_ready_notes_block(&[note]);
+        let tail = render_tail_context(TailParts {
+            memories: &memory_block,
+            user_profile: &profile_block,
+            index: &index_block,
+            notes: &notes_block,
+        })
+        .expect("memory blocks must produce a tail context");
+        let m1 = assemble_m1(M1Parts {
+            new_compartments: "",
+        });
+        assert_eq!(
+            m1, M1_PLACEHOLDER,
+            "m1 without new compartments is only the placeholder"
+        );
+        assert!(
+            !m1.contains("<project-memory>"),
+            "m1 must not carry project memory: {m1}"
+        );
+        assert!(
+            !m1.contains("<user-profile>"),
+            "m1 must not carry user profile: {m1}"
+        );
+        assert!(
+            !m1.contains("<memory-index>"),
+            "m1 must not carry the memory index: {m1}"
+        );
+        assert!(
+            !m1.contains("<ready-notes>"),
+            "m1 must not carry ready notes: {m1}"
+        );
+        assert_eq!(
+            tail,
+            format!("{memory_block}\n{index_block}\n{notes_block}"),
+            "tail keeps the memory/profile/index/notes order and renderers"
+        );
+        assert!(
+            tail.contains("<project-memory>")
+                && tail.contains("#7: Always run the focused test first."),
+            "tail must carry the memory block: {tail}"
+        );
+        assert!(
+            tail.contains("<ready-notes>"),
+            "tail must carry surfaced notes: {tail}"
+        );
+
+        let with_new = assemble_m1(M1Parts {
+            new_compartments: "<new-compartments>new</new-compartments>",
+        });
+        assert_eq!(
+            with_new,
+            format!("<new-compartments>new</new-compartments>\n{M1_PLACEHOLDER}"),
+            "new compartments stay in m1 alongside the placeholder"
+        );
+        assert!(
+            !with_new.contains("<project-memory>"),
+            "new compartments must not pull memory into m1: {with_new}"
+        );
+    }
+
+    #[test]
+    fn empty_tail_parts_render_none() {
+        assert_eq!(
+            render_tail_context(TailParts::default()),
+            None,
+            "all-empty blocks must not allocate an empty tail message"
+        );
+        assert_eq!(
+            render_tail_context(TailParts {
+                notes: "<ready-notes>\n#1: only note\n</ready-notes>",
+                ..Default::default()
+            }),
+            Some("<ready-notes>\n#1: only note\n</ready-notes>".to_owned()),
+            "a single non-empty block renders alone"
+        );
+    }
 }
