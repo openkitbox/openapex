@@ -1630,6 +1630,37 @@ fn fold_decision(
     FoldDecision::Fold
 }
 
+/// How the background fold uses the head's frozen coverage when a head exists.
+#[derive(Debug, PartialEq, Eq)]
+enum HeadCoverageGate {
+    /// The head covers past the checkpoint: cut at its coverage.
+    Cut,
+    /// Nothing to do for this trigger: skip without spending a completion.
+    Skip,
+    /// The head lags the checkpoint and an emergency fold needs a checkpoint:
+    /// fall through to the template summary over the rows above the checkpoint.
+    Template,
+}
+
+fn head_coverage_gate(
+    trigger: FoldTrigger,
+    covered: i64,
+    checkpoint: i64,
+    latest: i64,
+) -> HeadCoverageGate {
+    if covered > 0 && covered > checkpoint {
+        return HeadCoverageGate::Cut;
+    }
+    // Pressure folds are opportunistic; a head that stopped moving is the
+    // operator's signal, not a reason to spend a hidden completion. Budget
+    // overflow and failed-compaction recovery cannot wait: when rows exist
+    // after the checkpoint, the template path must be allowed to land one.
+    if trigger == FoldTrigger::Pressure || latest <= checkpoint {
+        return HeadCoverageGate::Skip;
+    }
+    HeadCoverageGate::Template
+}
+
 /// The newest transcript ordinal, or the negative sentinel of an empty
 /// session.
 async fn latest_seq(db: &Db, session_id: &str) -> Result<i64> {
@@ -2300,12 +2331,15 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
     // the summary path below stays in charge.
     //
     // Floor 0 means the head covers nothing — the normal frozen floor of a
-    // session whose first compartment has not been published yet. A checkpoint
-    // there would claim a cut that never happened and flatten the whole tail
-    // into `recent`, so 0 takes the skip arm with the others.
-    if ctx.config.magic_context.enabled {
-        match crate::mctx::cut::covered_through(&ctx.db, &ctx.session_id).await? {
-            Some(covered) if covered > 0 && covered > checkpoint => {
+    // session whose first compartment has not been published yet. A cut
+    // there would claim coverage that never happened and flatten the whole
+    // tail into `recent`, so 0 never takes the cut arm; a pressure fold skips,
+    // while budget/recovery may still template-fold past a newer checkpoint.
+    if ctx.config.magic_context.enabled
+        && let Some(covered) = crate::mctx::cut::covered_through(&ctx.db, &ctx.session_id).await?
+    {
+        match head_coverage_gate(trigger, covered, checkpoint, latest) {
+            HeadCoverageGate::Cut => {
                 return cut_fold(
                     ctx,
                     model,
@@ -2317,11 +2351,7 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
                 )
                 .await;
             }
-            // The head has not advanced past the checkpoint: a cut would
-            // republish the same range, so no row and no completion. Logged
-            // because a session stuck here is the operator's signal that the
-            // head stopped moving.
-            Some(covered) => {
+            HeadCoverageGate::Skip => {
                 tracing::info!(
                     session = %ctx.session_id,
                     covered,
@@ -2330,7 +2360,15 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
                 );
                 return Ok(None);
             }
-            None => {}
+            HeadCoverageGate::Template => {
+                tracing::info!(
+                    session = %ctx.session_id,
+                    trigger = ?trigger,
+                    covered,
+                    checkpoint,
+                    "background fold falling back to template: head has not advanced past checkpoint"
+                );
+            }
         }
     }
     // D6: the gate's pass is the fold's only pass — the head and floor are
@@ -3461,6 +3499,35 @@ mod tests {
             ),
             FoldDecision::Fold,
             "recovery after a failed compaction folds regardless of low usage"
+        );
+    }
+
+    #[test]
+    fn stale_head_skips_pressure_but_falls_back_for_budget_and_recovery() {
+        assert_eq!(
+            head_coverage_gate(FoldTrigger::Pressure, 3, 5, 9),
+            HeadCoverageGate::Skip,
+            "a pressure fold stays opportunistic when the head lags the checkpoint"
+        );
+        assert_eq!(
+            head_coverage_gate(FoldTrigger::Budget, 3, 5, 9),
+            HeadCoverageGate::Template,
+            "budget overflow falls through to template when the head lags a newer checkpoint"
+        );
+        assert_eq!(
+            head_coverage_gate(FoldTrigger::Recovery, 3, 5, 9),
+            HeadCoverageGate::Template,
+            "recovery falls through to template when the head lags a newer checkpoint"
+        );
+        assert_eq!(
+            head_coverage_gate(FoldTrigger::Budget, 8, 5, 9),
+            HeadCoverageGate::Cut,
+            "a head that advanced past the checkpoint still cuts"
+        );
+        assert_eq!(
+            head_coverage_gate(FoldTrigger::Budget, 3, 5, 5),
+            HeadCoverageGate::Skip,
+            "no rows past the checkpoint means nothing to template-fold"
         );
     }
 
