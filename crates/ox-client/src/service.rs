@@ -23,9 +23,8 @@ use anyhow::Result;
 use opencode_api::client::Auth;
 use opencode_api::client::Client;
 use ox_schema::service::Registration;
-use ox_schema::service::channel_from_env;
 use ox_schema::service::read_registration;
-use ox_schema::service::service_paths_from_env;
+use ox_schema::service::service_paths;
 
 /// How long a service this crate started has to register itself and answer.
 const STARTUP_DEADLINE: Duration = Duration::from_secs(10);
@@ -146,9 +145,7 @@ struct StartLock {
 
 impl StartLock {
     /// Where the lock for the registration at `registration_path` lives: beside
-    /// it and named after it, so a client of another channel — whose service has
-    /// its own `service-<channel>.json` registration — never waits on, or holds,
-    /// this channel's lock.
+    /// it and named after it.
     fn lock_path(registration_path: &Path) -> PathBuf {
         let stem = registration_path
             .file_stem()
@@ -228,11 +225,10 @@ async fn answers(registration: &Registration) -> bool {
     )
 }
 
-/// The registration path of this process's channel, derived exactly as the
-/// server derives it: `OPENCODE_CONFIG_DIR` is already the `opencode` directory,
-/// the XDG roots are roots, and an unset channel is `latest`.
+/// The registration path of this process's ox home, derived exactly as the
+/// server derives it.
 fn registration_path() -> PathBuf {
-    service_paths_from_env(&channel_from_env()).registration_path
+    service_paths().registration_path
 }
 
 /// Starts the server detached: `serve --service` writes its own registration,
@@ -606,21 +602,12 @@ mod tests {
 
     #[test]
     fn the_lock_of_a_registration_is_named_after_it() {
-        let latest =
-            StartLock::lock_path(Path::new("/home/tester/.local/state/opencode/service.json"));
-        let dev = StartLock::lock_path(Path::new(
-            "/home/tester/.local/state/opencode/service-dev.json",
-        ));
+        let lock = StartLock::lock_path(Path::new("/home/tester/.ox/run/service.json"));
 
         assert_eq!(
-            latest,
-            Path::new("/home/tester/.local/state/opencode/service.start.lock"),
-            "a release channel's lock sits beside its own registration"
-        );
-        assert_eq!(
-            dev,
-            Path::new("/home/tester/.local/state/opencode/service-dev.start.lock"),
-            "another channel's client must not wait on this channel's lock"
+            lock,
+            Path::new("/home/tester/.ox/run/service.start.lock"),
+            "the service lock sits beside its registration in the ox home run directory"
         );
     }
 

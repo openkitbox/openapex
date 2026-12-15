@@ -205,11 +205,10 @@ fn load_service() -> Result<(
     ox_server::service::ServiceConfig,
     ox_server::service::ServicePaths,
 )> {
-    let channel = ox_schema::service::channel_from_env();
-    let paths = ox_schema::service::service_paths_from_env(&channel);
+    let paths = ox_schema::service::service_paths();
     let config = ox_server::service::load_or_create_config(
         &paths.config_path,
-        ox_server::service::default_port(&channel),
+        ox_server::service::DEFAULT_PORT,
     )
     .with_context(|| {
         format!(
@@ -444,6 +443,9 @@ mod home_tests {
         assert_eq!(opts.socket_path, root.join("run/ox.sock"));
         assert_eq!(opts.rpc_socket_path, root.join("run/ox-rpc.sock"));
         assert_eq!(opts.lock_path, root.join("run/ox.lock"));
+        let service = ox_schema::service::service_paths();
+        assert_eq!(service.config_path, root.join("service.json"));
+        assert_eq!(service.registration_path, root.join("run/service.json"));
         assert_eq!(ox_schema::paths::default_ox_home(), default);
     }
 

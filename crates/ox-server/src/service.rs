@@ -1,9 +1,8 @@
-//! OpenCode-compatible background service configuration, registration, and
-//! ownership monitoring.
+//! ox background service configuration, registration, and ownership monitoring.
 //!
-//! The discovery contract — channel paths and the registration file — lives in
-//! [`ox_schema::service`] so clients can read it without the server stack. This
-//! module re-exports it and owns config creation, registration writing, and
+//! The discovery contract — the ox home paths and the registration file — lives
+//! in [`ox_schema::service`] so clients can read it without the server stack.
+//! This module re-exports it and owns config creation, registration writing, and
 //! ownership monitoring. HTTP authentication and server orchestration remain in
 //! their respective modules.
 
@@ -18,22 +17,20 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use sha1::Digest;
 
 pub use ox_schema::service::{
-    Registration, ServicePaths, read_registration, service_paths, service_paths_for_process,
-    service_paths_with_env,
+    Registration, ServicePaths, read_registration, service_paths, service_paths_for,
 };
 
-/// The local service identity used by the native CLI's managed-service channel.
+/// The local service identity used by the native CLI's managed service.
 pub const UPSTREAM_COMPAT_VERSION: &str = "local";
-/// OpenCode's default service port for the latest release channel (`0xc0de`).
+/// The default ox service port (`0xc0de`).
 pub const DEFAULT_PORT: u16 = 49_374;
 const DEFAULT_HOSTNAME: &str = "127.0.0.1";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static REGISTRATION_FILES: OnceLock<Mutex<()>> = OnceLock::new();
 
-/// Service connection settings persisted in the OpenCode config directory.
+/// Service connection settings persisted in ox's service config file.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceConfig {
     pub hostname: String,
@@ -64,20 +61,6 @@ pub enum WatchDecision {
 pub struct RegistrationGuard {
     path: PathBuf,
     registration: Registration,
-}
-
-#[must_use]
-pub fn default_port(channel: &str) -> u16 {
-    match channel {
-        "latest" | "dev" | "beta" | "next" => 49_374,
-        "local" => 49_375,
-        other => {
-            let digest = sha1::Sha1::digest(other.as_bytes());
-            let mut prefix = [0_u8; 4];
-            prefix.copy_from_slice(&digest[..4]);
-            10_000 + (u32::from_be_bytes(prefix) % 50_000) as u16
-        }
-    }
 }
 
 /// Read persisted service settings, creating a private config when absent.

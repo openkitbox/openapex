@@ -9,11 +9,11 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
 
-oxc_allocator = "0.162"
-oxc_ast = "0.162"
-oxc_ast_visit = "0.162"
-oxc_parser = "0.162"
-oxc_semantic = "0.162"
+oxc_allocator = "0.163"
+oxc_ast = "0.163"
+oxc_ast_visit = "0.163"
+oxc_parser = "0.163"
+oxc_semantic = "0.163"
 rquickjs = { package = "quickjs-jit", version = "0.14", default-features = false, features = ["std", "bindgen"] }
 
 [lints]
