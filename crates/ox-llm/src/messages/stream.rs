@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::replay::{MessagesReplayState, ReplayBlock};
+use super::wire::MessagesInputTokens;
 use crate::chat_completions::stream::StreamEvent;
 use crate::chat_completions::wire::Usage;
 use crate::error::ChatError;
@@ -35,6 +36,8 @@ pub struct MessagesDecoder {
     next_tool: u32,
     /// Input-side usage from `message_start` (cumulative output arrives later).
     usage: UsageAccum,
+    /// How the endpoint reports `input_tokens`, deciding how usage is merged.
+    input_tokens: MessagesInputTokens,
     /// Whether a usage event was already emitted for this stream.
     usage_emitted: bool,
     /// Identity of the endpoint producing this response, when it can be
@@ -154,14 +157,19 @@ impl UsageAccum {
 
     /// The ox usage view: prompt tokens include every input class (fresh,
     /// cache-read and cache-write), because that is what the context budget
-    /// counts. Cache-write tokens are preserved separately as well.
-    fn merged(&self) -> Option<Usage> {
+    /// counts. An inclusive endpoint already reports that total in
+    /// `input_tokens` (falling back to the cache classes when it is absent);
+    /// cache-write tokens are preserved separately as well, and downstream
+    /// `prompt_split` saturates the cache subtraction.
+    fn merged(&self, input_tokens: MessagesInputTokens) -> Option<Usage> {
         if !self.seen {
             return None;
         }
-        let prompt = self.input.unwrap_or(0)
-            + self.cache_read.unwrap_or(0)
-            + self.cache_creation.unwrap_or(0);
+        let cache_total = self.cache_read.unwrap_or(0) + self.cache_creation.unwrap_or(0);
+        let prompt = match input_tokens {
+            MessagesInputTokens::Exclusive => self.input.unwrap_or(0) + cache_total,
+            MessagesInputTokens::Inclusive => self.input.unwrap_or(cache_total),
+        };
         Some(Usage::new(
             prompt,
             self.output.unwrap_or(0),
@@ -189,6 +197,13 @@ impl MessagesDecoder {
         model: impl Into<String>,
     ) -> Self {
         self.replay_identity = Some((provider.into(), endpoint.into(), model.into()));
+        self
+    }
+
+    /// Declare how the endpoint reports `input_tokens` in its usage.
+    #[must_use]
+    pub fn with_input_tokens(mut self, input_tokens: MessagesInputTokens) -> Self {
+        self.input_tokens = input_tokens;
         self
     }
 
@@ -387,7 +402,7 @@ impl SseDecoder for MessagesDecoder {
                     .is_some();
                 if terminal
                     && !self.usage_emitted
-                    && let Some(usage) = self.usage.merged()
+                    && let Some(usage) = self.usage.merged(self.input_tokens)
                 {
                     self.usage_emitted = true;
                     out.push(StreamEvent::Usage(usage));
@@ -395,7 +410,7 @@ impl SseDecoder for MessagesDecoder {
             }
             "message_stop" => {
                 if !self.usage_emitted
-                    && let Some(usage) = self.usage.merged()
+                    && let Some(usage) = self.usage.merged(self.input_tokens)
                 {
                     self.usage_emitted = true;
                     out.push(StreamEvent::Usage(usage));
@@ -447,5 +462,113 @@ impl SseDecoder for MessagesDecoder {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn decode_usage(start_usage: Value, input_tokens: MessagesInputTokens) -> Usage {
+        let mut decoder = MessagesDecoder::new().with_input_tokens(input_tokens);
+        let payloads = [
+            json!({
+                "type": "message_start",
+                "message": { "usage": start_usage }
+            }),
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "end_turn" },
+                "usage": { "output_tokens": 25 }
+            }),
+        ];
+        let mut events = Vec::new();
+        for payload in payloads {
+            let payload = payload.to_string();
+            decoder
+                .decode(&payload, &mut events)
+                .expect("valid Messages SSE payload");
+        }
+        events
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::Usage(usage) => Some(*usage),
+                _ => None,
+            })
+            .expect("message_delta with stop_reason emits a usage event")
+    }
+
+    #[test]
+    fn exclusive_contract_adds_cache_classes_to_prompt() {
+        let usage = decode_usage(
+            json!({
+                "input_tokens": 100,
+                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 10,
+                "output_tokens": 1
+            }),
+            MessagesInputTokens::Exclusive,
+        );
+        assert_eq!(
+            usage.prompt_tokens, 150,
+            "exclusive prompt is input + cache classes"
+        );
+        assert_eq!(
+            usage.completion_tokens, 25,
+            "output comes from message_delta"
+        );
+        assert_eq!(usage.cached_tokens, Some(40), "cache read is preserved");
+        assert_eq!(
+            usage.cache_write_tokens,
+            Some(10),
+            "cache creation is preserved"
+        );
+    }
+
+    #[test]
+    fn inclusive_contract_uses_input_tokens_as_prompt_total() {
+        let usage = decode_usage(
+            json!({
+                "input_tokens": 100,
+                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 10,
+                "output_tokens": 1
+            }),
+            MessagesInputTokens::Inclusive,
+        );
+        assert_eq!(
+            usage.prompt_tokens, 100,
+            "inclusive input_tokens is the whole prompt"
+        );
+        assert_eq!(
+            usage.completion_tokens, 25,
+            "output comes from message_delta"
+        );
+        assert_eq!(
+            usage.cached_tokens,
+            Some(40),
+            "cache read is preserved verbatim"
+        );
+        assert_eq!(
+            usage.cache_write_tokens,
+            Some(10),
+            "cache creation is preserved verbatim"
+        );
+    }
+
+    #[test]
+    fn inclusive_contract_without_input_tokens_falls_back_to_cache_classes() {
+        let usage = decode_usage(
+            json!({
+                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 10
+            }),
+            MessagesInputTokens::Inclusive,
+        );
+        assert_eq!(
+            usage.prompt_tokens, 50,
+            "missing input_tokens falls back to cache read + cache creation"
+        );
     }
 }

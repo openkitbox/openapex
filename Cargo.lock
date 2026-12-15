@@ -793,16 +793,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
-name = "combine"
-version = "4.6.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4975c25ba6a0c525b83d1595ce81a38c8fdfe494c9d54a16d4b5509c57f8dc22"
-dependencies = [
- "bytes",
- "memchr",
-]
-
-[[package]]
 name = "compact_str"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1612,9 +1602,9 @@ dependencies = [
 
 [[package]]
 name = "generator"
-version = "0.8.14"
+version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f4c75492d92a9ef4d26223a3d35070a9a652e5ad0c8bec7af0fdea63797c344"
+checksum = "aa83ebf2cebe8c974e052e120d354ccfd167556e0530602579f1ade5c2fae4b9"
 dependencies = [
  "libc",
  "log",
@@ -1973,9 +1963,9 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "httpdate"
-version = "1.0.3"
+version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
 name = "hybrid-array"
@@ -2624,32 +2614,31 @@ dependencies = [
 
 [[package]]
 name = "jni"
-version = "0.22.4"
+version = "0.22.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5efd9a482cf3a427f00d6b35f14332adc7902ce91efb778580e180ff90fa3498"
+checksum = "4248e6ad2d64f22d2571c2797765524dd5b54edb4fa77179bdee2130d85baf34"
 dependencies = [
+ "android_system_properties",
  "cfg-if",
- "combine",
  "jni-macros",
  "jni-sys",
  "log",
  "simd_cesu8",
  "thiserror",
- "walkdir",
- "windows-link 0.2.1",
+ "windows-link 0.100.0",
 ]
 
 [[package]]
 name = "jni-macros"
-version = "0.22.4"
+version = "0.22.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a00109accc170f0bdb141fed3e393c565b6f5e072365c3bd58f5b062591560a3"
+checksum = "672258ce91341391d5c8d2cea722d54890592df5f63c388d8316d01814fb38f9"
 dependencies = [
  "proc-macro2",
  "quote",
  "rustc_version",
  "simd_cesu8",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3487,7 +3476,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "opencode-api"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3515,7 +3504,7 @@ dependencies = [
 [[package]]
 name = "opencode-api-types"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "bytes",
  "indexmap 2.15.0",
@@ -3528,7 +3517,7 @@ dependencies = [
 [[package]]
 name = "opencode-drive"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "base64 0.23.1",
  "log",
@@ -3543,7 +3532,7 @@ dependencies = [
 [[package]]
 name = "opencode-latex"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "opencode-plugin-abi",
  "unicode-segmentation",
@@ -3553,7 +3542,7 @@ dependencies = [
 [[package]]
 name = "opencode-local"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "base64 0.23.1",
  "indexmap 2.15.0",
@@ -3572,7 +3561,7 @@ dependencies = [
 [[package]]
 name = "opencode-mermaid"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "indexmap 2.15.0",
  "opencode-plugin-abi",
@@ -3583,7 +3572,7 @@ dependencies = [
 [[package]]
 name = "opencode-plugin"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "libc",
  "log",
@@ -3603,7 +3592,7 @@ dependencies = [
 [[package]]
 name = "opencode-plugin-abi"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "opencode-api-types",
  "serde",
@@ -3613,7 +3602,7 @@ dependencies = [
 [[package]]
 name = "opencode-store"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "futures-util",
  "indexmap 2.15.0",
@@ -3629,7 +3618,7 @@ dependencies = [
 [[package]]
 name = "opencode-tui"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -3658,7 +3647,7 @@ dependencies = [
 [[package]]
 name = "opencode-tui-ui"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "base64 0.23.1",
  "indexmap 2.15.0",
@@ -3710,7 +3699,7 @@ dependencies = [
 [[package]]
 name = "opencode-util"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#b32ca1ef159d1ffa13402537c92ce4760b60a8c2"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#b391f0abe92890c1deefd05a36253bbc9021e881"
 dependencies = [
  "libc",
  "ring",
@@ -6647,9 +6636,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
  "tracing-attributes",
@@ -6702,9 +6691,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",
@@ -7113,9 +7102,9 @@ dependencies = [
 
 [[package]]
 name = "turso"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44d5ac10ce6a743bee08fcbe8158111ff9a1120c4058312fae5b13ebdf148b48"
+checksum = "b2264ef4c80a0001e580fca4abfff7f6aaf15d8aad4a061e46b0d2c596ddf692"
 dependencies = [
  "thiserror",
  "tracing",
@@ -7126,9 +7115,9 @@ dependencies = [
 
 [[package]]
 name = "turso_ast"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02b11ac87bfbbd809565bd29cf7bb88e9805ad5de6e475060b9612801f242dd6"
+checksum = "c373b67ce713aa7b55afb940f373af0679714d83da50141757003c436e624cc3"
 dependencies = [
  "bitflags 2.13.2",
  "miette",
@@ -7140,9 +7129,9 @@ dependencies = [
 
 [[package]]
 name = "turso_core"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "206017f9c60cb0ff88178905c4971f7e688384cc38887e106ad18119a7bb10a6"
+checksum = "1fd49cceaa4081e54b2b69279d73f745c1cc308aa65a04b499b01620182c7528"
 dependencies = [
  "aegis",
  "aes",
@@ -7177,6 +7166,7 @@ dependencies = [
  "libloading",
  "libm",
  "loom",
+ "memchr",
  "miette",
  "num-traits",
  "pack1",
@@ -7215,9 +7205,9 @@ dependencies = [
 
 [[package]]
 name = "turso_ext"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf0651e01d62bbb060ecea9b93c13092883c881ccf446396bdca27b6d4395751"
+checksum = "fbf64fbeac479fb8e157b49fbb1dccb549f04f771a862aa32bd3442239c67b51"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
@@ -7226,9 +7216,9 @@ dependencies = [
 
 [[package]]
 name = "turso_macros"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90dce9ece7185be04612ed147acbdb0aebce047e02c4948dcc23250641d7ce42"
+checksum = "46888d63d89f3c3fef5eee33088934e68f1547390b9fedce2e95b14b61ec6d2a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7237,9 +7227,9 @@ dependencies = [
 
 [[package]]
 name = "turso_parser"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57784d0765918dd96edbff0884047610b15f75b1a0e3220bc4db4421da6a9f84"
+checksum = "6f481617a88dabb3427fd17da41e0047bc5a458d6c83a4797936dfd2ab11a926"
 dependencies = [
  "memchr",
  "turso_ast",
@@ -7248,9 +7238,9 @@ dependencies = [
 
 [[package]]
 name = "turso_sdk_kit"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dcd4d05d83fb5b6e4eaa523c0eb6a6ce81ede4ab04f041b8bcf4c7fd9d8f2db"
+checksum = "5ec60bf602354e514ba6f7e1afe84ebd36ff07c05d5c14e7455be28924b3d6af"
 dependencies = [
  "bindgen 0.69.5",
  "env_logger",
@@ -7267,9 +7257,9 @@ dependencies = [
 
 [[package]]
 name = "turso_sdk_kit_macros"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4fe558bcf77738038382247578a7c4a611ede0f6875b4837370c9f96783db3b"
+checksum = "259c06f5b55e4a83710de58443b0adfb64063b39d01c14201b5afb61a02e2ae0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7278,9 +7268,9 @@ dependencies = [
 
 [[package]]
 name = "turso_sqlite"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e8bfc46b929fa60695c2a06c02baf50dc978ef122707776b2174f59d6ea04e1"
+checksum = "2054cd03669454d85b0ae35e8c643270605ec4298ead22c469ac73559a113aa3"
 dependencies = [
  "turso_core",
  "turso_parser",
@@ -7756,6 +7746,12 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-link"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
 name = "windows-link"

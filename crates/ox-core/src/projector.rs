@@ -415,6 +415,11 @@ async fn project_idle(
 }
 
 /// Accumulate cost/tokens. `time_updated` is set only when `Some`.
+///
+/// Estimated usage (`tokens.estimated == Some(true)`) is a local guess from
+/// the request size rather than a provider-reported charge, so it never moves
+/// the session's cost or token columns; only `time_updated` is still stamped
+/// when given.
 pub(crate) async fn apply_usage(
     tx: &Connection,
     session_id: &str,
@@ -422,6 +427,12 @@ pub(crate) async fn apply_usage(
     tokens: &TokenUsage,
     time_updated: Option<i64>,
 ) -> Result<()> {
+    if tokens.estimated == Some(true) {
+        return match time_updated {
+            Some(t) => touch(tx, session_id, t).await,
+            None => Ok(()),
+        };
+    }
     if let Some(t) = time_updated {
         tx.execute(
             "UPDATE session_v2 SET
@@ -994,4 +1005,105 @@ async fn project_fork(tx: &Connection, env: &EventEnvelope<SessionEventData>) ->
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use ox_db::Db;
+    use ox_schema::support::TokenCache;
+
+    #[tokio::test]
+    async fn estimated_usage_does_not_change_session_totals() {
+        let db = Db::open_in_memory().await.expect("in-memory database");
+        let conn = db.acquire().await.expect("connection pool");
+        conn.execute(
+            "INSERT INTO session_v2
+               (id, project_id, slug, directory, version, time_created, time_updated)
+             VALUES ('ses_usage', 'prj_usage', 'usage', '/tmp/usage', '0.0.0', 1, 1)",
+            (),
+        )
+        .await
+        .expect("insert session row");
+
+        let reported = TokenUsage {
+            input: 100,
+            output: 20,
+            reasoning: 5,
+            cache: TokenCache {
+                read: 80,
+                write: 10,
+            },
+            estimated: None,
+            reasoning_reported: Some(true),
+        };
+        apply_usage(&conn, "ses_usage", Finite::Float(0.5), &reported, Some(10))
+            .await
+            .expect("apply reported usage");
+
+        let estimated = TokenUsage {
+            input: 9_000,
+            output: 900,
+            reasoning: 90,
+            cache: TokenCache {
+                read: 800,
+                write: 100,
+            },
+            estimated: Some(true),
+            reasoning_reported: Some(false),
+        };
+        apply_usage(&conn, "ses_usage", Finite::Float(7.5), &estimated, Some(20))
+            .await
+            .expect("apply estimated usage");
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT cost, tokens_input, tokens_output, tokens_reasoning,
+                        tokens_cache_read, tokens_cache_write, time_updated
+                 FROM session_v2 WHERE id = ?1",
+            )
+            .await
+            .expect("prepare session select");
+        let row = ox_db::optional(&mut stmt, ["ses_usage"])
+            .await
+            .expect("query session row")
+            .expect("session row exists");
+
+        let cost: f64 = row.get(0).expect("cost column");
+        assert!(
+            (cost - 0.5).abs() < f64::EPSILON,
+            "estimated cost must not be added, got {cost}"
+        );
+        assert_eq!(
+            row.get::<i64>(1).expect("tokens_input column"),
+            100,
+            "estimated input must not be added to tokens_input"
+        );
+        assert_eq!(
+            row.get::<i64>(2).expect("tokens_output column"),
+            20,
+            "estimated output must not be added to tokens_output"
+        );
+        assert_eq!(
+            row.get::<i64>(3).expect("tokens_reasoning column"),
+            5,
+            "estimated reasoning must not be added to tokens_reasoning"
+        );
+        assert_eq!(
+            row.get::<i64>(4).expect("tokens_cache_read column"),
+            80,
+            "estimated cache read must not be added to tokens_cache_read"
+        );
+        assert_eq!(
+            row.get::<i64>(5).expect("tokens_cache_write column"),
+            10,
+            "estimated cache write must not be added to tokens_cache_write"
+        );
+        assert_eq!(
+            row.get::<i64>(6).expect("time_updated column"),
+            20,
+            "estimated usage must still stamp time_updated"
+        );
+    }
 }

@@ -24,6 +24,12 @@ base_url = "https://llm.example.invalid"
 api_key = "replace-me"
 protocol = "chat_completions"
 # Alternative: protocol = "messages" for an Anthropic Messages endpoint.
+# How a Messages endpoint reports input_tokens: "exclusive" (default; Anthropic
+# and DeepSeek official: input_tokens excludes cached tokens) or "inclusive"
+# (gateways that translate from another protocol put the total prompt there and
+# also report cache_read/cache_creation). Declared per endpoint; a native
+# Anthropic passthrough through the same provider stays exclusive.
+# messages_input_tokens = "inclusive"
 # Optional traffic limits. Both values must be positive integers.
 max_concurrent = 2
 stall_timeout_secs = 600
@@ -62,6 +68,9 @@ execute_threshold_percentage = 55.0
 fold_target_percentage = 28.0
 # Share of the usable window available to assembled history (0.05..=0.5).
 history_budget_percentage = 0.15
+# Global absolute fold threshold in tokens: effective threshold is
+# min(80% of the model window, this value), used only to decide when a fold starts.
+# fold_threshold_tokens = 200000
 # Scheduled memory maintenance is off in this copy-safe example.
 dreamer_enabled = false
 dreamer_interval_minutes = 15

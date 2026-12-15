@@ -1185,6 +1185,13 @@ pub struct MctxConfig {
     /// default 0.15, range 0.05–0.5.
     #[serde(default = "default_history_budget_percentage")]
     pub history_budget_percentage: f64,
+    /// Global absolute token threshold for starting a background fold from the
+    /// locally estimated request input. With a known window the effective
+    /// threshold is `min(80% of the window, this value)`; with an unknown
+    /// window it is this value, or no threshold when unset. It only decides
+    /// when a fold starts — it does not change admission or the pressure bands.
+    #[serde(default)]
+    pub fold_threshold_tokens: Option<u32>,
     /// **Deprecated, ignored** (kept only so an old `ox.toml` is warned about
     /// instead of silently misread): the bands now come from
     /// [`Self::execute_threshold_percentage`].
@@ -1289,6 +1296,16 @@ impl MctxConfig {
             );
             self.history_budget_percentage = default_history_budget_percentage();
         }
+        // Zero would make the local estimate reach the threshold on every
+        // step; treat it as unset so the 80% window share governs instead.
+        if self.fold_threshold_tokens == Some(0) {
+            tracing::warn!(
+                setting = "fold_threshold_tokens",
+                value = 0,
+                "invalid [magic_context] fold threshold (0 would fold on every step); ignoring it"
+            );
+            self.fold_threshold_tokens = None;
+        }
         // A deprecated key that was actually set is a real misconfiguration:
         // the operator believes they tuned the bands and nothing reads them.
         for (name, set) in [
@@ -1343,6 +1360,7 @@ impl From<&MctxConfig> for ox_context::budget::BudgetConfig {
             execute_threshold_percentage: config.execute_threshold_percentage,
             fold_target_percentage: config.fold_target_percentage,
             history_budget_percentage: config.history_budget_percentage,
+            fold_threshold_tokens: config.fold_threshold_tokens,
         }
     }
 }
@@ -1370,6 +1388,7 @@ impl Default for MctxConfig {
             execute_threshold_percentage: default_execute_threshold_percentage(),
             fold_target_percentage: default_fold_target_percentage(),
             history_budget_percentage: default_history_budget_percentage(),
+            fold_threshold_tokens: None,
             soft_threshold: default_soft_threshold(),
             hard_threshold: default_hard_threshold(),
             dreamer_enabled: default_enabled(),
@@ -1465,4 +1484,38 @@ pub enum EmbeddingProvider {
     /// split into `open-ai-compatible`.
     #[serde(rename = "openai-compatible")]
     OpenAiCompatible,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MctxConfig;
+
+    #[test]
+    fn fold_threshold_tokens_drops_zero_and_keeps_values() {
+        let zero = MctxConfig {
+            fold_threshold_tokens: Some(0),
+            ..MctxConfig::default()
+        }
+        .validated();
+        assert_eq!(
+            zero.fold_threshold_tokens, None,
+            "zero would fold on every step, so validation drops it"
+        );
+        assert_eq!(
+            MctxConfig::default().fold_threshold_tokens,
+            None,
+            "the default has no configured threshold"
+        );
+
+        let configured = MctxConfig {
+            fold_threshold_tokens: Some(200_000),
+            ..MctxConfig::default()
+        }
+        .validated();
+        assert_eq!(
+            configured.fold_threshold_tokens,
+            Some(200_000),
+            "a positive threshold is preserved"
+        );
+    }
 }

@@ -1581,9 +1581,10 @@ const RECENT_TOOL_OUTPUT_MAX_CHARS: usize = 1_250;
 /// Why a background fold was triggered. Recovery follows a failed blocking
 /// compaction: unlike pressure, it must land a checkpoint even when the usage
 /// gate reads low and no compaction row is running (the failed row is already
-/// settled by the time recovery spawns). Budget follows a local context-window
-/// overflow: like pressure it yields to a running compaction, but it must fold
-/// even when the provider's usage reading is low.
+/// settled by the time recovery spawns). Budget follows ox's own request-budget
+/// decision: a local context-window overflow or a local estimate that reached
+/// the absolute fold threshold. Like pressure it yields to a running
+/// compaction, but it must fold even when the provider's usage reading is low.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FoldTrigger {
     Pressure,
@@ -1669,6 +1670,35 @@ fn head_coverage_gate(
         return HeadCoverageGate::Skip;
     }
     HeadCoverageGate::Template
+}
+
+/// Where an over-budget cut sends the fold (plan T1): Pressure folds are
+/// opportunistic and skip, while Budget and Recovery fall back to the template
+/// summary.
+#[derive(Debug, PartialEq, Eq)]
+enum CutFallback {
+    /// Nothing to do for this trigger: skip without spending a completion.
+    Skip,
+    /// Summarize the template from `start`.
+    ///
+    /// A cut fallback starts after the head's coverage (`covered + 1`), not at
+    /// the old `checkpoint` or at `covered` itself: live requests read strictly
+    /// after the mctx floor (`covered`), so rows through `covered` are already
+    /// carried by m0. [`template_fold`] includes its `start` row (`read(start
+    /// - 1, ..)`), so `covered + 1` is the first row above the floor. Starting
+    /// at the old checkpoint would summarize covered rows again and duplicate
+    /// m0 once this checkpoint publishes. The headless `Template` path keeps
+    /// the real `checkpoint`, whose row is an existing checkpoint summary.
+    Template { start: i64 },
+}
+
+fn cut_declined_fallback(trigger: FoldTrigger, covered: i64) -> CutFallback {
+    match trigger {
+        FoldTrigger::Pressure => CutFallback::Skip,
+        FoldTrigger::Budget | FoldTrigger::Recovery => CutFallback::Template {
+            start: covered.saturating_add(1),
+        },
+    }
 }
 
 /// The newest transcript ordinal, or the negative sentinel of an empty
@@ -2008,6 +2038,7 @@ pub fn chunk_rows<'a>(
 
 /// One finished fold, for the outcome log (upstream `policy.ts` carries the
 /// same numbers).
+#[derive(Debug)]
 struct FoldStats {
     /// Where the checkpoint's summary came from (plan D11): the mctx baseline
     /// taken verbatim, the bounded digest of the published compartments at the
@@ -2267,7 +2298,9 @@ impl Drop for FoldGuard<'_> {
 ///    last checkpoint, so the checkpoint is a bounded digest of the published
 ///    compartments, the tail above the head rides `recent` verbatim, and no
 ///    completion runs. A head that has not advanced past the checkpoint is the
-///    skip arm, not a fold.
+///    skip arm, not a fold. A cut whose tail exceeds the recent budget
+///    declines: Pressure skips, while Budget and Recovery fall back to the
+///    template from the head's coverage.
 /// 2. **Head fast path**: the mctx baseline becomes the checkpoint verbatim and
 ///    the tail above its floor rides `recent` (plan D6).
 /// 3. **Template** ([`template_fold`]): the LLM summarization. It stays the
@@ -2360,16 +2393,43 @@ async fn run_background_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Opt
         if let Some(covered) = covered {
             match head_coverage_gate(trigger, covered, checkpoint, latest) {
                 HeadCoverageGate::Cut => {
-                    return cut_fold(
+                    match cut_fold(
                         ctx,
-                        model,
+                        &model,
                         covered,
                         checkpoint,
                         started_at,
                         &count_tokens,
                         ratio,
                     )
-                    .await;
+                    .await?
+                    {
+                        CutFoldOutcome::Published(stats) => return Ok(Some(stats)),
+                        CutFoldOutcome::Discarded => return Ok(None),
+                        CutFoldOutcome::Declined => match cut_declined_fallback(trigger, covered) {
+                            CutFallback::Skip => return Ok(None),
+                            CutFallback::Template { start } => {
+                                tracing::info!(
+                                    session = %ctx.session_id,
+                                    trigger = ?trigger,
+                                    covered,
+                                    checkpoint,
+                                    start,
+                                    "background fold cut declined; falling back to template"
+                                );
+                                return template_fold(
+                                    ctx,
+                                    &model,
+                                    budget,
+                                    latest,
+                                    start,
+                                    started_at,
+                                    &count_tokens,
+                                )
+                                .await;
+                            }
+                        },
+                    }
                 }
                 HeadCoverageGate::Skip => {
                     tracing::info!(
@@ -2558,6 +2618,21 @@ async fn select_checkpoint_source(
     }
 }
 
+/// What one cut fold did (plan T1): update the outcome log and let
+/// Budget/Recovery fall back when the cut declines.
+#[derive(Debug)]
+enum CutFoldOutcome {
+    /// The cut checkpoint landed.
+    Published(FoldStats),
+    /// The post-cut tail exceeds the recent budget, so the cut cannot carry
+    /// every row verbatim: Budget/Recovery may template-fold instead, while
+    /// Pressure skips.
+    Declined,
+    /// The publication guard refused the settled row (or a compaction owns
+    /// the session): the fold is discarded.
+    Discarded,
+}
+
 /// Land a cut checkpoint (plan T2): the head already covers
 /// `(checkpoint, covered]`, so the fold spends no completion at all.
 ///
@@ -2580,19 +2655,20 @@ async fn select_checkpoint_source(
 /// row would be in neither the digest nor `recent`) and when a row inside the
 /// carried tail was rewritten. Nothing below `covered` needs fingerprinting
 /// here: the digest is derived from compartments, not from those rows. A tail
-/// that does not fit the recent budget is a discard, not a lossy checkpoint.
+/// that does not fit the recent budget is a decline the caller may turn into a
+/// template fallback, not a lossy checkpoint.
 async fn cut_fold(
     ctx: &DrainCtx,
-    model: ModelRef,
+    model: &ModelRef,
     covered: i64,
     checkpoint: i64,
     started_at: std::time::Instant,
     count_tokens: &(impl Fn(&str) -> usize + Send + Sync),
     ratio: f64,
-) -> Result<Option<FoldStats>> {
+) -> Result<CutFoldOutcome> {
     // Size the tail before reading it. A cut cannot shrink the context — the
     // mctx head already cuts at its own floor — so a tail `recent` cannot carry
-    // is a discard either way; without this guard the discard costs a full tail
+    // is a decline either way; without this guard the decline costs a full tail
     // read (plus the digest) on every step boundary that would refuse it. The
     // aggregate answers from one row, and the info line below still covers the
     // case where the bound was optimistic.
@@ -2603,9 +2679,9 @@ async fn cut_fold(
             session = %ctx.session_id,
             bytes = tail_bytes,
             limit = RECENT_KEEP_TOKENS,
-            "background fold skipped: post-cut tail exceeds the recent budget"
+            "background fold cut declined: post-cut tail exceeds the recent budget"
         );
-        return Ok(None);
+        return Ok(CutFoldOutcome::Declined);
     }
     let compartments = crate::mctx::compartments::load(&ctx.db, &ctx.session_id).await?;
     let summary = crate::mctx::cut::digest(&compartments, covered, CUT_DIGEST_TOKENS, count_tokens);
@@ -2617,8 +2693,8 @@ async fn cut_fold(
     // `covered`.
     let (window, tail) = CheckpointWindow::read_to_end(&ctx.db, &ctx.session_id, covered).await?;
     let Some(recent) = head_recent(&tail, count_tokens) else {
-        tracing::info!(session = %ctx.session_id, "background fold discarded: unseen tail exceeds recent budget");
-        return Ok(None);
+        tracing::info!(session = %ctx.session_id, "background fold cut declined: unseen tail exceeds recent budget");
+        return Ok(CutFoldOutcome::Declined);
     };
     drop(tail);
     let stats = FoldStats {
@@ -2628,7 +2704,7 @@ async fn cut_fold(
     };
     let settled = settle_quiet_summary(
         ctx,
-        model,
+        model.clone(),
         summary,
         recent,
         &window,
@@ -2638,7 +2714,11 @@ async fn cut_fold(
         None,
     )
     .await?;
-    Ok(settled.then_some(stats))
+    Ok(if settled {
+        CutFoldOutcome::Published(stats)
+    } else {
+        CutFoldOutcome::Discarded
+    })
 }
 
 /// The fold's template path (plan D6 item 4): summarize the snapshot from the
@@ -2647,30 +2727,36 @@ async fn cut_fold(
 /// failed or insufficient historian patch, a mid-fold budget bust.
 ///
 /// The input is incremental: the read starts at the newest completed
-/// checkpoint row (`checkpoint - 1`, so the row itself is included) and stops
-/// at the snapshot. That row renders as the `<conversation-checkpoint>` user
+/// checkpoint row (`start - 1`, so the row itself is included) and stops at
+/// the snapshot. That row renders as the `<conversation-checkpoint>` user
 /// message — the previous summary plus its verbatim tail — exactly the
 /// transcript the *next* step would send, and exactly upstream's `[S1 + tail]`
 /// shape (its `previous` argument is the same thing). Loading from the
 /// beginning of the session instead re-summarized content that was already
 /// folded: one hidden completion per re-covered segment, and a checkpoint that
 /// published every segment's summary for ever (see [`segment_details`]).
+///
+/// `start` is the real checkpoint on the headless path; an over-budget cut
+/// passes the first row after the head's coverage (`covered + 1`) instead so
+/// rows already represented by m0 are not summarized twice (the carry-forward
+/// baseline still reads the real previous checkpoint through
+/// [`previous_summary`]).
 async fn template_fold(
     ctx: &DrainCtx,
     model: &ModelRef,
     budget: Budget,
     snapshot: i64,
-    checkpoint: i64,
+    start: i64,
     started_at: std::time::Instant,
     count_tokens: &(impl Fn(&str) -> usize + Send + Sync),
 ) -> Result<Option<FoldStats>> {
-    // `checkpoint - 1` keeps the previous checkpoint row itself in the input
-    // (`checkpoint` is the negative sentinel when the session has none, and
-    // the subtraction stays exact for any real ordinal); `snapshot` ends it,
-    // because D4 says the summary describes only rows that existed now — rows
-    // that land while it streams are carried verbatim in `recent` (I5).
+    // `start - 1` keeps the start row itself in the input (`start` is the
+    // negative sentinel when the session has none, and the subtraction stays
+    // exact for any real ordinal); `snapshot` ends it, because D4 says the
+    // summary describes only rows that existed now — rows that land while it
+    // streams are carried verbatim in `recent` (I5).
     let (summarized, rows) =
-        CheckpointWindow::read(&ctx.db, &ctx.session_id, checkpoint - 1, snapshot).await?;
+        CheckpointWindow::read(&ctx.db, &ctx.session_id, start - 1, snapshot).await?;
     let run = summarize_hierarchical(ctx, model, &rows, count_tokens).await;
     drop(rows);
     let summary = match run {
@@ -2700,7 +2786,7 @@ async fn template_fold(
     let window = summarized.followed_by(carried);
     let stats = FoldStats {
         source: FoldSource::Template,
-        rows_before: snapshot.saturating_sub(checkpoint),
+        rows_before: snapshot.saturating_sub(start),
         duration_ms: started_at.elapsed().as_millis(),
     };
     let settled = settle_quiet_summary(
@@ -3554,6 +3640,25 @@ mod tests {
             head_coverage_gate(FoldTrigger::Budget, 3, 5, 5),
             HeadCoverageGate::Skip,
             "no rows past the checkpoint means nothing to template-fold"
+        );
+    }
+
+    #[test]
+    fn over_budget_cut_skips_pressure_and_templates_budget_and_recovery_from_coverage() {
+        assert_eq!(
+            cut_declined_fallback(FoldTrigger::Pressure, 8),
+            CutFallback::Skip,
+            "a pressure fold stays opportunistic when the post-cut tail exceeds the recent budget"
+        );
+        assert_eq!(
+            cut_declined_fallback(FoldTrigger::Budget, 8),
+            CutFallback::Template { start: 9 },
+            "budget overflow templates after the head's coverage, not the old checkpoint"
+        );
+        assert_eq!(
+            cut_declined_fallback(FoldTrigger::Recovery, 8),
+            CutFallback::Template { start: 9 },
+            "recovery templates after the head's coverage, not the old checkpoint"
         );
     }
 

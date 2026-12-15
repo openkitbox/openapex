@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use super::replay::MessagesOrigin;
 use super::stream::{ANTHROPIC_VERSION, MessagesDecoder};
-use super::wire::{MessagesPolicy, build_request};
+use super::wire::{MessagesInputTokens, MessagesPolicy, build_request};
 use crate::chat_completions::chat::{Chat, ChatFuture};
 use crate::chat_completions::wire::ChatRequest;
 use crate::error::ChatError;
@@ -51,6 +51,8 @@ pub struct MessagesClient {
     base_url: String,
     api_key: Option<String>,
     policy: MessagesPolicy,
+    /// How this endpoint's Messages usage reports `input_tokens`.
+    input_tokens: MessagesInputTokens,
 }
 
 impl MessagesClient {
@@ -59,6 +61,7 @@ impl MessagesClient {
         base_url: impl Into<String>,
         api_key: Option<String>,
         policy: MessagesPolicy,
+        input_tokens: MessagesInputTokens,
         stall_timeout: Option<Duration>,
     ) -> Result<Self, ChatError> {
         Ok(Self {
@@ -66,6 +69,7 @@ impl MessagesClient {
             base_url: base_url.into(),
             api_key: api_key.filter(|key| !key.is_empty()),
             policy,
+            input_tokens,
         })
     }
 
@@ -81,7 +85,7 @@ impl MessagesClient {
         self.stream_chat_with(
             request,
             MessagesOrigin::new("", &url),
-            MessagesDecoder::new(),
+            MessagesDecoder::new().with_input_tokens(self.input_tokens),
         )
         .await
     }
@@ -141,7 +145,8 @@ impl Chat for MessagesClient {
                     request.model.as_str(),
                 ),
                 None => MessagesDecoder::new(),
-            };
+            }
+            .with_input_tokens(self.input_tokens);
             let origin = MessagesOrigin::new(provider.unwrap_or_default(), &url);
             self.stream_chat_with(request, origin, decoder)
                 .await

@@ -18,6 +18,8 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::Context as _;
 use ox_core::text;
@@ -90,45 +92,101 @@ pub(crate) fn bound_tool_output(text: &str) -> Cow<'_, str> {
     })
 }
 
-/// Mark a session's Relief view active before its first overflowing retry.
-/// Idempotent: an already active projection is never reset here.
-pub(crate) async fn activate_relief(db: &Db, session_id: &str) -> anyhow::Result<()> {
-    let key = relief_key(session_id);
-    let value = serde_json::to_string(&ReliefState::default())?;
-    let now = now_millis();
-    let conn = db
-        .acquire()
-        .await
-        .context("acquire db for relief activation")?;
-    conn.execute(
-        "INSERT OR IGNORE INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)",
-        (key.as_str(), value.as_str(), now),
-    )
-    .await
-    .context("persist relief activation")?;
-    Ok(())
+const RELIEF_UNKNOWN: u8 = 0;
+const RELIEF_INACTIVE: u8 = 1;
+const RELIEF_ACTIVE: u8 = 2;
+
+/// Per-session cache of whether the durable Relief activation row exists.
+///
+/// The DB stays authoritative: a fresh handle starts unknown and reads the row
+/// once on first use, so a restart or an evicted session recovers the persisted
+/// state. A read only transitions out of the unknown state with a
+/// compare-exchange, so it cannot overwrite a concurrent [`Self::activate`].
+#[derive(Debug)]
+pub(crate) struct ReliefActive {
+    state: Arc<AtomicU8>,
 }
 
-/// Whether this session has ever overflowed into Relief.
-pub(crate) async fn relief_active(db: &Db, session_id: &str) -> anyhow::Result<bool> {
-    let key = relief_key(session_id);
-    let conn = db
-        .acquire()
+impl ReliefActive {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(RELIEF_UNKNOWN)),
+        }
+    }
+
+    /// Whether this session has ever overflowed into Relief.
+    pub(crate) async fn is_active(&self, db: &Db, session_id: &str) -> anyhow::Result<bool> {
+        match self.state.load(Ordering::Acquire) {
+            RELIEF_ACTIVE => return Ok(true),
+            RELIEF_INACTIVE => return Ok(false),
+            _ => {}
+        }
+        let observed = if Self::read_active(db, session_id).await? {
+            RELIEF_ACTIVE
+        } else {
+            RELIEF_INACTIVE
+        };
+        let _ = self.state.compare_exchange(
+            RELIEF_UNKNOWN,
+            observed,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        Ok(self.state.load(Ordering::Acquire) == RELIEF_ACTIVE)
+    }
+
+    /// Mark a session's Relief view active before its first overflowing retry.
+    /// Idempotent: an already active projection is never reset here.
+    pub(crate) async fn activate(&self, db: &Db, session_id: &str) -> anyhow::Result<()> {
+        Self::write_active(db, session_id).await?;
+        self.state.store(RELIEF_ACTIVE, Ordering::Release);
+        Ok(())
+    }
+
+    async fn read_active(db: &Db, session_id: &str) -> anyhow::Result<bool> {
+        let key = relief_key(session_id);
+        let conn = db
+            .acquire()
+            .await
+            .context("acquire db for relief activation check")?;
+        let mut stmt = conn
+            .prepare("SELECT 1 FROM kv WHERE key = ?1 LIMIT 1")
+            .await
+            .context("prepare relief activation check")?;
+        let mut rows = stmt
+            .query([key.as_str()])
+            .await
+            .context("query relief activation")?;
+        Ok(rows
+            .next()
+            .await
+            .context("read relief activation row")?
+            .is_some())
+    }
+
+    async fn write_active(db: &Db, session_id: &str) -> anyhow::Result<()> {
+        let key = relief_key(session_id);
+        let value = serde_json::to_string(&ReliefState::default())?;
+        let now = now_millis();
+        let conn = db
+            .acquire()
+            .await
+            .context("acquire db for relief activation")?;
+        conn.execute(
+            "INSERT OR IGNORE INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)",
+            (key.as_str(), value.as_str(), now),
+        )
         .await
-        .context("acquire db for relief activation check")?;
-    let mut stmt = conn
-        .prepare("SELECT 1 FROM kv WHERE key = ?1 LIMIT 1")
-        .await
-        .context("prepare relief activation check")?;
-    let mut rows = stmt
-        .query([key.as_str()])
-        .await
-        .context("query relief activation")?;
-    Ok(rows
-        .next()
-        .await
-        .context("read relief activation row")?
-        .is_some())
+        .context("persist relief activation")?;
+        Ok(())
+    }
+}
+
+/// Test-only fixture hook for cross-module tests that need a session marked
+/// Relief-active without a live session handle.
+#[cfg(test)]
+pub(crate) async fn activate_relief(db: &Db, session_id: &str) -> anyhow::Result<()> {
+    ReliefActive::new().activate(db, session_id).await
 }
 
 /// Apply the persisted Relief projection for a live request. A session that
@@ -517,6 +575,46 @@ mod tests {
             serde_json::to_vec(&stale_preview).expect("serialize stale preview"),
             serde_json::to_vec(&stale_live).expect("serialize stale live"),
             "preview and commit must produce the same stale-state rebuild"
+        );
+    }
+
+    #[tokio::test]
+    async fn relief_state_reads_from_db_and_shares_activation() {
+        let db = Db::open_in_memory().await.expect("in-memory database");
+        let session = "session-relief-cache";
+        let current = ReliefActive::new();
+        assert!(
+            !current
+                .is_active(&db, session)
+                .await
+                .expect("initial relief check"),
+            "a session without a persisted row must start inactive"
+        );
+        assert!(
+            !ReliefActive::new()
+                .is_active(&db, session)
+                .await
+                .expect("fresh handle relief check"),
+            "a fresh handle must read the persisted inactive state"
+        );
+
+        current
+            .activate(&db, session)
+            .await
+            .expect("activate relief");
+        assert!(
+            current
+                .is_active(&db, session)
+                .await
+                .expect("current check"),
+            "activation must mark the current handle active"
+        );
+        assert!(
+            ReliefActive::new()
+                .is_active(&db, session)
+                .await
+                .expect("new handle check"),
+            "a new handle must recover the persisted active state from the DB"
         );
     }
 }

@@ -261,7 +261,7 @@ pub(super) async fn build_request(
         apply_final_step(&mut request);
         layers.final_step = MAX_STEPS_PROMPT.len();
     }
-    let _bill =
+    let bill =
         super::super::request_budget::apply(ctx, &mut request, &params.model.provider_id, layers)?;
     // Step-boundary fold trigger (plan D2): the tail is already decoded in
     // memory, so the usage criterion costs no query — the newest assistant
@@ -282,6 +282,19 @@ pub(super) async fn build_request(
         .and_then(|tokens| budget.usage_percentage(tokens));
     if super::super::compression::fold_due(&budget, usage_pct) {
         super::super::compaction::spawn_background_fold(ctx);
+    } else if super::super::compression::local_fold_due(&budget, bill.estimated_input) {
+        // The provider usage reading is missing, stale or below the soft band,
+        // but the local request estimate reached the absolute fold threshold.
+        // `FoldTrigger::Budget` covers both admission-overflow requests and
+        // this local threshold; unlike pressure it may fall back to a template
+        // summary when the head lags the local tail. `session.generate` shares
+        // the measurement but is read-only (no checkpoint writes), so it
+        // deliberately does not gate here, and the turn-end pressure fold
+        // keeps its own semantics.
+        super::super::compaction::spawn_background_fold_for(
+            ctx,
+            super::super::compaction::FoldTrigger::Budget,
+        );
     }
     Ok((request, layout))
 }

@@ -53,6 +53,7 @@ use super::ToolRegistry;
 use super::compaction;
 use super::empty_input::{EmptyInputGuard, EmptyInputVerdict};
 use super::loop_guard::{LoopGuard, Verdict};
+use super::output_budget::ReliefActive;
 use super::output_budget::ToolView;
 use super::resolve_selection;
 use super::step::usage::CacheLedger;
@@ -156,6 +157,9 @@ pub(crate) struct DrainCtx {
     /// waits on it instead of failing closed while the checkpoint it needs is
     /// still being written.
     pub fold_done: Arc<tokio::sync::Notify>,
+    /// Per-session Relief activation cache, shared with the session handle so
+    /// every turn and overflow in this session uses one state.
+    pub relief: Arc<ReliefActive>,
     pub(super) tasks: super::tasks::Tasks,
     /// The session directory's snapshot store, resolved once per busy
     /// period (`None` outside a git worktree). Steps capture against it and
@@ -544,8 +548,7 @@ async fn run_turn(
     let model =
         super::model_roles::turn_model(&local.model_catalog, requested, session_model.clone());
     let mut fold_outcome: Option<compaction::BudgetFold> = None;
-    let mut tool_view = if super::output_budget::relief_active(&local.db, &local.session_id).await?
-    {
+    let mut tool_view = if local.relief.is_active(&local.db, &local.session_id).await? {
         ToolView::Relief
     } else {
         ToolView::Full
@@ -675,7 +678,7 @@ async fn run_turn(
             super::step::StepOutcome::Overflow { mut error } => {
                 match overflow_recovery(fold_outcome) {
                     OverflowRecovery::FoldAndRetry => {
-                        super::output_budget::activate_relief(&ctx.db, &ctx.session_id).await?;
+                        ctx.relief.activate(&ctx.db, &ctx.session_id).await?;
                         tool_view = ToolView::Relief;
                         // Quiet: no compaction events reach the client. A fold
                         // already in flight is waited out — its checkpoint is

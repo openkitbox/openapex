@@ -53,6 +53,29 @@ pub enum MessagesDialect {
     DeepSeek,
 }
 
+/// How one Messages endpoint reports `input_tokens` in its usage.
+///
+/// A single response cannot reliably distinguish the two contracts, so the
+/// endpoint declares it in configuration. This is an endpoint-level
+/// declaration: it is never inferred from the provider or model name.
+///
+/// Known boundary: one endpoint carries one declaration. A cross-protocol
+/// translation gateway (for example an OpenAI Chat upstream presented as
+/// Anthropic Messages) reports inclusive totals, while a native Anthropic
+/// passthrough forwards the upstream frames verbatim and stays exclusive; an
+/// endpoint serving both needs separate provider aliases.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagesInputTokens {
+    /// `input_tokens` excludes cache reads and cache creations (the official
+    /// Anthropic/DeepSeek contract).
+    #[default]
+    Exclusive,
+    /// `input_tokens` is the total prompt, already including the cache read
+    /// and cache creation classes.
+    Inclusive,
+}
+
 /// How one Messages endpoint wants its requests spelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessagesPolicy {

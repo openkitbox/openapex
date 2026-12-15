@@ -126,6 +126,7 @@ mod tests {
             execute_threshold_percentage: f64::NAN,
             fold_target_percentage: f64::INFINITY,
             history_budget_percentage: f64::NEG_INFINITY,
+            fold_threshold_tokens: None,
         };
         assert_eq!(
             Budget::derive(config, Some(100_000), None),
@@ -139,10 +140,44 @@ mod tests {
             execute_threshold_percentage: -1.0,
             fold_target_percentage: 100.0,
             history_budget_percentage: 1.0,
+            fold_threshold_tokens: None,
         };
         let budget = Budget::derive(config, Some(100_000), None);
         assert_eq!(budget.soft_pct, 18.0);
         assert_eq!(budget.history, 10_000);
         assert_eq!(budget.target, Some(13_000));
+    }
+
+    #[test]
+    fn fold_threshold_follows_window_and_config() {
+        let configured = |tokens: Option<u32>| BudgetConfig {
+            fold_threshold_tokens: tokens,
+            ..BudgetConfig::default()
+        };
+        assert_eq!(
+            Budget::derive(BudgetConfig::default(), Some(320_000), None).fold_threshold,
+            Some(256_000),
+            "an unset threshold uses 80% of the 320k window"
+        );
+        assert_eq!(
+            Budget::derive(configured(Some(100_000)), Some(320_000), None).fold_threshold,
+            Some(100_000),
+            "a configured ceiling below 80% wins"
+        );
+        assert_eq!(
+            Budget::derive(configured(Some(300_000)), Some(320_000), None).fold_threshold,
+            Some(256_000),
+            "a configured ceiling above 80% is capped by the window share"
+        );
+        assert_eq!(
+            Budget::derive(configured(Some(100_000)), None, None).fold_threshold,
+            Some(100_000),
+            "an unknown window has no 80% share, so the configured value stands"
+        );
+        assert_eq!(
+            Budget::derive(BudgetConfig::default(), None, None).fold_threshold,
+            None,
+            "an unknown window with no configured value has no threshold"
+        );
     }
 }

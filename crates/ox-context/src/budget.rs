@@ -46,6 +46,13 @@ const HARD_FLOOR_PCT: f64 = 85.0;
 /// the event first and immediately arms another one at the next step boundary.
 const TARGET_MARGIN_PCT: f64 = 5.0;
 
+/// Share of the model window at which the locally estimated request input
+/// starts a background fold even without a provider usage report. At 80% of
+/// the window the guarded estimate (`estimated_input × 1.15`) is about 92%,
+/// still inside the 99% admission ceiling: the fold starts while the request
+/// can still be admitted and has room to land before an overflow.
+pub const FOLD_THRESHOLD_PCT: f64 = 80.0;
+
 /// Bounds of the fold trigger, in percent of the model window.
 pub const MIN_EXECUTE_PCT: f64 = 20.0;
 pub const MAX_EXECUTE_PCT: f64 = 90.0;
@@ -75,7 +82,7 @@ pub fn default_history_budget_percentage() -> f64 {
     0.15
 }
 
-/// The three numeric settings used by the budget arithmetic.
+/// The four numeric settings used by the budget arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BudgetConfig {
     /// Context usage at which folding is due, in percent of the model window.
@@ -84,6 +91,9 @@ pub struct BudgetConfig {
     pub fold_target_percentage: f64,
     /// History share of the usable window, as a fraction rather than percent.
     pub history_budget_percentage: f64,
+    /// Absolute token ceiling on the local fold threshold, or `None` to use
+    /// [`FOLD_THRESHOLD_PCT`] of the model window only.
+    pub fold_threshold_tokens: Option<u32>,
 }
 
 impl Default for BudgetConfig {
@@ -92,6 +102,7 @@ impl Default for BudgetConfig {
             execute_threshold_percentage: default_execute_threshold_percentage(),
             fold_target_percentage: default_fold_target_percentage(),
             history_budget_percentage: default_history_budget_percentage(),
+            fold_threshold_tokens: None,
         }
     }
 }
@@ -149,6 +160,12 @@ pub struct Budget {
     /// reading ([`Self::usage_percentage`]) so the percentage measures the
     /// conversation's share of what the conversation can actually use.
     baseline: u32,
+    /// Absolute token threshold on the locally estimated request input at
+    /// which a background fold starts even when the provider reported no
+    /// usage: `min(round(window × FOLD_THRESHOLD_PCT), configured)` for a
+    /// known window, the configured value (or `None`) when the window is
+    /// unknown — without a window there is no 80% share to compare.
+    pub fold_threshold: Option<u64>,
 }
 
 impl Budget {
@@ -205,6 +222,7 @@ impl Budget {
             HISTORIAN_CHUNK_MIN,
             HISTORIAN_CHUNK_MAX,
         );
+        let configured_fold_threshold = config.fold_threshold_tokens.map(u64::from);
         let Some(window) = window else {
             return Self {
                 window: None,
@@ -219,9 +237,16 @@ impl Budget {
                 target: None,
                 usable: 0,
                 baseline: 0,
+                fold_threshold: configured_fold_threshold,
             };
         };
         let usable = usable_tokens(window, execute);
+        let window_fold_threshold = (f64::from(window) * FOLD_THRESHOLD_PCT / 100.0).round() as u64;
+        let fold_threshold = Some(
+            configured_fold_threshold.map_or(window_fold_threshold, |configured| {
+                configured.min(window_fold_threshold)
+            }),
+        );
         Self {
             window: Some(window),
             // Upstream derives both bands from the execute threshold, never
@@ -249,6 +274,7 @@ impl Budget {
             )),
             usable,
             baseline: 0,
+            fold_threshold,
         }
     }
 

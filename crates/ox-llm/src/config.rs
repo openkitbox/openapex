@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::credentials::Credentials;
 use crate::messages::wire::MessagesDialect;
+use crate::messages::wire::MessagesInputTokens;
 use crate::responses::options::ResponsesOptions;
 
 /// Environment variable overrides.
@@ -386,9 +387,10 @@ impl Routes {
 ///
 /// The raw provider and model tables are kept alongside the typed structs only
 /// during deserialization: `[providers.<id>] responses_options`,
-/// `[models.<id>] candidates[].responses_options` and `messages_dialect` need
-/// to be captured without adding fields to `ProviderConfig`/`CandidateConfig`
-/// (those types are constructed by other crates).
+/// `[models.<id>] candidates[].responses_options`, `messages_dialect` and
+/// `messages_input_tokens` need to be captured without adding fields to
+/// `ProviderConfig`/`CandidateConfig` (those types are constructed by other
+/// crates).
 #[derive(Deserialize)]
 struct RawLlmConfig {
     #[serde(default)]
@@ -438,6 +440,12 @@ pub struct LlmConfig {
     /// Explicit Messages dialects by endpoint name. Builtins add their
     /// compatibility dialect during [`Self::apply_credentials`].
     pub messages_dialects: BTreeMap<String, MessagesDialect>,
+    /// Explicit Messages input-token contracts by endpoint name. Unstated
+    /// endpoints use [`MessagesInputTokens::Exclusive`]. This is an
+    /// endpoint-level declaration: a translation gateway reports inclusive
+    /// totals while a native passthrough stays exclusive, and it is never
+    /// inferred from the provider or model name.
+    pub messages_input_tokens: BTreeMap<String, MessagesInputTokens>,
     /// Optional privacy decorator. Never read from `ox.toml`: the composition
     /// root attaches it after loading so this crate stays config-agnostic.
     pub privacy: Option<std::sync::Arc<crate::privacy::PrivacyLayer>>,
@@ -463,6 +471,11 @@ impl<'de> Deserialize<'de> for LlmConfig {
                 let parsed =
                     MessagesDialect::deserialize(dialect).map_err(serde::de::Error::custom)?;
                 config.messages_dialects.insert(name.clone(), parsed);
+            }
+            if let Some(input_tokens) = table.get("messages_input_tokens") {
+                let parsed = MessagesInputTokens::deserialize(input_tokens)
+                    .map_err(serde::de::Error::custom)?;
+                config.messages_input_tokens.insert(name.clone(), parsed);
             }
             let provider: ProviderConfig =
                 serde_json::from_value(table).map_err(serde::de::Error::custom)?;
@@ -548,6 +561,16 @@ impl LlmConfig {
     #[must_use]
     pub fn messages_dialect_for(&self, name: &str) -> MessagesDialect {
         self.messages_dialects
+            .get(name)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The Messages input-token contract an endpoint declared, or the
+    /// official exclusive default.
+    #[must_use]
+    pub fn messages_input_tokens_for(&self, name: &str) -> MessagesInputTokens {
+        self.messages_input_tokens
             .get(name)
             .copied()
             .unwrap_or_default()
@@ -652,5 +675,44 @@ impl LlmConfig {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn messages_input_tokens_parsed_and_defaults_to_exclusive() {
+        let config: LlmConfig = serde_json::from_value(json!({
+            "providers": {
+                "gateway": {
+                    "base_url": "https://example.com",
+                    "protocol": "messages",
+                    "messages_input_tokens": "inclusive"
+                },
+                "native": {
+                    "base_url": "https://example.com",
+                    "protocol": "messages"
+                }
+            }
+        }))
+        .expect("valid LlmConfig");
+        assert_eq!(
+            config.messages_input_tokens_for("gateway"),
+            MessagesInputTokens::Inclusive,
+            "explicit inclusive must be parsed from [providers.<name>]"
+        );
+        assert_eq!(
+            config.messages_input_tokens_for("native"),
+            MessagesInputTokens::Exclusive,
+            "undeclared endpoint must default to exclusive"
+        );
+        assert_eq!(
+            config.messages_input_tokens_for("missing"),
+            MessagesInputTokens::Exclusive,
+            "unknown endpoint must default to exclusive"
+        );
     }
 }

@@ -21,7 +21,7 @@ use super::client::ChatCompletionsClient;
 use super::limit::LimitedChat;
 use super::wire::ChatRequest;
 use crate::messages::client::MessagesClient;
-use crate::messages::wire::{MessagesDialect, MessagesPolicy};
+use crate::messages::wire::{MessagesDialect, MessagesInputTokens, MessagesPolicy};
 use crate::privacy::PrivacyLayer;
 use crate::responses::client::ResponsesClient;
 use crate::responses::options::{ResponsesOptions, merge_options};
@@ -59,7 +59,13 @@ impl EndpointRouter {
                 name.clone(),
                 with_privacy(
                     gated(
-                        client_for(provider, config.messages_dialect_for(name), name, options)?,
+                        client_for(
+                            provider,
+                            config.messages_dialect_for(name),
+                            config.messages_input_tokens_for(name),
+                            name,
+                            options,
+                        )?,
                         &provider.limits,
                         name,
                     ),
@@ -77,6 +83,7 @@ impl EndpointRouter {
                         client_for(
                             &resolved.config,
                             config.messages_dialect_for(name),
+                            config.messages_input_tokens_for(name),
                             name,
                             options,
                         )?,
@@ -245,10 +252,12 @@ impl Chat for EndpointRouter {
 /// cannot disagree with the path ox appends to its base URL: chat completions
 /// and Messages each own their request builder, decoder and URL.
 ///
-/// A Messages endpoint uses the dialect its configuration declares. Builtins
-/// install their compatibility dialect during credential resolution; an
-/// operator-named endpoint gets the portable Anthropic form unless it declares
-/// `messages_dialect` explicitly. No provider name is matched here.
+/// A Messages endpoint uses the dialect and input-token contract its
+/// configuration declares. Builtins install their compatibility dialect during
+/// credential resolution; an operator-named endpoint gets the portable
+/// Anthropic form and exclusive input tokens unless it declares
+/// `messages_dialect` or `messages_input_tokens` explicitly. No provider name
+/// is matched here.
 fn config_for<'a>(config: &'a LlmConfig, name: &str) -> Option<&'a ProviderConfig> {
     if let Some(provider) = config.providers.get(name) {
         return Some(provider);
@@ -266,6 +275,7 @@ fn with_privacy(chat: Arc<dyn Chat>, privacy: Option<&Arc<PrivacyLayer>>) -> Arc
 fn client_for(
     provider: &ProviderConfig,
     dialect: MessagesDialect,
+    input_tokens: MessagesInputTokens,
     provider_id: &str,
     options: Option<&ResponsesOptions>,
 ) -> Result<Arc<dyn Chat>, ChatError> {
@@ -280,6 +290,7 @@ fn client_for(
             provider.base_url.clone(),
             provider.api_key.clone(),
             MessagesPolicy::for_dialect(dialect),
+            input_tokens,
             stall,
         )?),
         Protocol::Responses => Arc::new(ResponsesClient::with_options(

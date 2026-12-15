@@ -17,6 +17,29 @@ pub(crate) fn fold_due(budget: &Budget, usage_pct: Option<f64>) -> bool {
     usage_pct.is_some_and(|pct| pct >= budget.soft_pct)
 }
 
+/// Whether the locally estimated request input has reached the absolute fold
+/// threshold (`Budget::fold_threshold`).
+///
+/// This is ox's own request-budget judgement: it fires when the provider has
+/// not reported usage (or reports a stale reading) and the local estimate of
+/// the wire request reached the threshold, so a fold starts without waiting
+/// for provider usage. The threshold compares the raw window share of
+/// `local_input_tokens` (system, tools and history included), not the
+/// baseline-adjusted usage percentage; the window behind it is already capped
+/// by `context_caps`, matching the window admission uses.
+///
+/// `FoldTrigger::Budget` covers both requests rejected by admission overflow
+/// and requests whose local estimate reached this absolute threshold: both are
+/// ox's own request-budget decision. A provider usage reading over the soft
+/// band still takes the `Pressure` path, so normal folding cadence is
+/// unchanged.
+#[must_use]
+pub(crate) fn local_fold_due(budget: &Budget, local_input_tokens: u64) -> bool {
+    budget
+        .fold_threshold
+        .is_some_and(|threshold| local_input_tokens >= threshold)
+}
+
 /// The user-facing description of a failed hidden compression.
 ///
 /// `source` names the path that failed (`historian`, `fold`, …) and `error` is
@@ -53,6 +76,35 @@ mod tests {
             "just below the band, folding is not due"
         );
         assert!(!fold_due(&budget, None), "unknown usage is not due");
+    }
+
+    #[test]
+    fn local_fold_due_compares_input_against_threshold() {
+        let budget = budget();
+        let threshold = budget
+            .fold_threshold
+            .expect("a known 200k window derives a fold threshold");
+        assert!(
+            local_fold_due(&budget, threshold),
+            "at the threshold, folding is due"
+        );
+        assert!(
+            local_fold_due(&budget, threshold + 1),
+            "over the threshold, folding is due"
+        );
+        assert!(
+            !local_fold_due(&budget, threshold - 1),
+            "just below the threshold, folding is not due"
+        );
+        let no_threshold = Budget::derive(BudgetConfig::default(), None, None);
+        assert_eq!(
+            no_threshold.fold_threshold, None,
+            "an unknown window with no configured value has no threshold"
+        );
+        assert!(
+            !local_fold_due(&no_threshold, u64::MAX),
+            "no threshold never fires"
+        );
     }
 
     #[test]
