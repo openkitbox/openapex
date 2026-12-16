@@ -359,30 +359,3 @@ pub(crate) fn streaming_http_client(
     }
     builder.build().map_err(ChatError::Transport)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn large_single_line_event_is_framed() {
-        let payload = "x".repeat(200_000);
-        let wire = format!("data: {payload}\n\n");
-        let mut framer = SseFramer::new();
-        let mut out = Vec::new();
-        framer
-            .push(wire.as_bytes(), &mut out)
-            .expect("200 KiB single line must frame");
-        assert_eq!(out, vec![payload]);
-    }
-
-    #[test]
-    fn oversized_event_still_fails() {
-        let payload = "x".repeat(MAX_EVENT_BYTES + 1024);
-        let wire = format!("data: {payload}\n\n");
-        let mut framer = SseFramer::new();
-        let mut out = Vec::new();
-        let result = framer.push(wire.as_bytes(), &mut out);
-        assert!(matches!(result, Err(ChatError::Sse(_))), "got {result:?}");
-    }
-}

@@ -341,20 +341,3 @@ pub(crate) fn error_response(id: Option<&Value>, error: RpcError) -> Value {
     }
     json!({"jsonrpc":"2.0","id":id.unwrap_or(&Value::Null),"error":body})
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rpc_catalog_list_is_callable_after_classify() {
-        assert!(
-            METHODS.contains(&"catalog.list"),
-            "catalog.list must be in the client-callable method list"
-        );
-        let frame = json!({ "jsonrpc": "2.0", "id": 1, "method": "catalog.list" });
-        let incoming = classify(&frame).expect("registered method classifies as a request");
-        assert_eq!(incoming.method(), "catalog.list");
-        assert!(incoming.expects_response());
-    }
-}

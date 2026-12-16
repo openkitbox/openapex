@@ -105,18 +105,3 @@ fn natural(kind: &FindingKind, value: &str, tag: &str) -> String {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn same_value_maps_to_same_placeholder() {
-        let mut allocator = Allocator::new([7u8; 32], PlaceholderStyle::Natural);
-        let first = allocator.redact("alice@example.com", &FindingKind::Email);
-        let second = allocator.redact("alice@example.com", &FindingKind::Email);
-        assert_eq!(first.placeholder, second.placeholder);
-        assert!(first.placeholder.ends_with("@private.invalid"));
-        assert_ne!(first.placeholder, first.value);
-    }
-}

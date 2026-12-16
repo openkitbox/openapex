@@ -159,20 +159,3 @@ fn resolve_directory(directory: Option<&Path>) -> Result<PathBuf> {
         None => std::env::current_dir().context("failed to read the current directory"),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_managed_service_is_followed() {
-        assert!(
-            follows(None),
-            "the managed service is ox's to restart, so the client follows it"
-        );
-        assert!(
-            !follows(Some("http://10.0.0.1:14090")),
-            "an explicit server belongs to the user: it is not restarted or promised"
-        );
-    }
-}

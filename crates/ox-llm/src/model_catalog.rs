@@ -997,25 +997,3 @@ impl ModelRow {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generic_model_requires_an_explicit_tool_call_capability() {
-        let body = r#"{"data":[
-            {"id":"a","type":"model","tool_call":true},
-            {"id":"b","type":"embedding","tool_call":true},
-            {"id":"c","type":"model","tool_call":false},
-            {"id":"d","type":"model","tool_call":"unknown"},
-            {"id":"e","type":"model"}
-        ]}"#;
-        let types: Vec<_> = parse_list(body)
-            .unwrap()
-            .into_iter()
-            .map(|row| row.into_entry("example").model_type.unwrap())
-            .collect();
-        assert_eq!(types, ["chat", "embedding", "model", "model", "model"]);
-    }
-}

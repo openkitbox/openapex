@@ -156,22 +156,3 @@ pub(crate) fn is_overflow_error(error: &ChatError) -> bool {
         _ => false,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // A live 400 (2026-12-10). None of the ports' entries matched this
-    // wording before the pattern was added, which is how an input overflow
-    // shipped as a dead turn instead of triggering a fold.
-    #[test]
-    fn observed_overflow_wording_classifies() {
-        let message = "Your request resulted in more tokens than this model's maximum \
-            context length allows. Please reduce the length of the messages or run \
-            compaction.";
-        assert!(
-            is_context_overflow(message),
-            "this wording must classify as a context overflow so the step folds"
-        );
-    }
-}

@@ -53,10 +53,11 @@ cargo build --release   # 同时构建 `opencode` 与 `opencode-rs`
 ```
 
 构建客户端会链接固定版本的 OpenTUI 原生归档；`opentui-sys` 不会自己下载它，它必须位于
-`.opentui/v0.9.15/host`（`libopentui.a` 与 `opentui.h`）。Taskfile 负责取这份归档：
+`.opentui/v0.9.18/host`（`libopentui.a` 与 `opentui.h`）。Taskfile 负责取这份归档：
 `task build` 会先从 OpenTUI 的 release 安装该归档（sha256 校验，缓存在
 `$XDG_CACHE_HOME/opencode/opentui-native`），再构建两个二进制；`task client:native`
-单独刷新该目录。上游 `cli-rs` 的 crate 以 git 依赖跟随仓库的 `dev` 分支，
+单独刷新该目录。升级 `opentui-sys` 后跑 `task client:native-table` 打印要加到
+`scripts/opentui-native.sh` 的 sha256 表行。上游 `cli-rs` 的 crate 以 git 依赖跟随仓库的 `dev` 分支，
 `Cargo.lock` 固定实际解析到的 commit，`task client:update` 将它前移。
 只构建服务端则完全跳过归档：
 `cargo build --release --no-default-features --bin opencode-rs`（或 `task build:server`）。

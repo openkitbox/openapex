@@ -8,7 +8,9 @@
 # `$XDG_CACHE_HOME/opencode/opentui-native`, so a rebuild or a second checkout
 # needs no network.
 #
-# Usage: scripts/opentui-native.sh [--force]
+# Usage: scripts/opentui-native.sh [--force] [--print-table]
+#
+# `--print-table` prints the sha256 table rows for the tag and exits.
 #
 # The tag is the `opentui-sys` version Cargo.lock resolves; `--force` reinstalls
 # a directory that is already current.
@@ -17,11 +19,13 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
 force=false
+print_table=false
 for argument in "$@"; do
     case "$argument" in
         --force) force=true ;;
+        --print-table) print_table=true ;;
         -h | --help)
-            printf 'usage: %s [--force]\n' "$0"
+            printf 'usage: %s [--force] [--print-table]\n' "$0"
             exit 0
             ;;
         *)
@@ -55,6 +59,24 @@ version=$(awk '
 [ -n "$version" ] || fail "Cargo.lock resolves no opentui-sys package"
 tag="v$version"
 
+if [ "$print_table" = true ]; then
+    command -v gh >/dev/null 2>&1 || fail "gh is required to print the table"
+    commit=$(gh api "repos/anomalyco/opentui/commits/$tag" --jq .sha) ||
+        fail "cannot read the commit for OpenTUI $tag"
+    assets=$(gh api "repos/anomalyco/opentui/releases/tags/$tag" --jq '.assets[] | "\(.name) \(.digest)"') ||
+        fail "cannot read OpenTUI release $tag"
+    for platform in darwin-arm64 darwin-x64 linux-arm64 linux-arm64-musl linux-x64 linux-x64-musl; do
+        zip=opentui-native-$tag-$platform.zip
+        digest=$(printf '%s\n' "$assets" | awk -v name="$zip" '$1 == name { print $2; exit }')
+        case "$digest" in
+            sha256:*) sha256=${digest#sha256:} ;;
+            *) fail "OpenTUI release $tag has no sha256 digest for $zip" ;;
+        esac
+        printf '    %s/%s)\n        commit=%s\n        sha256=%s\n        ;;\n' "$tag" "$platform" "$commit" "$sha256"
+    done
+    exit 0
+fi
+
 target=${OPENTUI_TARGET:-$(rustc -vV | awk '/^host: /{ print $2 }')}
 [ -n "$target" ] || fail "rustc did not report a host target; set OPENTUI_TARGET"
 
@@ -69,8 +91,8 @@ case "$target" in
 esac
 
 # The commit each release tag names and the sha256 of
-# `opentui-native-<tag>-<platform>.zip`. A re-pin adds rows from
-# `gh release view <tag> -R anomalyco/opentui --json assets`.
+# `opentui-native-<tag>-<platform>.zip`. After an opentui-sys bump,
+# `task client:native-table` prints the rows to paste here.
 case "$tag/$platform" in
     v0.9.15/darwin-arm64)
         commit=fcafd6fbdfe864d3b414becef2da134a6e8c8c97
@@ -95,6 +117,30 @@ case "$tag/$platform" in
     v0.9.15/linux-x64-musl)
         commit=fcafd6fbdfe864d3b414becef2da134a6e8c8c97
         sha256=978793896da3fa5ef0d080f999dab0365093212ca80c68c9b2af5630f28faea1
+        ;;
+    v0.9.18/darwin-arm64)
+        commit=514532afbe14fa133a3ad3ec381d7d5053b72e52
+        sha256=e74bc1f841cfeca95b7ca42530afeee2160b811a597988c579c082b1adfed24d
+        ;;
+    v0.9.18/darwin-x64)
+        commit=514532afbe14fa133a3ad3ec381d7d5053b72e52
+        sha256=f29c5a3dc4ee7ad86e421c12dc93e3225283980f73c75ee0286ac0d8a1bb0b98
+        ;;
+    v0.9.18/linux-arm64)
+        commit=514532afbe14fa133a3ad3ec381d7d5053b72e52
+        sha256=6622467ba8ac8310ffb8e545f83603b09fe435827477b483efc5ec5f2623c82c
+        ;;
+    v0.9.18/linux-arm64-musl)
+        commit=514532afbe14fa133a3ad3ec381d7d5053b72e52
+        sha256=d7bb29b80c3aa8c5e7bf202c6ecb7e3bc06be78710a518f09c5f46ae533d8d1e
+        ;;
+    v0.9.18/linux-x64)
+        commit=514532afbe14fa133a3ad3ec381d7d5053b72e52
+        sha256=ccebd8979fd7c8eb1c24f106eb95265f2dfbab39e60dbcd4276f136d82c81e83
+        ;;
+    v0.9.18/linux-x64-musl)
+        commit=514532afbe14fa133a3ad3ec381d7d5053b72e52
+        sha256=748c30ea9e8ba2b70685f39a87c68239d22ff3018d515fbaef32bf5f0382de66
         ;;
     *)
         fail "no sha256 row for $tag on $platform; add it to scripts/opentui-native.sh"

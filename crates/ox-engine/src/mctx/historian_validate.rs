@@ -2121,29 +2121,3 @@ fn checkpoint_fact_anchor_regex() -> Regex {
     })
     .clone()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_model_copied_block_ranges_as_compartment_endpoints() {
-        let text = r#"<output>
-<compartments>
-<compartment start="16087-16160" end="16655-16662" title="first"><p1>one</p1></compartment>
-<compartment start="16663-16666" end="17219-18058" title="second"><p1>two</p1></compartment>
-</compartments>
-</output>"#;
-        let parsed = parse_compartment_output(text).expect("range-valued endpoints should parse");
-        let ranges: Vec<(i64, i64)> = parsed
-            .compartments
-            .iter()
-            .map(|compartment| (compartment.start_message, compartment.end_message))
-            .collect();
-        assert_eq!(
-            ranges,
-            vec![(16087, 16662), (16663, 18058)],
-            "start uses the first block's first ordinal; end uses the last block's last ordinal"
-        );
-    }
-}

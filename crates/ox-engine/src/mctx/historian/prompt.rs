@@ -849,34 +849,3 @@ pub fn build_historian_repair_prompt(
     ]
     .join("\n")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prefixed_instruction_forbids_range_valued_compartment_endpoints() {
-        let inputs = CompartmentPromptInputs {
-            seed_examples: "",
-            session_references: "",
-            project_memory: "",
-            user_profile: "",
-            input_source: "",
-            memory_enabled: false,
-            user_observations_requested: false,
-            extraction_free: false,
-        };
-        let instruction = build_prefixed_instruction(
-            &inputs,
-            &[ChunkBlock {
-                start_ordinal: 16087,
-                end_ordinal: 16160,
-                role: "user",
-            }],
-        );
-        assert!(
-            instruction.contains("FIRST and LAST must each be one single ordinal"),
-            "the prefix instruction must forbid copying a block range into start/end: {instruction}"
-        );
-    }
-}

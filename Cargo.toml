@@ -116,7 +116,6 @@ tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "time"
 rustfs-mimalloc = { version = "0.8", features = ["no_thp"] }
 
 [dev-dependencies]
-tempfile = "3"
 ox-db.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing.workspace = true

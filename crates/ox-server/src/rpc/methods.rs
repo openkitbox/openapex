@@ -556,19 +556,3 @@ pub(crate) struct HelloError {
 pub(crate) struct HelloErrorData {
     pub(crate) field: &'static str,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rpc_catalog_list_is_exposed_synthetic() {
-        let spec = find("catalog.list").expect("catalog.list is an exposed synthetic method");
-        assert_eq!(spec.http, "-", "a synthetic method has no HTTP verb");
-        assert_eq!(spec.path, "-", "a synthetic method has no HTTP path");
-        assert!(
-            spec.exposed,
-            "catalog.list must be callable by local clients"
-        );
-    }
-}

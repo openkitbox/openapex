@@ -65,7 +65,7 @@ dependencies = [
  "blocking",
  "futures",
  "futures-concurrency",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "tracing",
@@ -414,7 +414,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "shlex 1.3.0",
  "syn 2.0.119",
 ]
@@ -1314,9 +1314,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "erased-serde"
-version = "0.4.11"
+version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e59b668157f32d3459d4bd634861a06ffa2503a461ca5f0916b9f0252605e66"
+checksum = "8c54bb9649de9c5a40d6b8cca14d0f3d5e785b4351af73ba52de5e3b98809075"
 dependencies = [
  "serde",
  "serde_core",
@@ -2000,9 +2000,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-rustls"
-version = "0.27.10"
+version = "0.27.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
+checksum = "9c0534eaceb2efbacd90cfc1e9263d6b58a94340cafa4f0c3f093181ff5826a1"
 dependencies = [
  "http",
  "hyper",
@@ -2351,9 +2351,9 @@ dependencies = [
 
 [[package]]
 name = "indoc"
-version = "2.0.8"
+version = "2.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a37b2691796cffeb8a8cd305ac66e65841559f147f4e63231d0eafa4db5384d1"
+checksum = "76e7217d10630ccd0e2f599fb4093264334839c620648a103ac60b863438b05d"
 dependencies = [
  "rustversion",
 ]
@@ -2411,9 +2411,9 @@ dependencies = [
 
 [[package]]
 name = "inventory"
-version = "0.3.25"
+version = "0.3.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
+checksum = "2f6a34cdc93c0207f6866c9d06c997c5d1dba66f39aac2866d351f5911f67da1"
 dependencies = [
  "rustversion",
 ]
@@ -2662,9 +2662,9 @@ dependencies = [
 
 [[package]]
 name = "jobserver"
-version = "0.1.35"
+version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -2796,18 +2796,18 @@ dependencies = [
 
 [[package]]
 name = "linkme"
-version = "0.3.38"
+version = "0.3.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10a4e12fd3f6b22d5bc28beccac0f53bb35db4a897c6ddb709c4a0161f72eb6e"
+checksum = "a32418c0e069ee13344374f84c2bb831175c60d6c4d0441a61a8797ced9c2387"
 dependencies = [
  "linkme-impl",
 ]
 
 [[package]]
 name = "linkme-impl"
-version = "0.3.38"
+version = "0.3.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cd04c256b1cd686a45898c8fd150c79b801d96a3eb7bae1075f9eb3b4b85c1"
+checksum = "727a35e5aafc17c085ffc275143ba03972fc5678d0736301cf8bb477e6b35d2e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3230,7 +3230,7 @@ dependencies = [
  "regex-cursor",
  "regex-syntax",
  "ropey",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "syntect",
@@ -3257,7 +3257,7 @@ dependencies = [
  "ordered-float",
  "percent-encoding",
  "rust-i18n",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3284,7 +3284,7 @@ dependencies = [
  "nsh-core",
  "objc2",
  "objc2-io-surface",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde_json",
  "tokio",
  "windows-sys 0.61.2",
@@ -3476,7 +3476,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "opencode-api"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3504,7 +3504,7 @@ dependencies = [
 [[package]]
 name = "opencode-api-types"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "bytes",
  "indexmap 2.15.0",
@@ -3517,7 +3517,7 @@ dependencies = [
 [[package]]
 name = "opencode-drive"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "base64 0.23.1",
  "log",
@@ -3532,7 +3532,7 @@ dependencies = [
 [[package]]
 name = "opencode-latex"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "opencode-plugin-abi",
  "unicode-segmentation",
@@ -3542,7 +3542,7 @@ dependencies = [
 [[package]]
 name = "opencode-local"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "base64 0.23.1",
  "indexmap 2.15.0",
@@ -3561,7 +3561,7 @@ dependencies = [
 [[package]]
 name = "opencode-mermaid"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "indexmap 2.15.0",
  "opencode-plugin-abi",
@@ -3572,7 +3572,7 @@ dependencies = [
 [[package]]
 name = "opencode-plugin"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "libc",
  "log",
@@ -3592,7 +3592,7 @@ dependencies = [
 [[package]]
 name = "opencode-plugin-abi"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "opencode-api-types",
  "serde",
@@ -3602,7 +3602,7 @@ dependencies = [
 [[package]]
 name = "opencode-store"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "futures-util",
  "indexmap 2.15.0",
@@ -3618,7 +3618,7 @@ dependencies = [
 [[package]]
 name = "opencode-tui"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -3647,7 +3647,7 @@ dependencies = [
 [[package]]
 name = "opencode-tui-ui"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "base64 0.23.1",
  "indexmap 2.15.0",
@@ -3692,6 +3692,7 @@ dependencies = [
  "tree-sitter-xml",
  "tree-sitter-yaml",
  "tree-sitter-zig",
+ "unicode-segmentation",
  "unicode-width 0.2.3",
  "url",
 ]
@@ -3699,7 +3700,7 @@ dependencies = [
 [[package]]
 name = "opencode-util"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#dc4ba4223f5798f938e705fb236d14caf71a4e5f"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#f4821c977da251218ee72ddd4b36d5a951abc9a9"
 dependencies = [
  "libc",
  "ring",
@@ -3745,9 +3746,9 @@ checksum = "7a3cf639fefd3e852869114f9925b578da6dd8e99281a2089bb0e773ead46962"
 
 [[package]]
 name = "opentui"
-version = "0.9.15"
+version = "0.9.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15258ff77c72ca4744321b7b1279147bbd96b0799fd69f108053c7a22ead3662"
+checksum = "54f64688b54eaca5ce49ca98e2ea291037565b422d79078d11de0c6b25d64e49"
 dependencies = [
  "libc",
  "opentui-sys",
@@ -3763,9 +3764,9 @@ dependencies = [
 
 [[package]]
 name = "opentui-sys"
-version = "0.9.15"
+version = "0.9.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "943a229b9c0f00bdc8848c8878edb443b62743128a29aaa6171be128509d5671"
+checksum = "1f2ee6eb9f6c783f5f2a26ca43adebbe99f750b44358dd513bd40fe70bbcd98d"
 
 [[package]]
 name = "option-ext"
@@ -3814,7 +3815,6 @@ dependencies = [
  "ox-server",
  "ox-tools",
  "rustfs-mimalloc",
- "tempfile",
  "tokio",
  "tracing",
  "tracing-appender",
@@ -4089,7 +4089,7 @@ dependencies = [
  "allocator-api2 0.2.21",
  "hashbrown 0.17.2",
  "oxc_data_structures",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
@@ -4213,7 +4213,7 @@ dependencies = [
  "oxc_span",
  "oxc_str",
  "oxc_syntax",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "seq-macro",
  "simdutf8",
 ]
@@ -4232,7 +4232,7 @@ dependencies = [
  "oxc_span",
  "oxc_str",
  "phf 0.14.0",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "unicode-id-start",
 ]
 
@@ -4255,7 +4255,7 @@ dependencies = [
  "oxc_span",
  "oxc_str",
  "oxc_syntax",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "self_cell",
  "smallvec",
 ]
@@ -4727,7 +4727,7 @@ dependencies = [
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "rustls",
  "socket2",
  "thiserror",
@@ -4749,7 +4749,7 @@ dependencies = [
  "rand 0.10.5",
  "rand_pcg 0.10.3",
  "ring",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "rustls",
  "rustls-pki-types",
  "slab",
@@ -5230,9 +5230,9 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -6194,7 +6194,7 @@ dependencies = [
  "rayon",
  "regex",
  "rust-stemmers",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "sketches-ddsketch",
@@ -7179,7 +7179,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "roaring",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "rustix 1.1.6",
  "ryu",
  "serde",
@@ -8074,9 +8074,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"
@@ -8138,9 +8138,9 @@ dependencies = [
 
 [[package]]
 name = "zune-core"
-version = "0.5.4"
+version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
+checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
 
 [[package]]
 name = "zune-jpeg"

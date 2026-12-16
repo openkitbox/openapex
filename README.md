@@ -70,11 +70,13 @@ cargo build --release   # builds both `opencode` and `opencode-rs`
 ```
 
 Building the client links the pinned OpenTUI native archive, which `opentui-sys`
-never downloads: it has to sit in `.opentui/v0.9.15/host` (`libopentui.a` and
+never downloads: it has to sit in `.opentui/v0.9.18/host` (`libopentui.a` and
 `opentui.h`). The Taskfile fetches it for you: `task build` installs the archive
 from OpenTUI's release (sha256-checked, cached under
 `$XDG_CACHE_HOME/opencode/opentui-native`) and then builds both binaries, and
-`task client:native` refreshes that directory on its own. The upstream `cli-rs`
+`task client:native` refreshes that directory on its own. After an `opentui-sys`
+bump, `task client:native-table` prints the sha256 table rows to add to
+`scripts/opentui-native.sh`. The upstream `cli-rs`
 crates are git dependencies on the repository's `dev` branch; `Cargo.lock` fixes
 the resolved commit, and `task client:update` moves it forward. A server-only
 build skips the archive entirely:

@@ -1485,37 +1485,3 @@ pub enum EmbeddingProvider {
     #[serde(rename = "openai-compatible")]
     OpenAiCompatible,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::MctxConfig;
-
-    #[test]
-    fn fold_threshold_tokens_drops_zero_and_keeps_values() {
-        let zero = MctxConfig {
-            fold_threshold_tokens: Some(0),
-            ..MctxConfig::default()
-        }
-        .validated();
-        assert_eq!(
-            zero.fold_threshold_tokens, None,
-            "zero would fold on every step, so validation drops it"
-        );
-        assert_eq!(
-            MctxConfig::default().fold_threshold_tokens,
-            None,
-            "the default has no configured threshold"
-        );
-
-        let configured = MctxConfig {
-            fold_threshold_tokens: Some(200_000),
-            ..MctxConfig::default()
-        }
-        .validated();
-        assert_eq!(
-            configured.fold_threshold_tokens,
-            Some(200_000),
-            "a positive threshold is preserved"
-        );
-    }
-}

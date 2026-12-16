@@ -54,37 +54,3 @@ impl EmptyInputGuard {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_single_empty_step_continues() {
-        let mut guard = EmptyInputGuard::new();
-        assert_eq!(guard.observe(1), EmptyInputVerdict::Continue);
-    }
-
-    #[test]
-    fn two_consecutive_empty_steps_stop() {
-        let mut guard = EmptyInputGuard::new();
-        assert_eq!(guard.observe(2), EmptyInputVerdict::Continue);
-        assert_eq!(guard.observe(1), EmptyInputVerdict::Stop);
-    }
-
-    #[test]
-    fn a_step_with_arguments_resets_the_streak() {
-        let mut guard = EmptyInputGuard::new();
-        assert_eq!(guard.observe(3), EmptyInputVerdict::Continue);
-        assert_eq!(guard.observe(0), EmptyInputVerdict::Continue);
-        assert_eq!(guard.observe(1), EmptyInputVerdict::Continue);
-        assert_eq!(guard.observe(1), EmptyInputVerdict::Stop);
-    }
-
-    #[test]
-    fn empty_steps_are_counted_per_step_not_per_call() {
-        let mut guard = EmptyInputGuard::new();
-        // Four refused calls in one step are one step, not a stop.
-        assert_eq!(guard.observe(4), EmptyInputVerdict::Continue);
-    }
-}

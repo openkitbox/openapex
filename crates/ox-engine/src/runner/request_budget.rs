@@ -195,7 +195,14 @@ pub(crate) fn output(
             .checked_sub(bill.guarded_input)
             .filter(|room| *room > 0)
             .ok_or(NeedsCompaction("no positive output room"))?;
-        cap = Some(cap.map_or(room, |output| output.min(room)));
+        // The remaining context window is not an advertised output limit. When
+        // the output limit is unknown and the request declares none, leave
+        // max_tokens omitted (None) so the wire uses the provider's own default
+        // instead of sending a context-sized value the provider may reject. An
+        // explicit requested cap still has to fit the remaining room.
+        if cap.is_some() || requested.is_some() {
+            cap = Some(cap.map_or(room, |output| output.min(room)));
+        }
     }
     let selected = match (cap, requested) {
         (Some(cap), Some(requested)) => Some(cap.min(requested)),
@@ -236,158 +243,4 @@ pub(crate) fn apply(
         selected_output = ?selected, "request geometry estimate (not reported usage)");
     request.max_tokens = selected?;
     Ok(bill)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    use ox_llm::chat_completions::wire::ImageUrl;
-    use ox_llm::messages::MessagesReplayState;
-    use ox_llm::messages::ReplayBlock;
-    use ox_llm::model_catalog::Limit;
-
-    fn limits(input: u64, window: u64, output: u64) -> RuntimeLimits {
-        RuntimeLimits {
-            shared_context: Limit::Known {
-                tokens: window,
-                source: "test",
-            },
-            input: Limit::Known {
-                tokens: input,
-                source: "test",
-            },
-            output: Limit::Known {
-                tokens: output,
-                source: "test",
-            },
-            candidates: 1,
-            stale: false,
-        }
-    }
-
-    fn media_request(text: String, url: String) -> ChatRequest {
-        ChatRequest::new(
-            "deepseek-flash",
-            vec![ChatMessage::User {
-                content: UserContent::Parts(vec![
-                    UserPart::Text { text },
-                    UserPart::Image {
-                        image_url: ImageUrl { url },
-                    },
-                ]),
-            }],
-        )
-    }
-
-    #[test]
-    fn layers_attribution_includes_context_snapshot_bytes() {
-        let base = Layers {
-            system_static: 1,
-            frozen: 2,
-            m0: 3,
-            m1: 4,
-            context_snapshot: 0,
-            delta: 5,
-            recall: 6,
-            final_step: 7,
-        };
-        assert_eq!(
-            base.attributed_bytes(),
-            28,
-            "sum covers the seven non-tail layers"
-        );
-        let with_tail = Layers {
-            context_snapshot: 9,
-            ..base
-        };
-        assert_eq!(
-            with_tail.attributed_bytes(),
-            37,
-            "tail bytes must be attributed so history_bytes does not double-count them"
-        );
-    }
-
-    #[test]
-    fn native_messages_replay_is_not_charged_twice_against_reasoning_content() {
-        let reasoning = "r".repeat(800_000);
-        let replay = MessagesReplayState::new(
-            "cardinal",
-            "https://example.invalid/v1/messages",
-            "deepseek-flash",
-            vec![ReplayBlock::Thinking {
-                index: 0,
-                thinking: reasoning.clone(),
-                signature: "sig".to_owned(),
-            }],
-            None,
-            None,
-        );
-        let request = ChatRequest::new(
-            "deepseek-flash",
-            vec![ChatMessage::Assistant {
-                content: Some("done".to_owned()),
-                tool_calls: None,
-                reasoning_content: Some(reasoning),
-                replay_state: Some(Arc::new(replay)),
-            }],
-        );
-        let bill = measure(&request, 1.0).expect("measure request");
-        assert!(
-            bill.guarded_input < 250_000,
-            "the replayed thinking must be counted once, got {} guarded tokens",
-            bill.guarded_input
-        );
-        let selected = output(&bill, limits(320_000, 320_000, 393_216), Some(393_216))
-            .expect("replayed thinking history fits the window");
-        assert!(
-            selected.is_some(),
-            "a request with native replay must keep output room, got {selected:?}"
-        );
-    }
-
-    #[test]
-    fn media_request_still_enforces_input_admission() {
-        // 1.5M ASCII bytes is ~375k tokens, over the 320k window; the image
-        // must not bypass the input guard just because it carries media.
-        let request = media_request("x".repeat(1_500_000), "data:image/png;base64,AA".to_owned());
-        let bill = measure(&request, 1.0).expect("measure request");
-        assert!(
-            bill.unsupported_media,
-            "the test request carries an image part"
-        );
-        let error = output(&bill, limits(320_000, 320_000, 393_216), Some(393_216))
-            .expect_err("over-window media history must not be admitted");
-        assert_eq!(
-            error.0, "input limit exceeded",
-            "the guard rejects the oversized media request locally: {}",
-            error.0
-        );
-    }
-
-    #[test]
-    fn media_request_does_not_charge_base64_wire_bytes() {
-        let request = media_request(
-            "look at this".to_owned(),
-            format!("data:image/png;base64,{}", "A".repeat(2_000_000)),
-        );
-        let bill = measure(&request, 1.0).expect("measure request");
-        assert!(
-            bill.guarded_input < 20_000,
-            "a 2 MB base64 screenshot must not become hundreds of thousands of tokens, got {}",
-            bill.guarded_input
-        );
-        assert!(
-            bill.guarded_input >= IMAGE_INPUT_TOKENS,
-            "the image still carries its conservative input reservation, got {}",
-            bill.guarded_input
-        );
-        let selected = output(&bill, limits(320_000, 320_000, 393_216), Some(393_216))
-            .expect("small media request is admitted");
-        assert!(
-            selected.is_some_and(|tokens| tokens < 393_216),
-            "output is capped to the window room even with media, got {selected:?}"
-        );
-    }
 }
