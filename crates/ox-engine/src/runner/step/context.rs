@@ -538,6 +538,10 @@ pub(crate) fn build_chat_messages(
                 let mut reasoning = String::new();
                 let mut tool_calls: Vec<ToolCall> = Vec::new();
                 let mut tool_results: Vec<ChatMessage> = Vec::new();
+                // Media rides one user turn after ALL tool results: a user turn
+                // between two tool messages makes strict providers see fewer
+                // contiguous tool answers than tool_calls (HTTP 400).
+                let mut tool_media: Vec<UserPart> = Vec::new();
                 // Upstream `reasoningInterrupted` (to-llm-message.ts:158): a
                 // reasoning part with no completion time was cut off mid-thought.
                 let reasoning_interrupted = assistant.content.iter().any(|content| {
@@ -604,11 +608,9 @@ pub(crate) fn build_chat_messages(
                                 tool_results.push(result);
                                 if !media.is_empty() {
                                     // A provider accepts an image only as user
-                                    // content, so it follows the tool result as
-                                    // its own turn — a parts-list user turn.
-                                    tool_results.push(ChatMessage::User {
-                                        content: media.into(),
-                                    });
+                                    // content, so it rides one parts-list user
+                                    // turn after every tool result.
+                                    tool_media.extend(media);
                                 }
                             }
                         }
@@ -643,6 +645,11 @@ pub(crate) fn build_chat_messages(
                     replay_state,
                 });
                 out.extend(tool_results);
+                if !tool_media.is_empty() {
+                    out.push(ChatMessage::User {
+                        content: tool_media.into(),
+                    });
+                }
             }
             Message::Compaction(CompactionMessage {
                 compaction: Compaction::Completed(completed),
@@ -715,7 +722,7 @@ pub(crate) fn tool_input(state: &ToolState) -> Cow<'_, Record> {
 ///
 /// Attachments cannot ride inside a `tool` message: providers accept an image
 /// only as user content. They are returned separately so the caller can append
-/// one follow-up user message directly after the result.
+/// their user turn after all of that assistant row's tool results.
 fn tool_result_message(id: &str, state: &ToolState) -> Option<(ChatMessage, Vec<UserPart>)> {
     let mut media: Vec<UserPart> = Vec::new();
     let content = match state {
