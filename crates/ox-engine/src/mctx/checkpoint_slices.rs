@@ -21,7 +21,9 @@ use ox_llm::model_catalog::{Limit, RuntimeLimits};
 use ox_schema::support::ModelRef;
 
 use crate::completion::collect_text_with_limit;
-use crate::mctx::historian::{self, CheckpointField, CheckpointInputSlice, CheckpointSliceBudget};
+use crate::mctx::historian::{
+    self, CheckpointField, CheckpointInputSlice, CheckpointSliceCapacity,
+};
 use crate::mctx::historian_validate::{
     self, CheckpointSlice, ValidatedChunk, ValidatedCompartment,
 };
@@ -145,14 +147,146 @@ impl<'a> PreparedCheckpoint<'a> {
     }
 }
 
+/// A rejection of the current route snapshot, not a failed completion. Keep
+/// the reason comparable without retaining the model, limits or error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum CheckpointAdmissionFailure {
+    #[error("no routed model candidate")]
+    NoCandidates,
+    #[error("model catalogue is stale")]
+    Stale,
+    #[error("routed model window is unknown ({0})")]
+    UnknownWindow(&'static str),
+    #[error("routed model input limit is unknown ({0})")]
+    UnknownInput(&'static str),
+    #[error("routed model output limit is unknown ({0})")]
+    UnknownOutput(&'static str),
+    #[error("output reserve exceeds routed model output limit")]
+    InsufficientOutput,
+    #[error("routed model window or input limit cannot fit a nonempty checkpoint slice")]
+    InsufficientWindow,
+}
+
+const CHECKPOINT_PADDING_BYTES: usize = 4096;
+
+/// Count the frame as one JSON string (including its two quotes), then round
+/// the transport padding separately. No prompt or encoded copy is needed.
+fn fixed_tokens(
+    model: &ModelRef,
+    extra_fields: &[&str],
+    output_tokens: usize,
+    ratio: f64,
+) -> Result<usize> {
+    const STATIC_PARTS: [Option<usize>; 4] = [
+        historian::json_content_bytes(historian::HISTORIAN_SYSTEM_PROMPT),
+        historian::json_content_bytes(CHECKPOINT_TASK),
+        historian::json_content_bytes(CHECKPOINT_FRAMING),
+        historian::json_content_bytes("off"),
+    ];
+    const SEPARATOR: Option<usize> = historian::json_content_bytes("\n\n");
+    let extras = extra_fields
+        .iter()
+        .flat_map(|field| [historian::json_content_bytes(field), SEPARATOR]);
+    let mut parts = STATIC_PARTS
+        .into_iter()
+        .chain(extras)
+        .chain([historian::json_content_bytes(&model.id)]);
+    let bytes = parts
+        .try_fold(2usize, |n, part| n.checked_add(part?))
+        .context("checkpoint framing length overflow")?;
+    let frame = historian::checkpoint_byte_cost(bytes, ratio)?;
+    let padding = historian::checkpoint_byte_cost(CHECKPOINT_PADDING_BYTES, ratio)?;
+    output_tokens
+        .checked_add(frame)
+        .and_then(|n| n.checked_add(padding))
+        .context("checkpoint budget overflow")
+}
+
+struct CheckpointGeometry {
+    context_limit: usize,
+    input_limit: usize,
+    output_tokens: u64,
+    capacity: CheckpointSliceCapacity,
+}
+
+fn runtime_limits(
+    catalog: &ox_llm::model_catalog::ModelCatalog,
+    model: &ModelRef,
+) -> Result<RuntimeLimits> {
+    catalog
+        .runtime_limits_for(Some(&model.provider_id), &model.id)
+        .context("resolve checkpoint runtime limits")
+}
+
+/// Check the current model and fixed costs, without reading checkpoint content.
+fn checkpoint_geometry(
+    model: &ModelRef,
+    limits: RuntimeLimits,
+    output_tokens: usize,
+    ratio: f64,
+    extra_fields: &[&str],
+) -> Result<CheckpointGeometry> {
+    use CheckpointAdmissionFailure::*;
+    let reject = |reason: CheckpointAdmissionFailure| {
+        anyhow::Error::new(reason).context(format!(
+            "checkpoint {}/{}: {reason}",
+            model.provider_id, model.id
+        ))
+    };
+    anyhow::ensure!(output_tokens > 0, "checkpoint output reserve is zero");
+    if limits.candidates == 0 {
+        return Err(reject(NoCandidates));
+    }
+    if limits.stale {
+        return Err(reject(Stale));
+    }
+    let known = |limit, unknown: fn(&'static str) -> CheckpointAdmissionFailure| match limit {
+        Limit::Known { tokens, .. } => Ok(tokens),
+        Limit::Unknown { reason } => Err(reject(unknown(reason))),
+    };
+    let context_limit = usize::try_from(known(limits.shared_context, UnknownWindow)?)
+        .context("checkpoint window does not fit this platform")?;
+    let input_limit = usize::try_from(known(limits.input, UnknownInput)?)
+        .context("checkpoint input limit does not fit this platform")?;
+    let output_limit = known(limits.output, UnknownOutput)?;
+    let wire_output = u64::try_from(output_tokens)
+        .context("checkpoint output reserve does not fit on the wire")?;
+    if wire_output > output_limit {
+        return Err(reject(InsufficientOutput));
+    }
+    anyhow::ensure!(
+        ratio.is_finite() && ratio > 0.0,
+        "invalid checkpoint calibration ratio"
+    );
+    let ratio = ratio.max(1.0);
+    let fixed = fixed_tokens(model, extra_fields, output_tokens, ratio)?;
+    let capacity = CheckpointSliceCapacity::new(context_limit.min(input_limit), fixed, ratio)
+        .ok_or_else(|| reject(InsufficientWindow))?;
+    Ok(CheckpointGeometry {
+        context_limit,
+        input_limit,
+        output_tokens: wire_output,
+        capacity,
+    })
+}
+
+/// Preflight only: never carry geometry across the asynchronous run claim.
+pub(super) fn check_checkpoint_admission(
+    catalog: &ox_llm::model_catalog::ModelCatalog,
+    model: &ModelRef,
+    output_tokens: usize,
+    ratio: f64,
+) -> Result<()> {
+    let limits = runtime_limits(catalog, model)?;
+    checkpoint_geometry(model, limits, output_tokens, ratio, &[]).map(|_| ())
+}
+
 /// Resolve actual routed candidate geometry and prepare borrowed slices.
 pub fn prepare_checkpoint_slices<'a>(
     catalog: &ox_llm::model_catalog::ModelCatalog,
     input: CheckpointSliceInput<'a>,
 ) -> Result<PreparedCheckpoint<'a>> {
-    let limits = catalog
-        .runtime_limits_for(Some(&input.model.provider_id), &input.model.id)
-        .context("resolve checkpoint runtime limits")?;
+    let limits = runtime_limits(catalog, input.model)?;
     prepare_with_limits(input, limits)
 }
 
@@ -160,63 +294,14 @@ fn prepare_with_limits<'a>(
     input: CheckpointSliceInput<'a>,
     limits: RuntimeLimits,
 ) -> Result<PreparedCheckpoint<'a>> {
-    anyhow::ensure!(input.output_tokens > 0, "checkpoint output reserve is zero");
-    anyhow::ensure!(
-        limits.candidates > 0,
-        "checkpoint has no routed model candidate"
-    );
-    anyhow::ensure!(!limits.stale, "checkpoint model catalogue is stale");
-    let Limit::Known { tokens: window, .. } = limits.shared_context else {
-        anyhow::bail!("checkpoint model window is unknown for every routed candidate");
-    };
-    let context_limit =
-        usize::try_from(window).context("checkpoint window does not fit this platform")?;
-    let input_limit: usize = usize::try_from(
-        limits
-            .input
-            .tokens()
-            .context("checkpoint model input limit is unknown for routed candidates")?,
-    )
-    .context("checkpoint input limit does not fit this platform")?;
-    let window = context_limit.min(input_limit);
-    let Limit::Known {
-        tokens: output_limit,
-        ..
-    } = limits.output
-    else {
-        anyhow::bail!("checkpoint model output limit is unknown for every routed candidate");
-    };
-    anyhow::ensure!(
-        u64::try_from(input.output_tokens)? <= output_limit,
-        "checkpoint output reserve exceeds routed candidate output limit"
-    );
-    anyhow::ensure!(
-        input.ratio.is_finite() && input.ratio > 0.0,
-        "invalid checkpoint calibration ratio"
-    );
-    let mut frame = historian::HISTORIAN_SYSTEM_PROMPT.to_owned();
-    frame.push_str(CHECKPOINT_TASK);
-    frame.push_str(CHECKPOINT_FRAMING);
-    for field in input.extra_fields {
-        frame.push_str(field);
-        frame.push_str("\n\n");
-    }
-    frame.push_str(&input.model.id);
-    frame.push_str("off");
-    // JSON escaping can expand each character; include ample protocol overhead.
-    let encoded = serde_json::to_string(&frame)?;
-    let padding = "x".repeat(4096);
-    let fixed_parts = [encoded.as_str(), padding.as_str()];
-    let slices = historian::slice_checkpoint(
-        input.summary,
-        input.recent,
-        &CheckpointSliceBudget {
-            window: Some(window),
-            output_tokens: input.output_tokens,
-            fixed_parts: &fixed_parts,
-            ratio: input.ratio.max(1.0),
-        },
+    let geometry = checkpoint_geometry(
+        input.model,
+        limits,
+        input.output_tokens,
+        input.ratio,
+        input.extra_fields,
     )?;
+    let slices = historian::slice_with_capacity(input.summary, input.recent, geometry.capacity)?;
     let max_output_bytes = input
         .output_tokens
         .checked_mul(MAX_OUTPUT_BYTES_PER_TOKEN)
@@ -226,11 +311,10 @@ fn prepare_with_limits<'a>(
         model: input.model,
         slices,
         extra_fields: input.extra_fields,
-        output_tokens: u64::try_from(input.output_tokens)
-            .context("checkpoint output reserve does not fit on the wire")?,
+        output_tokens: geometry.output_tokens,
         max_output_bytes,
-        context_limit,
-        input_limit,
+        context_limit: geometry.context_limit,
+        input_limit: geometry.input_limit,
         ratio: input.ratio.max(1.0),
     })
 }
@@ -792,6 +876,165 @@ pub async fn run_checkpoint_slices<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn slice_input(model: &ModelRef) -> CheckpointSliceInput<'_> {
+        CheckpointSliceInput {
+            ordinal: 1,
+            summary: "summary",
+            recent: "recent",
+            model,
+            extra_fields: &[],
+            ratio: 1.0,
+            output_tokens: 4096,
+            reasoning_effort: None,
+        }
+    }
+
+    #[test]
+    fn checkpoint_admission_rechecks_routed_limits_at_preparation() {
+        use CheckpointAdmissionFailure::*;
+        let model = ModelRef {
+            provider_id: "mock".into(),
+            id: "fold".into(),
+            variant: None,
+        };
+        let known = |tokens| Limit::Known {
+            tokens,
+            source: "test",
+        };
+        let limits = RuntimeLimits {
+            shared_context: known(65536),
+            input: known(65536),
+            output: known(4096),
+            candidates: 2,
+            stale: false,
+        };
+        let prepared = prepare_with_limits(slice_input(&model), limits)
+            .expect("the reserve may equal the output cap");
+        assert_eq!(prepared.output_tokens, 4096, "keep the full reserve");
+
+        let reject = |snapshot, rejection| {
+            let error = prepare_with_limits(slice_input(&model), snapshot)
+                .expect_err("unsafe snapshot must not yield slices");
+            let message = error.to_string();
+            assert_eq!(
+                error.downcast_ref::<CheckpointAdmissionFailure>(),
+                Some(&rejection),
+                "{message}"
+            );
+            assert!(message.contains(&rejection.to_string()), "{message}");
+            assert!(!message.contains("every routed candidate"), "{message}");
+            assert!(message.contains("mock/fold"), "{message}");
+        };
+        let reason = "unverified_geometry";
+        let unknown = Limit::Unknown { reason };
+        let mut snapshot = limits;
+        snapshot.output = unknown;
+        reject(snapshot, UnknownOutput(reason));
+        snapshot.output = known(4095);
+        reject(snapshot, InsufficientOutput);
+        snapshot = limits;
+        snapshot.shared_context = unknown;
+        reject(snapshot, UnknownWindow(reason));
+        snapshot = limits;
+        snapshot.input = unknown;
+        reject(snapshot, UnknownInput(reason));
+        snapshot = limits;
+        snapshot.stale = true;
+        reject(snapshot, Stale);
+        snapshot = limits;
+        snapshot.candidates = 0;
+        reject(snapshot, NoCandidates);
+    }
+
+    #[test]
+    fn checkpoint_admission_rejects_small_effective_window_at_preparation() {
+        let model = ModelRef {
+            provider_id: "mock".into(),
+            id: "fold".into(),
+            variant: None,
+        };
+        let known = |tokens| Limit::Known {
+            tokens,
+            source: "test",
+        };
+        // 23k fits the raw fixed costs, but not after the slice safety margin.
+        for (context, input) in [(4096, 65536), (65536, 4096), (8192, 65536), (23000, 65536)] {
+            let limits = RuntimeLimits {
+                shared_context: known(context),
+                input: known(input),
+                output: known(4096),
+                candidates: 1,
+                stale: false,
+            };
+            let error = prepare_with_limits(slice_input(&model), limits)
+                .expect_err("the smaller routed window cannot fit the fixed slice costs");
+            assert_eq!(
+                error.downcast_ref::<CheckpointAdmissionFailure>(),
+                Some(&CheckpointAdmissionFailure::InsufficientWindow),
+                "{context}/{input}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_admission_matches_encoded_frame_boundary() -> Result<()> {
+        let model = ModelRef {
+            provider_id: "mock".into(),
+            id: "m\"\\\n\u{1f}型".into(),
+            variant: None,
+        };
+        let extra_fields = ["a\n\t\r\u{8}\u{c}", "b\u{0}\"\\💡"];
+        let mut frame = historian::HISTORIAN_SYSTEM_PROMPT.to_owned();
+        frame.push_str(CHECKPOINT_TASK);
+        frame.push_str(CHECKPOINT_FRAMING);
+        for field in extra_fields {
+            frame.push_str(field);
+            frame.push_str("\n\n");
+        }
+        frame.push_str(&model.id);
+        frame.push_str("off");
+        let encoded = serde_json::to_string(&frame)?;
+        for ratio in [0.75_f64, 1.2345] {
+            let count = crate::mctx::tokens::counter_fn(ratio.max(1.0));
+            let fixed = 4096 + count(&encoded) + count(&"x".repeat(CHECKPOINT_PADDING_BYTES));
+            let known = |tokens| Limit::Known {
+                tokens,
+                source: "test",
+            };
+            let prepare = |budget: usize| {
+                let limits = RuntimeLimits {
+                    shared_context: known((budget * 100).div_ceil(85) as u64),
+                    input: known(65536),
+                    output: known(4096),
+                    candidates: 1,
+                    stale: false,
+                };
+                prepare_with_limits(
+                    CheckpointSliceInput {
+                        extra_fields: &extra_fields,
+                        ratio,
+                        summary: "x",
+                        recent: "",
+                        ..slice_input(&model)
+                    },
+                    limits,
+                )
+            };
+            let total = fixed + count("x");
+            for budget in fixed..total {
+                let error = prepare(budget).expect_err("no room for even one byte");
+                assert_eq!(
+                    error.downcast_ref::<CheckpointAdmissionFailure>(),
+                    Some(&CheckpointAdmissionFailure::InsufficientWindow),
+                    "ratio {ratio}, budget {budget}: {error:#}"
+                );
+            }
+            let prepared = prepare(total)?;
+            assert_eq!(prepared.slices[0].estimated_tokens, total, "ratio {ratio}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn checkpoint_slice_failure_carries_validator_message() {

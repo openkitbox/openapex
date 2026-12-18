@@ -38,6 +38,31 @@ pub struct CheckpointSliceBudget<'a> {
     pub ratio: f64,
 }
 
+/// A measured frame with room for at least one unescaped byte of content.
+pub(crate) struct CheckpointSliceCapacity {
+    fixed: usize,
+    available: usize,
+    ratio: f64,
+}
+
+impl CheckpointSliceCapacity {
+    /// Keep the same 15% margin for preflight and slicing, and leave room for
+    /// actual content. Splitting off the remainder avoids overflow even at MAX.
+    #[must_use]
+    pub(crate) fn new(window: usize, fixed: usize, ratio: f64) -> Option<Self> {
+        let limit = (window / 100) * 85 + (window % 100) * 85 / 100;
+        let minimum = checkpoint_byte_cost(1, ratio).ok()?;
+        let available = limit
+            .checked_sub(fixed)
+            .filter(|remaining| *remaining >= minimum)?;
+        Some(Self {
+            fixed,
+            available,
+            ratio,
+        })
+    }
+}
+
 pub(crate) const MAX_CHECKPOINT_SLICES: usize = 32;
 
 /// Split summary then recent without copying their contents. Each field's slices
@@ -67,10 +92,6 @@ pub fn slice_checkpoint<'a>(
         "invalid checkpoint calibration ratio"
     );
     let count_tokens = crate::mctx::tokens::counter_fn(budget.ratio);
-    let limit = (window / 100)
-        .checked_mul(85)
-        .and_then(|whole| whole.checked_add((window % 100) * 85 / 100))
-        .ok_or_else(|| anyhow::anyhow!("checkpoint budget overflow"))?;
     let fixed = budget
         .fixed_parts
         .iter()
@@ -79,10 +100,21 @@ pub fn slice_checkpoint<'a>(
                 .checked_add(count_tokens(part))
                 .ok_or_else(|| anyhow::anyhow!("checkpoint budget overflow"))
         })?;
-    anyhow::ensure!(
-        fixed < limit,
-        "checkpoint framing and output exceed window budget"
-    );
+    let capacity = CheckpointSliceCapacity::new(window, fixed, budget.ratio)
+        .ok_or_else(|| anyhow::anyhow!("checkpoint framing and output exceed window budget"))?;
+    slice_with_capacity(summary, recent, capacity)
+}
+
+pub(crate) fn slice_with_capacity<'a>(
+    summary: &'a str,
+    recent: &'a str,
+    capacity: CheckpointSliceCapacity,
+) -> Result<Vec<CheckpointInputSlice<'a>>> {
+    let CheckpointSliceCapacity {
+        fixed,
+        available,
+        ratio,
+    } = capacity;
     let mut slices = Vec::new();
     for (field, text) in [
         (CheckpointField::Summary, summary),
@@ -94,9 +126,9 @@ pub fn slice_checkpoint<'a>(
                 slices.len() < MAX_CHECKPOINT_SLICES,
                 "checkpoint requires too many slices for the historian lease"
             );
-            let end = checkpoint_slice_end(remaining, limit - fixed, budget.ratio)?;
+            let end = checkpoint_slice_end(remaining, available, ratio)?;
             let piece = &remaining[..end];
-            let cost = checkpoint_text_cost(piece, budget.ratio)?;
+            let cost = checkpoint_text_cost(piece, ratio)?;
             let estimated_tokens = fixed
                 .checked_add(cost)
                 .ok_or_else(|| anyhow::anyhow!("checkpoint budget overflow"))?;
@@ -112,22 +144,35 @@ pub fn slice_checkpoint<'a>(
     Ok(slices)
 }
 
-// Account for JSON escaping in addition to the calibrated text estimate. The
-// fixed framing must separately include message envelope and field wrappers.
+/// UTF-8 byte count inside a JSON string, excluding the surrounding quotes.
+/// Only ASCII bytes can escape. Constant frames are measured at compile time.
+#[must_use]
+pub(crate) const fn json_content_bytes(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut len = bytes.len();
+    let mut index = 0;
+    while index < bytes.len() {
+        let extra = match bytes[index] {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 1,
+            0..=31 => 5,
+            _ => 0,
+        };
+        let Some(next) = len.checked_add(extra) else {
+            return None;
+        };
+        len = next;
+        index += 1;
+    }
+    Some(len)
+}
+
 fn checkpoint_text_cost(text: &str, ratio: f64) -> Result<usize> {
-    let escaped_bytes = text.chars().try_fold(0usize, |total, ch| {
-        total
-            .checked_add(match ch {
-                '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 1,
-                '\u{0}'..='\u{1f}' => 5,
-                _ => 0,
-            })
-            .ok_or_else(|| anyhow::anyhow!("checkpoint text estimate overflow"))
-    })?;
-    let bytes = text
-        .len()
-        .checked_add(escaped_bytes)
+    let bytes = json_content_bytes(text)
         .ok_or_else(|| anyhow::anyhow!("checkpoint text estimate overflow"))?;
+    checkpoint_byte_cost(bytes, ratio)
+}
+
+pub(crate) fn checkpoint_byte_cost(bytes: usize, ratio: f64) -> Result<usize> {
     let base = crate::mctx::tokens::heuristic_bytes(bytes) as f64 * ratio;
     if !base.is_finite() || base > usize::MAX as f64 {
         return Err(anyhow::anyhow!("checkpoint text estimate overflow"));
@@ -581,7 +626,9 @@ impl<'a> Builder<'a> {
     }
 
     /// Emit the open block if it fits. Ported from
-    /// `historian_chunk.rs::Builder::flush_current_block`.
+    /// `historian_chunk.rs::Builder::flush_current_block`. Unlike the reference,
+    /// consume rejected blocks too: rejection ends the walk, so `finish` must
+    /// not render the same block again.
     fn flush(&mut self) -> bool {
         let Some(block) = self.current.take() else {
             return true;
@@ -607,21 +654,19 @@ impl<'a> Builder<'a> {
                     "historian checkpoint exceeds remaining context budget; coverage not advanced"
                 );
             }
-            self.current = Some(block);
             return false;
         }
         if self.total_tokens + block_tokens > self.limits.request
             && (self.total_tokens > 0 || block.label == "compaction")
         {
             if block.label == "compaction" {
-                tracing::warn!(
+                tracing::debug!(
                     ordinal = block.end_ordinal,
                     block_tokens,
                     request_limit = self.limits.request,
                     "historian checkpoint exceeds remaining request budget; coverage not advanced"
                 );
             }
-            self.current = Some(block);
             return false;
         }
         // The block count is its own axis: no amount of request or context
@@ -629,7 +674,6 @@ impl<'a> Builder<'a> {
         // because the model owes at least one compartment per block. Tested
         // before emitting, so a zero ceiling admits nothing at all.
         if self.blocks.len() >= self.limits.blocks {
-            self.current = Some(block);
             return false;
         }
         self.start_ordinal.get_or_insert(block.start_ordinal);

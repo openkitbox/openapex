@@ -89,6 +89,42 @@ fn oversized_checkpoint_never_advances_coverage() {
 }
 
 #[test]
+fn rejected_checkpoint_is_measured_once_when_another_message_follows() {
+    use std::cell::Cell;
+
+    let rows = [
+        (1, skill_text("prefix")),
+        (2, checkpoint("completed", &"汉".repeat(1000), "recent")),
+        (3, skill()),
+    ];
+    for limits in [
+        ChunkLimits {
+            request: 100,
+            ..ChunkLimits::unbounded()
+        },
+        ChunkLimits {
+            context: 100,
+            ..ChunkLimits::unbounded()
+        },
+    ] {
+        for (start, expected) in [(2, None), (1, Some(1..=1))] {
+            let measurements = Cell::new(0);
+            let count = |text: &str| {
+                // Count only the joined block, not the individual parts.
+                if text.contains("summary:") && text.contains("recent context:") {
+                    measurements.set(measurements.get() + 1);
+                }
+                text.len()
+            };
+            let chunk = historian::chunk(&rows, start, 4, limits, &count);
+            let covered = chunk.map(|chunk| chunk.covered);
+            assert_eq!(covered, expected, "start={start}, limits={limits:?}");
+            assert_eq!(measurements.get(), 1, "start={start}, limits={limits:?}");
+        }
+    }
+}
+
+#[test]
 fn fitting_checkpoints_can_be_processed_in_successive_chunks() {
     let rows = vec![
         (1, skill()),

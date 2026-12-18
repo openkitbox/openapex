@@ -52,9 +52,9 @@
 //! A checkpoint whose slice validation fails has no smaller document to fall
 //! back to: unlike a fold it cannot shrink, so the next event would re-ask the
 //! same prompt and re-post the same failure notice forever. Its compaction
-//! message id is remembered per session ([`CheckpointFailureStore`]) only for
-//! deterministic validation rejections — a transport failure stays retryable —
-//! and a published checkpoint clears the entry.
+//! message id is remembered per session ([`CheckpointFailureStore`]). Only a
+//! validation rejection skips the next attempt. Repeated admission rejections
+//! silence the notice, never the catalogue check; transport failures retry.
 
 use std::sync::Arc;
 
@@ -63,6 +63,7 @@ use anyhow::{Result, bail};
 use super::model_roles::compression_model;
 use crate::mctx::budget::Budget;
 use crate::mctx::calibration;
+use crate::mctx::checkpoint_slices::CheckpointAdmissionFailure;
 use crate::mctx::compartments::{self, Compartment};
 use crate::mctx::historian::{self, ChunkLimits};
 use crate::mctx::memory;
@@ -168,45 +169,116 @@ pub(super) fn ladder_forget(store: &LadderStore, session_id: &str) {
     super::lock(store).remove(session_id);
 }
 
-/// The per-session checkpoint failure table, held beside the ladder (process
-/// memory only, exactly like [`LadderStore`]: a restart clears it). One entry
-/// per session: the id of the compaction message whose validation failed. A
-/// later checkpoint has a different id and gets its own attempt.
+/// One failed checkpoint per session, in process memory like [`LadderStore`].
 pub(super) type CheckpointFailureStore = std::sync::Arc<std::sync::Mutex<CheckpointFailures>>;
 
-type CheckpointFailures = std::collections::HashMap<String, String>;
+type CheckpointFailures = std::collections::HashMap<String, CheckpointFailure>;
 
-/// Whether the recorded failure identity is the checkpoint about to run.
-///
-/// Pure over the caller-supplied table: the caller owns the lock and drops it
-/// before starting a completion.
+/// Validation blocks a repeat request; admission only quiets the same notice.
+pub(crate) enum CheckpointFailure {
+    Validation {
+        checkpoint_id: String,
+    },
+    Admission {
+        checkpoint_id: String,
+        provider_id: String,
+        model_id: String,
+        reason: CheckpointAdmissionFailure,
+    },
+}
+
+/// Only a rejected document is deterministic across catalogue refreshes.
 #[must_use]
 fn should_skip_checkpoint(
     failures: &CheckpointFailures,
     session_id: &str,
     checkpoint_id: &str,
 ) -> bool {
-    failures
-        .get(session_id)
-        .is_some_and(|failed| failed == checkpoint_id)
+    matches!(
+        failures.get(session_id),
+        Some(CheckpointFailure::Validation { checkpoint_id: failed }) if failed == checkpoint_id
+    )
 }
 
-/// Remember a failed checkpoint's identity when the failure is deterministic.
-///
-/// A validation rejection re-asks the same document on every event, so it is
-/// worth converging; a transport failure does not, so it must stay retryable.
-/// Returns whether the failure was recorded. Pure over the caller-supplied
-/// table.
-fn record_checkpoint_failure(
+impl CheckpointFailure {
+    fn admission_reason(&self, id: &str, model: &ModelRef) -> Option<CheckpointAdmissionFailure> {
+        match self {
+            Self::Admission {
+                checkpoint_id,
+                provider_id,
+                model_id,
+                reason,
+            } if checkpoint_id == id && same_model(provider_id, model_id, model) => Some(*reason),
+            _ => None,
+        }
+    }
+}
+
+/// Publishing a checkpoint retires its admission notice regardless of model.
+/// Without a publish, recovery only applies to the model that was checked.
+fn checkpoint_finished(
     failures: &mut CheckpointFailures,
     session_id: &str,
-    checkpoint_id: &str,
+    checkpoint_id: Option<&str>,
+    model: &ModelRef,
+    published: bool,
+) {
+    let Some(previous) = failures.get(session_id) else {
+        return;
+    };
+    let recovered = match previous {
+        CheckpointFailure::Validation { .. } => published,
+        CheckpointFailure::Admission {
+            checkpoint_id: failed,
+            provider_id,
+            model_id,
+            ..
+        } => {
+            checkpoint_id == Some(failed.as_str())
+                && (published || same_model(provider_id, model_id, model))
+        }
+    };
+    if recovered {
+        forget_checkpoint(failures, session_id);
+    }
+}
+
+/// Decide whether to report this error and update the table in one critical
+/// section. Borrow the identity on repeats; never retain a prompt or error.
+#[must_use]
+fn should_report_checkpoint_failure(
+    failures: &mut CheckpointFailures,
+    session_id: &str,
+    checkpoint_id: Option<&str>,
+    model: &ModelRef,
     error: &anyhow::Error,
 ) -> bool {
-    if !error.is::<historian::ValidationFailure>() {
-        return false;
-    }
-    failures.insert(session_id.to_owned(), checkpoint_id.to_owned());
+    let Some(id) = checkpoint_id else {
+        return true;
+    };
+    let failure = if let Some(&reason) = error.downcast_ref::<CheckpointAdmissionFailure>() {
+        if failures
+            .get(session_id)
+            .and_then(|previous| previous.admission_reason(id, model))
+            == Some(reason)
+        {
+            return false;
+        }
+        CheckpointFailure::Admission {
+            checkpoint_id: id.to_owned(),
+            provider_id: model.provider_id.clone(),
+            model_id: model.id.clone(),
+            reason,
+        }
+    } else if error.is::<historian::ValidationFailure>() {
+        CheckpointFailure::Validation {
+            checkpoint_id: id.to_owned(),
+        }
+    } else {
+        checkpoint_finished(failures, session_id, checkpoint_id, model, false);
+        return true;
+    };
+    failures.insert(session_id.to_owned(), failure);
     true
 }
 
@@ -450,8 +522,8 @@ pub(in crate::runner) struct PrefixContext {
 /// lives in [`request_shape`]: anything that cannot reuse the prefix byte for
 /// byte sends the flat shape instead.
 ///
-/// Every failure here is logged and surfaced as a synthetic notice, but never
-/// fails a turn (upstream's transform has the same contract).
+/// Failures surface as synthetic notices without failing a turn. Repeated
+/// checkpoint admission rejections share one notice until recovery.
 pub(in crate::runner) fn mctx_historian(
     ctx: &DrainCtx,
     budget: Budget,
@@ -938,9 +1010,7 @@ struct Firing<'a> {
     /// The session's shrink ladder: where this event's block ceiling starts and
     /// where a failed fold leaves the next one ([`LadderStore`]).
     ladder: &'a LadderStore,
-    /// The session's failed checkpoint identity: the compaction message id that
-    /// must not be re-asked after a validation rejection
-    /// ([`CheckpointFailureStore`]).
+    /// The session's validation skip or most recent admission notice.
     checkpoint_failures: &'a CheckpointFailureStore,
     /// Snapshot of the owning session's reasoning policy for this firing.
     reasoning_effort: Option<String>,
@@ -1118,42 +1188,52 @@ impl Firing<'_> {
                     // would produce the same rejected document on every event.
                     // A missing id cannot identify a retry, so that row skips
                     // the convergence path entirely instead of sharing "".
-                    let checkpoint_id = row.get("id").and_then(|id| id.as_str());
-                    if let Some(id) = checkpoint_id {
-                        let failures = super::lock(self.checkpoint_failures);
-                        if should_skip_checkpoint(&failures, session_id, id) {
-                            tracing::debug!(
-                                session = %session_id,
-                                checkpoint_id = id,
-                                "historian checkpoint skipped: this identity already failed validation"
-                            );
-                            break;
-                        }
+                    let checkpoint_id = row
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .filter(|id| !id.is_empty());
+                    let store = self.checkpoint_failures;
+                    if let Some(id) = checkpoint_id
+                        .filter(|id| should_skip_checkpoint(&super::lock(store), session_id, id))
+                    {
+                        tracing::debug!(
+                            session = %session_id,
+                            checkpoint_id = id,
+                            "historian checkpoint skipped: this identity already failed validation"
+                        );
+                        break;
                     }
                     let executed = match self
                         .execute_checkpoint(&checkpoint_chunk, row, Some(trigger))
                         .await
                     {
-                        Ok(Some(executed)) => executed,
-                        Ok(None) => break,
+                        Ok(outcome) => {
+                            checkpoint_finished(
+                                &mut super::lock(store),
+                                session_id,
+                                checkpoint_id,
+                                self.model,
+                                outcome.is_some(),
+                            );
+                            let Some(executed) = outcome else { break };
+                            executed
+                        }
                         Err(error) => {
-                            // Only a deterministic validation rejection is
-                            // remembered; a transport failure keeps the retry.
-                            if let Some(id) = checkpoint_id {
-                                let mut failures = super::lock(self.checkpoint_failures);
-                                record_checkpoint_failure(&mut failures, session_id, id, &error);
+                            if !should_report_checkpoint_failure(
+                                &mut super::lock(store),
+                                session_id,
+                                checkpoint_id,
+                                self.model,
+                                &error,
+                            ) {
+                                break;
                             }
                             tracing::warn!(session = %session_id, error = %error, "historian checkpoint fold failed");
                             return Err(error);
                         }
                     };
                     event.record(*checkpoint_chunk.covered.start(), &executed);
-                    // A checkpoint fold is a publish too: the session's ladder
-                    // and its failed-checkpoint identity are cleared exactly as
-                    // after a normal fold.
                     ladder_forget(self.ladder, session_id);
-                    let mut failures = super::lock(self.checkpoint_failures);
-                    forget_checkpoint(&mut failures, session_id);
                     continue;
                 }
                 // Under real pressure this is the one shape mctx cannot resolve
@@ -1689,9 +1769,137 @@ struct Published {
 mod tests {
     use super::*;
 
+    fn model(provider: &str, id: &str) -> ModelRef {
+        ModelRef {
+            provider_id: provider.to_owned(),
+            id: id.to_owned(),
+            variant: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checkpoint_admission_notice_is_atomic_for_sixteen_rejections() -> Result<()> {
+        let store = CheckpointFailureStore::default();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let store = Arc::clone(&store);
+            tasks.spawn(async move {
+                let model = model("cardinal", "deepseek-flash");
+                let error =
+                    anyhow::Error::new(CheckpointAdmissionFailure::UnknownOutput("missing"))
+                        .context("checkpoint cardinal/deepseek-flash");
+                should_report_checkpoint_failure(
+                    &mut crate::runner::lock(&store),
+                    "ses_a",
+                    Some("cp-1"),
+                    &model,
+                    &error,
+                )
+            });
+        }
+        let mut notices = 0;
+        while let Some(result) = tasks.join_next().await {
+            notices += usize::from(result?);
+        }
+        assert_eq!(
+            notices, 1,
+            "concurrent attempts must share the first notice"
+        );
+        assert!(
+            !should_skip_checkpoint(&crate::runner::lock(&store), "ses_a", "cp-1"),
+            "an admission rejection must not skip the next catalogue check"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_admission_notice_distinguishes_identity_and_typed_reason() {
+        use CheckpointAdmissionFailure::{UnknownInput, UnknownOutput};
+        let mut failures = CheckpointFailures::default();
+        let mut report = |session, id, model: &ModelRef, reason| {
+            let error = anyhow::Error::new(reason);
+            should_report_checkpoint_failure(&mut failures, session, id, model, &error)
+        };
+        let primary = model("p", "m");
+        let missing = UnknownOutput("absent");
+        let id = Some("cp-1");
+        assert!(report("a", id, &primary, missing), "first notice");
+        assert!(report("b", id, &primary, missing), "independent session");
+        assert!(
+            !report("a", id, &primary, missing),
+            "session a still remembers"
+        );
+        assert!(
+            report("a", id, &primary, UnknownOutput("invalid")),
+            "new cause"
+        );
+        assert!(
+            report("a", id, &primary, UnknownInput("invalid")),
+            "new dimension"
+        );
+        assert!(report("a", id, &primary, missing), "new streak");
+        assert!(report("a", id, &model("q", "m"), missing), "new provider");
+        assert!(report("a", id, &model("q", "n"), missing), "new model");
+        assert!(
+            report("a", Some("cp-2"), &model("q", "n"), missing),
+            "new checkpoint"
+        );
+        for _ in 0..2 {
+            assert!(report("a", None, &primary, missing), "no id to compare");
+        }
+        assert_eq!(failures.len(), 2, "retain one entry per session");
+    }
+
+    #[test]
+    fn checkpoint_admission_notice_resets_only_on_matching_recovery_or_cleanup() {
+        let mut failures = CheckpointFailures::default();
+        let primary = model("p", "m");
+        let id = Some("cp-1");
+        let error = anyhow::Error::new(CheckpointAdmissionFailure::Stale);
+        let report = |table: &mut CheckpointFailures| {
+            should_report_checkpoint_failure(table, "a", id, &primary, &error)
+        };
+        assert!(report(&mut failures), "first notice");
+        checkpoint_finished(&mut failures, "a", Some("cp-2"), &primary, true);
+        checkpoint_finished(&mut failures, "a", id, &model("q", "m"), false);
+        assert!(
+            !report(&mut failures),
+            "unrelated attempts cannot clear this rejection"
+        );
+        checkpoint_finished(&mut failures, "a", id, &primary, false);
+        assert!(
+            failures.is_empty(),
+            "admitted even if another run won the claim"
+        );
+        assert!(report(&mut failures), "notice after recovery");
+        for publisher in [&primary, &model("p", "other")] {
+            checkpoint_finished(&mut failures, "a", id, publisher, true);
+            assert!(
+                failures.is_empty(),
+                "publishing on {} must retire this checkpoint's notice",
+                publisher.id
+            );
+            assert!(report(&mut failures), "notice after publication");
+        }
+        let transport = anyhow::anyhow!("transport closed before response");
+        assert!(
+            should_report_checkpoint_failure(&mut failures, "a", id, &primary, &transport),
+            "a transport failure must surface"
+        );
+        assert!(
+            report(&mut failures),
+            "transport failure broke the admission streak"
+        );
+        forget_checkpoint(&mut failures, "a");
+        assert!(
+            failures.is_empty(),
+            "session cleanup must remove the notice"
+        );
+    }
+
     #[test]
     fn failed_checkpoint_is_skipped_until_identity_changes() {
-        let mut failures = std::collections::HashMap::<String, String>::new();
+        let mut failures = CheckpointFailures::default();
         let rejected = anyhow::Error::new(historian::ValidationFailure {
             message: "invalid document".to_owned(),
         });
@@ -1701,7 +1909,13 @@ mod tests {
             "a session with no recorded failure must retry a checkpoint"
         );
         assert!(
-            record_checkpoint_failure(&mut failures, "ses_a", "cp-1", &rejected),
+            should_report_checkpoint_failure(
+                &mut failures,
+                "ses_a",
+                Some("cp-1"),
+                &model("p", "m"),
+                &rejected
+            ),
             "a validation rejection must be recorded"
         );
         assert!(
@@ -1716,7 +1930,7 @@ mod tests {
             !should_skip_checkpoint(&failures, "ses_b", "cp-1"),
             "one session's failure must not suppress another session's checkpoint"
         );
-        forget_checkpoint(&mut failures, "ses_a");
+        checkpoint_finished(&mut failures, "ses_a", Some("cp-1"), &model("p", "m"), true);
         assert!(
             !should_skip_checkpoint(&failures, "ses_a", "cp-1"),
             "a published checkpoint must clear the recorded failure"
@@ -1725,12 +1939,22 @@ mod tests {
 
     #[test]
     fn transport_failure_does_not_record_checkpoint() {
-        let mut failures = std::collections::HashMap::<String, String>::new();
+        let mut failures = CheckpointFailures::default();
         let transport = anyhow::anyhow!("transport closed before response");
 
         assert!(
-            !record_checkpoint_failure(&mut failures, "ses_a", "cp-1", &transport),
-            "a transport failure must not be recorded as a deterministic rejection"
+            should_report_checkpoint_failure(
+                &mut failures,
+                "ses_a",
+                Some("cp-1"),
+                &model("p", "m"),
+                &transport
+            ),
+            "a transport failure must be reported"
+        );
+        assert!(
+            failures.is_empty(),
+            "a transport error is not a deterministic rejection"
         );
         assert!(
             !should_skip_checkpoint(&failures, "ses_a", "cp-1"),

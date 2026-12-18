@@ -256,6 +256,9 @@ pub const HISTORIAN_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// instead of blocking the session until restart.
 pub const HISTORIAN_LEASE: Duration = Duration::from_secs(2 * 5 * 60 + 60);
 
+/// Output reserved by both checkpoint preflight and final slice preparation.
+const CHECKPOINT_OUTPUT_TOKENS: usize = 4096;
+
 /// Longest failure string persisted to `mc_historian_run.error` (bytes).
 const MAX_FAILURE_DETAIL_BYTES: usize = 500;
 
@@ -378,6 +381,14 @@ fn flat_prompt_for<'prompt>(
 pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunOutcome>> {
     let chain = ModelChain::from_primary(ctx.primary_model, ctx.session_model);
     let mut model = chain.primary();
+    if let Some(checkpoint) = &plan.checkpoint {
+        crate::mctx::checkpoint_slices::check_checkpoint_admission(
+            ctx.catalog,
+            model,
+            CHECKPOINT_OUTPUT_TOKENS,
+            checkpoint.ratio,
+        )?;
+    }
     // Which task text the run's first attempt states. The prefix shape's
     // instruction carries no transcript (its ordinal index names the blocks
     // instead); the flat shape formats the whole chunk, and that prompt is
@@ -672,7 +683,7 @@ async fn run_checkpoint(
             model,
             extra_fields: &[],
             ratio: checkpoint.ratio,
-            output_tokens: 4096,
+            output_tokens: CHECKPOINT_OUTPUT_TOKENS,
             reasoning_effort: ctx.reasoning_effort,
         },
     )
@@ -1349,5 +1360,169 @@ pub(crate) fn historian_model(
         None => anyhow::bail!(
             "no model configured for the historian completion: set magic_context.historian_model or a default model"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ox_llm::chat_completions::chat::ChatFuture;
+    use ox_llm::model_catalog::ModelCatalog;
+    use ox_schema::support::ModelRef;
+
+    use super::*;
+    use crate::mctx::historian::{self, ChunkLimits};
+
+    struct CountingChat(AtomicUsize);
+
+    impl Chat for CountingChat {
+        fn stream_chat<'a>(&'a self, _: &'a ChatRequest) -> ChatFuture<'a> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                Err(ox_llm::error::ChatError::Upstream(
+                    "unexpected request".into(),
+                ))
+            })
+        }
+    }
+
+    // from_entries seeds display metadata only; exercise the physical route snapshot.
+    async fn checkpoint_catalog(config: &mut Config) -> Result<Arc<ModelCatalog>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        config.llm.providers.insert(
+            "mock".into(),
+            ox_llm::config::ProviderConfig {
+                base_url: format!("http://{}", listener.local_addr()?),
+                api_key: None,
+                protocol: None,
+                limits: Default::default(),
+            },
+        );
+        let catalog = ModelCatalog::new(&config.llm);
+        let serve = async {
+            let (mut socket, _) = listener.accept().await?;
+            let mut headers = BufReader::new(&mut socket).lines();
+            while let Some(line) = headers.next_line().await? {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"data":[
+                {"id":"fold","context_length":65536,"max_input_tokens":65536},
+                {"id":"small-context","context_length":4096,"max_input_tokens":65536,"max_output_tokens":4096},
+                {"id":"small-input","context_length":65536,"max_input_tokens":4096,"max_output_tokens":4096},
+                {"id":"no-frame","context_length":8192,"max_input_tokens":65536,"max_output_tokens":4096},
+                {"id":"escaped","context_length":25300,"max_input_tokens":65536,"max_output_tokens":4096},
+                {"id":"high-ratio","context_length":32768,"max_input_tokens":65536,"max_output_tokens":4096},
+                {"id":"calibrated","context_length":46282,"max_input_tokens":65536,"max_output_tokens":4096}
+            ]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(catalog.refresh(), serve)?;
+        Ok(catalog)
+    }
+
+    async fn run_test_checkpoint(ctx: &RunCtx<'_, '_>, ratio: f64) -> Result<Option<RunOutcome>> {
+        let rows = [(
+            1,
+            serde_json::json!({
+                "type": "compaction", "id": "cp", "time": {"created": 1},
+                "status": "completed", "reason": "manual", "summary": "summary", "recent": "recent"
+            }),
+        )];
+        let chunk = historian::chunk(&rows, 1, 2, ChunkLimits::unbounded(), &str::len)
+            .expect("renderable checkpoint");
+        let plan = RunPlan {
+            session_id: "session",
+            project: "project",
+            chunk: &chunk,
+            attempt: 1,
+            prompt: CompartmentPromptInputs {
+                seed_examples: "",
+                session_references: "",
+                project_memory: "",
+                user_profile: "",
+                input_source: &chunk.text,
+                memory_enabled: false,
+                user_observations_requested: false,
+                extraction_free: false,
+            },
+            prefix: None,
+            checkpoint: Some(CheckpointRun {
+                row: &rows[0].1,
+                ratio,
+            }),
+        };
+        run(ctx, &plan).await
+    }
+
+    #[tokio::test]
+    async fn checkpoint_admission_before_claim() -> Result<()> {
+        use crate::mctx::checkpoint_slices::CheckpointAdmissionFailure;
+        let db = ox_db::Db::open_in_memory().await?;
+        let mut config = Config::default();
+        let catalog = checkpoint_catalog(&mut config).await?;
+        let counter = Arc::new(CountingChat(AtomicUsize::new(0)));
+        let chat: Arc<dyn Chat> = counter.clone();
+        use CheckpointAdmissionFailure::{InsufficientWindow, UnknownOutput};
+        for (id, ratio, reason) in [
+            ("fold", 1.0, UnknownOutput("unverified_geometry")),
+            ("small-context", 1.0, InsufficientWindow),
+            ("small-input", 1.0, InsufficientWindow),
+            ("no-frame", 1.0, InsufficientWindow),
+            ("escaped", 1.0, InsufficientWindow),
+            ("high-ratio", 2.0, InsufficientWindow),
+            // floor(46282 * 85%) = 39339; the calibrated frame leaves one
+            // token, but even a single unescaped byte costs two.
+            ("calibrated", 2.0, InsufficientWindow),
+        ] {
+            let ctx = RunCtx {
+                db: &db,
+                config: &config,
+                chat: &chat,
+                catalog: &catalog,
+                primary_model: &ModelRef {
+                    provider_id: "mock".into(),
+                    id: id.into(),
+                    variant: None,
+                },
+                reasoning_effort: None,
+                session_model: None,
+            };
+            let error = run_test_checkpoint(&ctx, ratio)
+                .await
+                .expect_err("insufficient or unknown limits must block this checkpoint");
+            assert!(!error.is::<ValidationFailure>(), "no output to validate");
+            assert_eq!(
+                error.downcast_ref::<CheckpointAdmissionFailure>(),
+                Some(&reason),
+                "{id}: {error:#}"
+            );
+            assert!(
+                error.to_string().contains(&reason.to_string()),
+                "{id}: {error:#}"
+            );
+        }
+        assert_eq!(counter.0.load(Ordering::Relaxed), 0, "no completion");
+        let published = compartments::load(&db, "session").await?;
+        assert_eq!(
+            compartments::coverage_end(&published),
+            None,
+            "no new coverage"
+        );
+        let conn = db.acquire().await?;
+        let mut rows = conn
+            .query("SELECT count(*) FROM mc_historian_run", ())
+            .await?;
+        let count: i64 = rows.next().await?.context("run count")?.get(0)?;
+        assert_eq!(count, 0, "admission must precede claim_run");
+        Ok(())
     }
 }
