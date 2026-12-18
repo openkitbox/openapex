@@ -134,6 +134,10 @@ pub(crate) struct DrainCtx {
     /// process: where a pressure event's block ceiling starts after a failed
     /// fold ([`super::historian_trigger::LadderStore`]).
     pub historian_ladder: super::historian_trigger::LadderStore,
+    /// Per-session failed checkpoint identity, shared by every actor of the
+    /// process: a validation rejection suppresses further attempts on the same
+    /// compaction message ([`super::historian_trigger::CheckpointFailureStore`]).
+    pub checkpoint_failures: super::historian_trigger::CheckpointFailureStore,
     /// Per-session provider ÷ local token ratio (see
     /// [`crate::mctx::calibration`]): the unit every budget walk is measured in.
     pub calibrations: crate::mctx::calibration::Store,

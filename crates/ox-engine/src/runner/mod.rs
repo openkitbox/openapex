@@ -124,6 +124,10 @@ struct Inner {
     /// next pressure event starts there instead of re-deriving the chunk that
     /// failed.
     historian_ladder: historian_trigger::LadderStore,
+    /// Per-session failed checkpoint identity (process memory only): the
+    /// compaction message id whose validation failed, so the next event does
+    /// not re-ask a document that cannot validate.
+    checkpoint_failures: historian_trigger::CheckpointFailureStore,
     /// Per-session provider ÷ local token ratio (the budget's unit correction).
     /// Process memory only: a restart re-measures in one turn.
     calibrations: crate::mctx::calibration::Store,
@@ -358,11 +362,10 @@ const RUNNER_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
 impl Inner {
     /// Drop every runner-side table entry for one session: the registry entry
     /// (channels and flags), its keyed-instruction baseline, its historian
-    /// shrink ladder, its token calibration and its prompt-cache ledger. The
-    /// single owner of "what is
-    /// kept per session", shared by the actor's shutdown, the idle sweep and a
-    /// session delete — a new per-session table must be forgotten here or it
-    /// outlives its session.
+    /// shrink ladder and failed-checkpoint identity, its token calibration and
+    /// its prompt-cache ledger. The single owner of "what is kept per session",
+    /// shared by the actor's shutdown, the idle sweep and a session delete — a
+    /// new per-session table must be forgotten here or it outlives its session.
     ///
     /// Only process state goes: the session's rows, events and compartments are
     /// the database's, and a later dispatch of an evicted session rebuilds the
@@ -384,6 +387,7 @@ impl Inner {
     fn forget_tables(&self, session_id: &str) {
         lock(&self.instruction_baselines).remove(session_id);
         historian_trigger::ladder_forget(&self.historian_ladder, session_id);
+        historian_trigger::forget_checkpoint(&mut lock(&self.checkpoint_failures), session_id);
         crate::mctx::calibration::forget(&self.calibrations, session_id);
         self.cache_ledger.forget(session_id);
     }
@@ -485,6 +489,7 @@ impl Runner {
             live,
             instruction_baselines: Default::default(),
             historian_ladder: Default::default(),
+            checkpoint_failures: Default::default(),
             calibrations: Default::default(),
             cache_ledger: Default::default(),
             registry_lifecycle: Mutex::new(()),
@@ -1007,6 +1012,7 @@ impl ActorTask {
                 generation: svc.generation,
                 instruction_baselines: self.inner.instruction_baselines.clone(),
                 historian_ladder: self.inner.historian_ladder.clone(),
+                checkpoint_failures: self.inner.checkpoint_failures.clone(),
                 calibrations: self.inner.calibrations.clone(),
                 cache_ledger: Arc::clone(&self.inner.cache_ledger),
                 permissions: Arc::clone(&self.inner.permissions),

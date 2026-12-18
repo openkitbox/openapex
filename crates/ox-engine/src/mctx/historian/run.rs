@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 
 use crate::completion::collect_text;
 use crate::mctx::compartments::{self, NewCompartment, Tiers};
-use crate::mctx::historian_validate::{self, ValidateOptions};
+use crate::mctx::historian_validate::{self, ValidateOptions, ValidationFailure};
 use crate::mctx::promotion;
 use crate::runner::step::usage;
 use crate::runner::step::usage::{RequestKind, WireDiagnostic};
@@ -288,26 +288,6 @@ async fn collect_text_bounded(
 
 /// Importance a validated compartment gets when the model omitted the attribute.
 const DEFAULT_COMPARTMENT_IMPORTANCE: i64 = 50;
-
-/// A completion that could not be parsed or did not validate, carried with the
-/// validator's own message.
-///
-/// It is its own error type because the distinction is load-bearing: [`run`]
-/// re-prompts on this and gives up on a transport failure, and a caller (or a
-/// test) can tell the two apart with `Error::downcast_ref`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidationFailure {
-    /// The last attempt's validation message.
-    pub message: String,
-}
-
-impl std::fmt::Display for ValidationFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ValidationFailure {}
 
 /// The request shape one attempt sends, carrying that shape's task text.
 ///

@@ -147,3 +147,4 @@ pub use self::chunk::*;
 pub use self::prompt::*;
 pub use self::run::*;
 pub use self::trigger::*;
+pub use crate::mctx::historian_validate::ValidationFailure;

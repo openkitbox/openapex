@@ -224,6 +224,26 @@ impl std::fmt::Display for HistorianValidationError {
 
 impl std::error::Error for HistorianValidationError {}
 
+/// A deterministic validation rejection, carrying the validator's own reason.
+///
+/// The same completion is rejected the same way every time, so a caller can
+/// stop re-asking an identical request; a transport failure, by contrast, may
+/// succeed on retry. Callers tell them apart with `Error::downcast_ref` (or
+/// `anyhow::Error::is`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationFailure {
+    /// The validator's rejection message.
+    pub message: String,
+}
+
+impl std::fmt::Display for ValidationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ValidationFailure {}
+
 fn validation_error(message: impl Into<String>) -> HistorianValidationError {
     HistorianValidationError {
         message: message.into(),

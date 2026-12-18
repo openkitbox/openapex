@@ -48,6 +48,13 @@
 //! ceiling itself still re-asked that document once per event. A published fold
 //! clears the entry; a rejection already down at one block — the smallest legal
 //! document — warns once per event instead.
+//!
+//! A checkpoint whose slice validation fails has no smaller document to fall
+//! back to: unlike a fold it cannot shrink, so the next event would re-ask the
+//! same prompt and re-post the same failure notice forever. Its compaction
+//! message id is remembered per session ([`CheckpointFailureStore`]) only for
+//! deterministic validation rejections — a transport failure stays retryable —
+//! and a published checkpoint clears the entry.
 
 use std::sync::Arc;
 
@@ -159,6 +166,55 @@ fn ladder_failed(store: &LadderStore, session_id: &str, blocks: usize) -> usize 
 /// its other per-session tables are gone.
 pub(super) fn ladder_forget(store: &LadderStore, session_id: &str) {
     super::lock(store).remove(session_id);
+}
+
+/// The per-session checkpoint failure table, held beside the ladder (process
+/// memory only, exactly like [`LadderStore`]: a restart clears it). One entry
+/// per session: the id of the compaction message whose validation failed. A
+/// later checkpoint has a different id and gets its own attempt.
+pub(super) type CheckpointFailureStore = std::sync::Arc<std::sync::Mutex<CheckpointFailures>>;
+
+type CheckpointFailures = std::collections::HashMap<String, String>;
+
+/// Whether the recorded failure identity is the checkpoint about to run.
+///
+/// Pure over the caller-supplied table: the caller owns the lock and drops it
+/// before starting a completion.
+#[must_use]
+fn should_skip_checkpoint(
+    failures: &CheckpointFailures,
+    session_id: &str,
+    checkpoint_id: &str,
+) -> bool {
+    failures
+        .get(session_id)
+        .is_some_and(|failed| failed == checkpoint_id)
+}
+
+/// Remember a failed checkpoint's identity when the failure is deterministic.
+///
+/// A validation rejection re-asks the same document on every event, so it is
+/// worth converging; a transport failure does not, so it must stay retryable.
+/// Returns whether the failure was recorded. Pure over the caller-supplied
+/// table.
+fn record_checkpoint_failure(
+    failures: &mut CheckpointFailures,
+    session_id: &str,
+    checkpoint_id: &str,
+    error: &anyhow::Error,
+) -> bool {
+    if !error.is::<historian::ValidationFailure>() {
+        return false;
+    }
+    failures.insert(session_id.to_owned(), checkpoint_id.to_owned());
+    true
+}
+
+/// Clear a session's checkpoint failure identity. Both forget sites — a
+/// published checkpoint and session cleanup — share this one removal; the
+/// caller owns the lock.
+pub(super) fn forget_checkpoint(failures: &mut CheckpointFailures, session_id: &str) {
+    failures.remove(session_id);
 }
 
 /// Whether one pressure event folds another chunk or stops, and why.
@@ -413,6 +469,7 @@ pub(in crate::runner) fn mctx_historian(
     let catalog = Arc::clone(&ctx.model_catalog);
     let calibrations = Arc::clone(&ctx.calibrations);
     let ladder = Arc::clone(&ctx.historian_ladder);
+    let checkpoint_failures = Arc::clone(&ctx.checkpoint_failures);
     let session_id = ctx.session_id.clone();
     let project = ctx.directory.to_string_lossy().into_owned();
     let session_model = ModelRef {
@@ -448,6 +505,7 @@ pub(in crate::runner) fn mctx_historian(
             project: &project,
             ratio,
             ladder: &ladder,
+            checkpoint_failures: &checkpoint_failures,
             reasoning_effort,
             prefix: Some(live),
         };
@@ -673,6 +731,7 @@ pub(super) async fn patch_fold(
             &model.id,
         ),
         ladder: &ctx.historian_ladder,
+        checkpoint_failures: &ctx.checkpoint_failures,
         reasoning_effort,
         prefix: None,
     };
@@ -879,6 +938,10 @@ struct Firing<'a> {
     /// The session's shrink ladder: where this event's block ceiling starts and
     /// where a failed fold leaves the next one ([`LadderStore`]).
     ladder: &'a LadderStore,
+    /// The session's failed checkpoint identity: the compaction message id that
+    /// must not be re-asked after a validation rejection
+    /// ([`CheckpointFailureStore`]).
+    checkpoint_failures: &'a CheckpointFailureStore,
     /// Snapshot of the owning session's reasoning policy for this firing.
     reasoning_effort: Option<String>,
     /// The step request this firing may continue; `None` on the background
@@ -1051,6 +1114,22 @@ impl Firing<'_> {
                     budget.historian_chunk as usize,
                     &count,
                 ) {
+                    // A checkpoint cannot shrink: the same compaction message
+                    // would produce the same rejected document on every event.
+                    // A missing id cannot identify a retry, so that row skips
+                    // the convergence path entirely instead of sharing "".
+                    let checkpoint_id = row.get("id").and_then(|id| id.as_str());
+                    if let Some(id) = checkpoint_id {
+                        let failures = super::lock(self.checkpoint_failures);
+                        if should_skip_checkpoint(&failures, session_id, id) {
+                            tracing::debug!(
+                                session = %session_id,
+                                checkpoint_id = id,
+                                "historian checkpoint skipped: this identity already failed validation"
+                            );
+                            break;
+                        }
+                    }
                     let executed = match self
                         .execute_checkpoint(&checkpoint_chunk, row, Some(trigger))
                         .await
@@ -1058,14 +1137,23 @@ impl Firing<'_> {
                         Ok(Some(executed)) => executed,
                         Ok(None) => break,
                         Err(error) => {
+                            // Only a deterministic validation rejection is
+                            // remembered; a transport failure keeps the retry.
+                            if let Some(id) = checkpoint_id {
+                                let mut failures = super::lock(self.checkpoint_failures);
+                                record_checkpoint_failure(&mut failures, session_id, id, &error);
+                            }
                             tracing::warn!(session = %session_id, error = %error, "historian checkpoint fold failed");
                             return Err(error);
                         }
                     };
                     event.record(*checkpoint_chunk.covered.start(), &executed);
                     // A checkpoint fold is a publish too: the session's ladder
-                    // is cleared exactly as after a normal fold.
+                    // and its failed-checkpoint identity are cleared exactly as
+                    // after a normal fold.
                     ladder_forget(self.ladder, session_id);
+                    let mut failures = super::lock(self.checkpoint_failures);
+                    forget_checkpoint(&mut failures, session_id);
                     continue;
                 }
                 // Under real pressure this is the one shape mctx cannot resolve
@@ -1595,4 +1683,58 @@ struct Published {
     covered: String,
     /// Compartments the event or patch published.
     compartments: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_checkpoint_is_skipped_until_identity_changes() {
+        let mut failures = std::collections::HashMap::<String, String>::new();
+        let rejected = anyhow::Error::new(historian::ValidationFailure {
+            message: "invalid document".to_owned(),
+        });
+
+        assert!(
+            !should_skip_checkpoint(&failures, "ses_a", "cp-1"),
+            "a session with no recorded failure must retry a checkpoint"
+        );
+        assert!(
+            record_checkpoint_failure(&mut failures, "ses_a", "cp-1", &rejected),
+            "a validation rejection must be recorded"
+        );
+        assert!(
+            should_skip_checkpoint(&failures, "ses_a", "cp-1"),
+            "the same identity must be skipped after a validation rejection"
+        );
+        assert!(
+            !should_skip_checkpoint(&failures, "ses_a", "cp-2"),
+            "a new checkpoint identity must be retryable"
+        );
+        assert!(
+            !should_skip_checkpoint(&failures, "ses_b", "cp-1"),
+            "one session's failure must not suppress another session's checkpoint"
+        );
+        forget_checkpoint(&mut failures, "ses_a");
+        assert!(
+            !should_skip_checkpoint(&failures, "ses_a", "cp-1"),
+            "a published checkpoint must clear the recorded failure"
+        );
+    }
+
+    #[test]
+    fn transport_failure_does_not_record_checkpoint() {
+        let mut failures = std::collections::HashMap::<String, String>::new();
+        let transport = anyhow::anyhow!("transport closed before response");
+
+        assert!(
+            !record_checkpoint_failure(&mut failures, "ses_a", "cp-1", &transport),
+            "a transport failure must not be recorded as a deterministic rejection"
+        );
+        assert!(
+            !should_skip_checkpoint(&failures, "ses_a", "cp-1"),
+            "a transport failure must leave the checkpoint retryable"
+        );
+    }
 }

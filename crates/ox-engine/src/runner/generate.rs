@@ -70,6 +70,7 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
         generation: svc.generation,
         instruction_baselines: Arc::clone(&inner.instruction_baselines),
         historian_ladder: Arc::clone(&inner.historian_ladder),
+        checkpoint_failures: Arc::clone(&inner.checkpoint_failures),
         calibrations: Arc::clone(&inner.calibrations),
         cache_ledger: Arc::clone(&inner.cache_ledger),
         permissions: Arc::clone(&inner.permissions),
