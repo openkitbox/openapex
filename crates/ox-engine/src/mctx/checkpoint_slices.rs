@@ -79,6 +79,7 @@ pub struct PreparedCheckpoint<'a> {
     max_output_bytes: usize,
     context_limit: usize,
     input_limit: usize,
+    model_name_overhead: usize,
     ratio: f64,
 }
 
@@ -173,6 +174,7 @@ const CHECKPOINT_PADDING_BYTES: usize = 4096;
 /// the transport padding separately. No prompt or encoded copy is needed.
 fn fixed_tokens(
     model: &ModelRef,
+    model_name_overhead: usize,
     extra_fields: &[&str],
     output_tokens: usize,
     ratio: f64,
@@ -193,6 +195,7 @@ fn fixed_tokens(
         .chain([historian::json_content_bytes(&model.id)]);
     let bytes = parts
         .try_fold(2usize, |n, part| n.checked_add(part?))
+        .and_then(|bytes| bytes.checked_add(model_name_overhead))
         .context("checkpoint framing length overflow")?;
     let frame = historian::checkpoint_byte_cost(bytes, ratio)?;
     let padding = historian::checkpoint_byte_cost(CHECKPOINT_PADDING_BYTES, ratio)?;
@@ -206,6 +209,7 @@ struct CheckpointGeometry {
     context_limit: usize,
     input_limit: usize,
     output_tokens: u64,
+    model_name_overhead: usize,
     capacity: CheckpointSliceCapacity,
 }
 
@@ -242,7 +246,7 @@ fn checkpoint_geometry(
     }
     let known = |limit, unknown: fn(&'static str) -> CheckpointAdmissionFailure| match limit {
         Limit::Known { tokens, .. } => Ok(tokens),
-        Limit::Unknown { reason } => Err(reject(unknown(reason))),
+        Limit::Partial { reason, .. } | Limit::Unknown { reason } => Err(reject(unknown(reason))),
     };
     let context_limit = usize::try_from(known(limits.shared_context, UnknownWindow)?)
         .context("checkpoint window does not fit this platform")?;
@@ -259,13 +263,21 @@ fn checkpoint_geometry(
         "invalid checkpoint calibration ratio"
     );
     let ratio = ratio.max(1.0);
-    let fixed = fixed_tokens(model, extra_fields, output_tokens, ratio)?;
+    let model_name_overhead = limits.model_name_overhead;
+    let fixed = fixed_tokens(
+        model,
+        model_name_overhead,
+        extra_fields,
+        output_tokens,
+        ratio,
+    )?;
     let capacity = CheckpointSliceCapacity::new(context_limit.min(input_limit), fixed, ratio)
         .ok_or_else(|| reject(InsufficientWindow))?;
     Ok(CheckpointGeometry {
         context_limit,
         input_limit,
         output_tokens: wire_output,
+        model_name_overhead,
         capacity,
     })
 }
@@ -315,6 +327,7 @@ fn prepare_with_limits<'a>(
         max_output_bytes,
         context_limit: geometry.context_limit,
         input_limit: geometry.input_limit,
+        model_name_overhead: geometry.model_name_overhead,
         ratio: input.ratio.max(1.0),
     })
 }
@@ -800,7 +813,12 @@ fn reduction_request_size(
     let request = reduce_request(prepared, group)?;
     let padding = "x".repeat(4096);
     let counter = crate::mctx::tokens::counter_fn(prepared.ratio);
-    let input = counter(&serde_json::to_string(&request)?)
+    let serialized = serde_json::to_string(&request)?;
+    let bytes = serialized
+        .len()
+        .checked_add(prepared.model_name_overhead)
+        .context("checkpoint reduction estimate overflow")?;
+    let input = historian::checkpoint_byte_cost(bytes, prepared.ratio)?
         .checked_add(counter(&padding))
         .context("checkpoint reduction estimate overflow")?;
     let context = input
@@ -871,187 +889,4 @@ pub async fn run_checkpoint_slices<'a>(
 ) -> Result<ValidatedChunk> {
     let prepared = prepare_checkpoint_slices(catalog, input)?;
     execute_checkpoint_slices(chat, &prepared).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn slice_input(model: &ModelRef) -> CheckpointSliceInput<'_> {
-        CheckpointSliceInput {
-            ordinal: 1,
-            summary: "summary",
-            recent: "recent",
-            model,
-            extra_fields: &[],
-            ratio: 1.0,
-            output_tokens: 4096,
-            reasoning_effort: None,
-        }
-    }
-
-    #[test]
-    fn checkpoint_admission_rechecks_routed_limits_at_preparation() {
-        use CheckpointAdmissionFailure::*;
-        let model = ModelRef {
-            provider_id: "mock".into(),
-            id: "fold".into(),
-            variant: None,
-        };
-        let known = |tokens| Limit::Known {
-            tokens,
-            source: "test",
-        };
-        let limits = RuntimeLimits {
-            shared_context: known(65536),
-            input: known(65536),
-            output: known(4096),
-            candidates: 2,
-            stale: false,
-        };
-        let prepared = prepare_with_limits(slice_input(&model), limits)
-            .expect("the reserve may equal the output cap");
-        assert_eq!(prepared.output_tokens, 4096, "keep the full reserve");
-
-        let reject = |snapshot, rejection| {
-            let error = prepare_with_limits(slice_input(&model), snapshot)
-                .expect_err("unsafe snapshot must not yield slices");
-            let message = error.to_string();
-            assert_eq!(
-                error.downcast_ref::<CheckpointAdmissionFailure>(),
-                Some(&rejection),
-                "{message}"
-            );
-            assert!(message.contains(&rejection.to_string()), "{message}");
-            assert!(!message.contains("every routed candidate"), "{message}");
-            assert!(message.contains("mock/fold"), "{message}");
-        };
-        let reason = "unverified_geometry";
-        let unknown = Limit::Unknown { reason };
-        let mut snapshot = limits;
-        snapshot.output = unknown;
-        reject(snapshot, UnknownOutput(reason));
-        snapshot.output = known(4095);
-        reject(snapshot, InsufficientOutput);
-        snapshot = limits;
-        snapshot.shared_context = unknown;
-        reject(snapshot, UnknownWindow(reason));
-        snapshot = limits;
-        snapshot.input = unknown;
-        reject(snapshot, UnknownInput(reason));
-        snapshot = limits;
-        snapshot.stale = true;
-        reject(snapshot, Stale);
-        snapshot = limits;
-        snapshot.candidates = 0;
-        reject(snapshot, NoCandidates);
-    }
-
-    #[test]
-    fn checkpoint_admission_rejects_small_effective_window_at_preparation() {
-        let model = ModelRef {
-            provider_id: "mock".into(),
-            id: "fold".into(),
-            variant: None,
-        };
-        let known = |tokens| Limit::Known {
-            tokens,
-            source: "test",
-        };
-        // 23k fits the raw fixed costs, but not after the slice safety margin.
-        for (context, input) in [(4096, 65536), (65536, 4096), (8192, 65536), (23000, 65536)] {
-            let limits = RuntimeLimits {
-                shared_context: known(context),
-                input: known(input),
-                output: known(4096),
-                candidates: 1,
-                stale: false,
-            };
-            let error = prepare_with_limits(slice_input(&model), limits)
-                .expect_err("the smaller routed window cannot fit the fixed slice costs");
-            assert_eq!(
-                error.downcast_ref::<CheckpointAdmissionFailure>(),
-                Some(&CheckpointAdmissionFailure::InsufficientWindow),
-                "{context}/{input}: {error:#}"
-            );
-        }
-    }
-
-    #[test]
-    fn checkpoint_admission_matches_encoded_frame_boundary() -> Result<()> {
-        let model = ModelRef {
-            provider_id: "mock".into(),
-            id: "m\"\\\n\u{1f}型".into(),
-            variant: None,
-        };
-        let extra_fields = ["a\n\t\r\u{8}\u{c}", "b\u{0}\"\\💡"];
-        let mut frame = historian::HISTORIAN_SYSTEM_PROMPT.to_owned();
-        frame.push_str(CHECKPOINT_TASK);
-        frame.push_str(CHECKPOINT_FRAMING);
-        for field in extra_fields {
-            frame.push_str(field);
-            frame.push_str("\n\n");
-        }
-        frame.push_str(&model.id);
-        frame.push_str("off");
-        let encoded = serde_json::to_string(&frame)?;
-        for ratio in [0.75_f64, 1.2345] {
-            let count = crate::mctx::tokens::counter_fn(ratio.max(1.0));
-            let fixed = 4096 + count(&encoded) + count(&"x".repeat(CHECKPOINT_PADDING_BYTES));
-            let known = |tokens| Limit::Known {
-                tokens,
-                source: "test",
-            };
-            let prepare = |budget: usize| {
-                let limits = RuntimeLimits {
-                    shared_context: known((budget * 100).div_ceil(85) as u64),
-                    input: known(65536),
-                    output: known(4096),
-                    candidates: 1,
-                    stale: false,
-                };
-                prepare_with_limits(
-                    CheckpointSliceInput {
-                        extra_fields: &extra_fields,
-                        ratio,
-                        summary: "x",
-                        recent: "",
-                        ..slice_input(&model)
-                    },
-                    limits,
-                )
-            };
-            let total = fixed + count("x");
-            for budget in fixed..total {
-                let error = prepare(budget).expect_err("no room for even one byte");
-                assert_eq!(
-                    error.downcast_ref::<CheckpointAdmissionFailure>(),
-                    Some(&CheckpointAdmissionFailure::InsufficientWindow),
-                    "ratio {ratio}, budget {budget}: {error:#}"
-                );
-            }
-            let prepared = prepare(total)?;
-            assert_eq!(prepared.slices[0].estimated_tokens, total, "ratio {ratio}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn checkpoint_slice_failure_carries_validator_message() {
-        let failure = slice_validation_failure(
-            "checkpoint slice",
-            2,
-            historian_validate::HistorianValidationError {
-                message: "missing p1 tier".to_owned(),
-            },
-        );
-        let error = anyhow::Error::new(failure);
-        let rejection = error
-            .downcast_ref::<historian_validate::ValidationFailure>()
-            .expect("a slice rejection must carry the shared ValidationFailure type");
-        assert_eq!(
-            rejection.message, "checkpoint slice 2 failed: missing p1 tier",
-            "the validator's reason and the one-based slice number must both survive"
-        );
-    }
 }

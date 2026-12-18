@@ -267,7 +267,6 @@ async fn execute_once(
         "mctx baseline coverage",
     )
     .await?;
-    let latest_usage = latest_assistant_usage(db, session_id).await?;
     let completed_compaction = latest_completed_compaction(db, session_id).await?;
     let checkpoint_changed = completed_compaction.is_some()
         && state
@@ -367,13 +366,30 @@ async fn execute_once(
         .is_some_and(|state| frozen_half(Some(state), "m0").is_none());
     let reconcile_pending = state.as_ref().is_some_and(|state| state.reconcile_pending);
     let pending_delta = render_pending_new_compartments(&compartments, baseline_coverage, coverage);
+    let foldable = has_foldable_compartments(&compartments, baseline_coverage, coverage);
+    let latest_usage = if foldable && budget.window().is_some() {
+        let checkpoint = completed_compaction
+            .as_ref()
+            .map(|item| (item.seq, item.id.as_str()));
+        super::budget::live_report_after(db, session_id, baseline_coverage, coverage, checkpoint)
+            .await?
+            .filter(|report| {
+                report
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.provider_id == provider_id && model.id == model_id)
+            })
+            .map(|report| report.input)
+    } else {
+        None
+    };
     let pressure = requires_hard_rebuild(
         &pending_delta,
         frozen_half(state.as_ref(), "m0").unwrap_or(""),
         &budget,
         &count_tokens,
         latest_usage.and_then(|tokens| budget.usage_percentage(tokens)),
-        has_foldable_compartments(&compartments, baseline_coverage, coverage),
+        foldable,
     );
     let calibration_pressure = state.as_ref().is_some_and(|state| {
         state.m0_identity.as_ref().is_some_and(|identity| {
@@ -894,42 +910,6 @@ async fn read_kv_int(db: &Db, key: &str, what: &str) -> Result<i64> {
         .transpose()
         .with_context(|| format!("load {what}"))?;
     Ok(value.and_then(|v| v.parse().ok()).unwrap_or(0))
-}
-
-async fn latest_assistant_usage(db: &Db, session_id: &str) -> Result<Option<i64>> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT data FROM session_message
-             WHERE session_id = ?1 AND type = 'assistant'
-             ORDER BY seq DESC LIMIT 1",
-        )
-        .await
-        .context("load latest assistant usage")?;
-    let row = optional(&mut stmt, [session_id])
-        .await
-        .context("load latest assistant usage")?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    #[derive(serde::Deserialize)]
-    struct UsageRow {
-        tokens: Option<serde_json::Value>,
-    }
-    let data: String = row.get(0)?;
-    let data: UsageRow = serde_json::from_str(&data).context("decode latest assistant usage")?;
-    let Some(tokens) = data.tokens else {
-        return Ok(None);
-    };
-    let Some(input) = tokens.get("input").and_then(serde_json::Value::as_i64) else {
-        return Ok(None);
-    };
-    let cached = tokens
-        .get("cache")
-        .and_then(|cache| cache.get("read"))
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(0);
-    Ok(Some(input.saturating_add(cached)))
 }
 
 async fn boundary_exists(db: &Db, session_id: &str, ordinal: i64) -> Result<bool> {

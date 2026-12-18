@@ -51,12 +51,18 @@
 //!
 //! ## Documented deviations from the reference
 //!
-//! - **The bands are derived from one knob, the reference's way.** The
-//!   proactive floor (`execute − 2`) and the force band (`max(85, execute + 2)`)
-//!   come from [`MctxConfig::execute_threshold_percentage`](crate::mctx::MctxConfig)
-//!   through [`Budget`](crate::mctx::budget::Budget), so an operator tunes one
-//!   number and every budget follows. A `soft_threshold`/`hard_threshold` pair
-//!   from an older `ox.toml` is warned about and ignored.
+//! - **One automatic threshold.** Unlike MC boundary.rs:42-47,897,983,
+//!   ox never starts two percentage points early or on tail size alone with
+//!   a known window. At 80% the runner prioritizes a quiet checkpoint, using
+//!   existing coverage or a template, without depending on historian output.
+//!   Once the template lands and releases the slot, normal historian runs
+//!   may archive unprocessed history strictly before the previous checkpoint.
+//!   There, earlier checkpoints are ordinal-only noise: the raw rows already
+//!   represent that history. Live checkpoint slicing is unchanged. Unlike MC,
+//!   ox can publish before the reply that measured the old input, so pressure
+//!   follows the admitted assistant's history boundary and actual model, not
+//!   the ordinal assigned when its response settles. Only unknown
+//!   windows retain the three-budget live-tail fallback.
 //! - **The run row is a state, not a phase machine.** The reference's
 //!   `mc_historian_pending_run` is a queue for a *separate* claimant process:
 //!   `pending/claimed/reported/parked` plus lease, heartbeat and deadline
@@ -79,13 +85,7 @@
 //!   (`with_content_language_directive`, line ~142); ox has no language
 //!   resolver, so there is nothing to append. The reference's repair prompt
 //!   (`build_historian_repair_prompt`) is validation, i.e. Task 6b.
-//! - **The trigger implements the bands and the tail budget.** The reference's
-//!   `TriggerReason` also carries a commit-cluster reason and reclaim-ride
-//!   suppression when tail reducers would already satisfy the target. ox fires
-//!   on the derived usage bands *or* on the tail alone exceeding
-//!   [`Budget::trigger`](crate::mctx::budget::Budget) (the `TailSize` floor),
-//!   and the suppression gates have nothing to suppress until ox has a reclaim
-//!   ride.
+//! - No commit-cluster trigger or reclaim-ride suppression.
 //! - **Synthetic rows are skipped, as the reference skips `meta.synthetic`.**
 //! - **No completion timeout.** The reference leases a run to a separate
 //!   claimant with a lease deadline, so a hung claimant expires. ox runs the
@@ -109,10 +109,16 @@
 //! - **The repair retry is bounded here, and re-prompts the same model.** The
 //!   reference's invalid-output retry lives in its producer loop
 //!   (`run_historian_firing`) and walks its *fallback model chain*, re-prompting
-//!   the next available model with the repair prompt. ox's [`run`] drives one
-//!   model, so the bound is the local [`HISTORIAN_MAX_ATTEMPTS`] and every
-//!   attempt goes to the same model.
-//! - **A validation-rejected fold shrinks its chunk.** The reference abandons
+//!   the next available model with the repair prompt. ox repairs on the same
+//!   model and only switches on transport failure. Both retries count against
+//!   the local [`HISTORIAN_MAX_ATTEMPTS`].
+//! - **Archive admission happens on the complete wire request.** MC's
+//!   `historian_producer.rs:29-33` requests 32k tokens and relies on the
+//!   provider to clamp it. ox checks each route locally, including repairs and
+//!   model changes. It keeps at least the checkpoint reply reserve (or the
+//!   provider's smaller output cap), preferring the full flat chunk over an
+//!   oversized cache prefix. A missing shared window cannot authorize a send.
+//! - **A validation- or size-rejected fold shrinks its chunk.** The reference abandons
 //!   the firing with a failure backoff and re-asks the same chunk on the next
 //!   firing (`mc-module/src/historian.rs::completion_failure_backoff_at_ms`),
 //!   which has no convergence guarantee: a chunk too large to type into a valid

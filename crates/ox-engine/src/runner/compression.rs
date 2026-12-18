@@ -7,37 +7,14 @@
 
 use ox_context::budget::Budget;
 
-/// Whether a reported context usage has reached the fold band.
-///
-/// `budget.soft_pct` is the one threshold shared by the step boundary and the
-/// tail fold. An unknown usage (`None`) is not due: fail closed rather than
-/// guessing a percentage from a missing window.
+/// The last live provider reading can supplement, never dilute, the current
+/// calibrated estimate. Both already include fixed layers. At turn end there
+/// is no new request to measure, so the caller supplies zero for the estimate.
 #[must_use]
-pub(crate) fn fold_due(budget: &Budget, usage_pct: Option<f64>) -> bool {
-    usage_pct.is_some_and(|pct| pct >= budget.soft_pct)
-}
-
-/// Whether the locally estimated request input has reached the absolute fold
-/// threshold (`Budget::fold_threshold`).
-///
-/// This is ox's own request-budget judgement: it fires when the provider has
-/// not reported usage (or reports a stale reading) and the local estimate of
-/// the wire request reached the threshold, so a fold starts without waiting
-/// for provider usage. The threshold compares the raw window share of
-/// `local_input_tokens` (system, tools and history included), not the
-/// baseline-adjusted usage percentage; the window behind it is already capped
-/// by `context_caps`, matching the window admission uses.
-///
-/// `FoldTrigger::Budget` covers both requests rejected by admission overflow
-/// and requests whose local estimate reached this absolute threshold: both are
-/// ox's own request-budget decision. A provider usage reading over the soft
-/// band still takes the `Pressure` path, so normal folding cadence is
-/// unchanged.
-#[must_use]
-pub(crate) fn local_fold_due(budget: &Budget, local_input_tokens: u64) -> bool {
-    budget
-        .fold_threshold
-        .is_some_and(|threshold| local_input_tokens >= threshold)
+pub(super) fn fold_pressure(budget: &Budget, reported: Option<i64>, estimated: u64) -> Option<i64> {
+    let observed = reported.unwrap_or_default().max(0);
+    let input = observed.max(i64::try_from(estimated).unwrap_or(i64::MAX));
+    (input as u64 >= budget.fold_threshold?).then_some(input)
 }
 
 /// The user-facing description of a failed hidden compression.

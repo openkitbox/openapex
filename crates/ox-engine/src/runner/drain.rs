@@ -21,11 +21,10 @@
 //!   steps until a step finishes without tool calls (`needsContinuation`).
 //!   Between steps, steer items that arrived mid-turn are delivered (a
 //!   compaction control at the steer head owns that boundary and runs
-//!   first). A 400 context-overflow before any output starts one quiet
-//!   background fold (a fold already in flight is waited out, not failed
-//!   closed on), then retries the step with a relief tool-output view; a
-//!   second overflow fails the turn without another fold or a visible
-//!   compaction event. Manual `/compact` still runs its visible compaction.
+//!   first). A pre-output overflow rebuilds the step with a relief tool-output
+//!   view. Waiting for an in-flight fold leaves one chance for a quiet fold
+//!   if the rebuilt request still won't fit. Two provider rejections end the
+//!   step. Manual `/compact` still runs its visible compaction.
 //!   A mid-stream interrupted stream settles its partial row and continues
 //!   via a synthetic prompt (upstream `Outcome.Continue`).
 //! - Quiet inbox → the drain completes and the actor publishes the terminal.
@@ -185,6 +184,15 @@ impl DrainCtx {
         self.mcp = Arc::clone(&svc.mcp);
         self.tools = svc.tools_for(self.agent);
         self.generation = svc.generation;
+    }
+
+    /// Claim before registering work: steps never queue behind a model list GET.
+    pub(super) fn refresh_catalog(&self) {
+        if let Some(refresh) = self.model_catalog.background_refresh()
+            && let Err(error) = self.tasks.spawn_auxiliary(refresh)
+        {
+            tracing::debug!(%error, "catalog refresh registration closed");
+        }
     }
 
     /// The session's budgets for a step running `model_id`, with the fixed
@@ -478,29 +486,63 @@ enum TurnOutcome {
     Failed(SessionError),
 }
 
-/// One overflow per turn may start a quiet, non-blocking fold, or wait for the
-/// one already in flight; a second one fails closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OverflowRecovery {
-    FoldAndRetry,
-    Fail(compaction::BudgetFold),
+/// Count settled steps, not request builds. Only completion renews the budget.
+#[derive(Default)]
+struct StepProgress {
+    completed: u32,
+    recovery: OverflowRecovery,
 }
 
-/// Pure decision from the turn-local fold budget: no DB, no events.
-#[must_use]
-fn overflow_recovery(fold_outcome: Option<compaction::BudgetFold>) -> OverflowRecovery {
-    match fold_outcome {
-        Some(outcome) => OverflowRecovery::Fail(outcome),
-        None => OverflowRecovery::FoldAndRetry,
+#[derive(Default)]
+enum OverflowRecovery {
+    #[default]
+    Fresh,
+    Waited {
+        provider_rejected: bool,
+    },
+    Spent(compaction::BudgetFold),
+}
+
+impl StepProgress {
+    fn complete(&mut self) {
+        self.completed = self.completed.saturating_add(1);
+        self.recovery = OverflowRecovery::Fresh;
+    }
+
+    /// Only local admission uses this kind (step::attempt::run); HTTP and
+    /// in-band rejections keep their provider error kinds.
+    const LOCAL_OVERFLOW: &str = "context-overflow";
+
+    /// A second actual provider rejection must never cause a third send.
+    #[must_use]
+    fn exhausted(&self, kind: &str) -> Option<compaction::BudgetFold> {
+        match self.recovery {
+            OverflowRecovery::Waited {
+                provider_rejected: true,
+            } if kind != Self::LOCAL_OVERFLOW => Some(compaction::BudgetFold::Waited),
+            OverflowRecovery::Spent(outcome) => Some(outcome),
+            _ => None,
+        }
+    }
+
+    /// Rebuild even after a skipped/failed fold: Relief may suffice. A second
+    /// lost race gets one last recheck, never another slot acquisition.
+    #[must_use]
+    fn rebuild(&mut self, outcome: compaction::BudgetFold, kind: &str) -> bool {
+        self.recovery = match (&self.recovery, outcome) {
+            (OverflowRecovery::Fresh, compaction::BudgetFold::Waited) => OverflowRecovery::Waited {
+                provider_rejected: kind != Self::LOCAL_OVERFLOW,
+            },
+            _ => OverflowRecovery::Spent(outcome),
+        };
+        outcome != compaction::BudgetFold::Cancelled
     }
 }
 
 /// One turn: consecutive steps sharing one model snapshot (upstream `drain`
 /// step loop). A step that finished with tool calls
-/// continues into the next step after its tools settled; a step rejected as
-/// context overflow starts one quiet, non-blocking background fold and
-/// retries with an aggregate tool-output relief view; a second overflow
-/// fails the turn explicitly instead of folding again. A length-truncated
+/// continues into the next step after its tools settled. Pre-output
+/// overflow recovery is bounded per step by [`StepProgress`]. A length-truncated
 /// step continues via the tool-call boundary when the
 /// truncated response carried tool calls (`needsContinuation`), else via a
 /// synthetic user prompt, giving up after three consecutive truncations
@@ -551,15 +593,12 @@ async fn run_turn(
     // agent selection above came from, so the two cannot cross revisions.
     let model =
         super::model_roles::turn_model(&local.model_catalog, requested, session_model.clone());
-    let mut fold_outcome: Option<compaction::BudgetFold> = None;
     let mut tool_view = if local.relief.is_active(&local.db, &local.session_id).await? {
         ToolView::Relief
     } else {
         ToolView::Full
     };
-    // Per-turn state: loop iterations started, the repeated-call detector,
-    // and whether it asked for the next step to be the final one.
-    let mut steps: u32 = 0;
+    let mut progress = StepProgress::default();
     let mut guard = LoopGuard::new();
     let mut wrap_up = false;
     // A turn-local breaker for steps whose tool calls carried no arguments.
@@ -570,8 +609,7 @@ async fn run_turn(
         }
         local.refresh();
         let ctx = &local;
-        let final_step = is_final_step(steps, ctx.config.turn.max_steps, wrap_up);
-        steps += 1;
+        let final_step = is_final_step(progress.completed, ctx.config.turn.max_steps, wrap_up);
         let mut params = super::step::StepParams {
             assistant_message_id: id::id("msg"),
             agent: &agent,
@@ -587,6 +625,7 @@ async fn run_turn(
                 calls,
                 empty_inputs,
             } => {
+                progress.complete();
                 if empty_input_breaker.observe(empty_inputs) == EmptyInputVerdict::Stop {
                     // The model is not producing tool arguments at all. Another
                     // step would ask for approval on another empty call, so the
@@ -679,25 +718,26 @@ async fn run_turn(
                     })
                     .await?;
             }
-            super::step::StepOutcome::Overflow { mut error } => {
-                match overflow_recovery(fold_outcome) {
-                    OverflowRecovery::FoldAndRetry => {
-                        ctx.relief.activate(&ctx.db, &ctx.session_id).await?;
-                        tool_view = ToolView::Relief;
-                        // Quiet: no compaction events reach the client. A fold
-                        // already in flight is waited out — its checkpoint is
-                        // exactly what this request is waiting for — and the
-                        // gate runs again inside a fold that wins the slot.
-                        fold_outcome = Some(compaction::fold_for_budget(ctx, token).await);
-                    }
-                    OverflowRecovery::Fail(outcome) => {
-                        // Relief did not fit either: fail closed instead of
-                        // folding twice or falling back to visible compaction.
-                        error.message =
-                            compaction::overflow_failure_message(outcome, &error.message);
+            super::step::StepOutcome::Overflow { mut error, settled } => {
+                if token.is_cancelled() {
+                    return Ok(TurnOutcome::Interrupted);
+                }
+                if let Some(outcome) = progress.exhausted(&error.kind) {
+                    error.message = compaction::overflow_failure_message(outcome, &error.message);
+                    if !settled {
                         super::step::fail_step(ctx, &params, error.clone(), None, false).await?;
-                        return Ok(TurnOutcome::Failed(error));
                     }
+                    return Ok(TurnOutcome::Failed(error));
+                }
+                if tool_view == ToolView::Full {
+                    ctx.relief.activate(&ctx.db, &ctx.session_id).await?;
+                    tool_view = ToolView::Relief;
+                }
+                // Only pre-output overflows reach here. Re-enter step::run
+                // with fresh history, never the settled tool/steer boundary.
+                let outcome = compaction::fold_for_budget(ctx, &model, token).await;
+                if !progress.rebuild(outcome, &error.kind) {
+                    return Ok(TurnOutcome::Interrupted);
                 }
             }
             super::step::StepOutcome::Interrupted => return Ok(TurnOutcome::Interrupted),

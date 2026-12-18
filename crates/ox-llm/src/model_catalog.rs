@@ -2,9 +2,10 @@
 //! config file.
 //!
 //! The endpoints already report what a client needs — the id, the provider
-//! (`owned_by`) and the context window (`context_length` / `context_window` /
-//! `max_input_tokens`) — so keeping a `[[models]]` list in `ox.toml` was a
-//! second source of truth that drifted the moment a model was added upstream.
+//! (`owned_by`), shared context (`context_length` / `context_window`) and
+//! separate input limit (`max_input_tokens`) — so keeping a `[[models]]`
+//! list in `ox.toml` was a second source of truth that drifted the moment a
+//! model was added upstream.
 //! The file now names at most a *default* (`default_model`) and, once `[models]`
 //! routes exist, the logical ids the client sees; the metadata behind them
 //! still comes from here.
@@ -105,18 +106,30 @@ struct CatalogEndpoint {
     builtin: Option<&'static BuiltinProvider>,
 }
 
-/// A physical dimension is never inferred from display metadata.
+/// A physical dimension is never inferred from display metadata. `Partial`
+/// carries both the tightest known cap and the first reason for missing data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
     Known { tokens: u64, source: &'static str },
+    Partial { tokens: u64, reason: &'static str },
     Unknown { reason: &'static str },
 }
 
 impl Limit {
+    /// Only a complete intersection can establish a trusted route window.
     #[must_use]
     pub fn tokens(self) -> Option<u64> {
         match self {
             Self::Known { tokens, .. } => Some(tokens),
+            Self::Partial { .. } | Self::Unknown { .. } => None,
+        }
+    }
+
+    /// Tightest known constraint for sending, not proof every candidate fits.
+    #[must_use]
+    pub fn known_cap(self) -> Option<u64> {
+        match self {
+            Self::Known { tokens, .. } | Self::Partial { tokens, .. } => Some(tokens),
             Self::Unknown { .. } => None,
         }
     }
@@ -129,6 +142,10 @@ pub struct RuntimeLimits {
     pub input: Limit,
     pub output: Limit,
     pub candidates: usize,
+    /// Maximum extra JSON string bytes a routed candidate model name adds over
+    /// the logical request model. Zero for direct endpoints or candidates no
+    /// longer than the logical id.
+    pub model_name_overhead: usize,
     pub stale: bool,
 }
 
@@ -142,9 +159,22 @@ impl Default for RuntimeLimits {
             input: unknown,
             output: unknown,
             candidates: 0,
+            model_name_overhead: 0,
             stale: true,
         }
     }
+}
+
+/// Byte length of `value` as a JSON string, including quotes and escaping.
+#[must_use]
+fn json_string_len(value: &str) -> usize {
+    value.bytes().fold(2usize, |length, byte| {
+        length.saturating_add(match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+            0..=31 => 6,
+            _ => 1,
+        })
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -164,11 +194,11 @@ pub struct ModelCatalog {
     /// `[models]` route table; non-empty switches the served surface from the
     /// endpoints' raw lists to the route keys.
     routes: BTreeMap<String, Vec<CandidateConfig>>,
-    /// `[context_caps]` by model id. Applied where the window is read
-    /// ([`Self::window_of`]) as `min(reported, cap)` — a cap lowers, never
-    /// raises. Inert or unsatisfiable caps warn once per refresh.
+    /// `[context_caps]` by logical model id. Lowers known runtime limits in
+    /// [`Self::runtime_limits_for`] and the separate [`Self::window_of`] display.
     context_caps: BTreeMap<String, u32>,
     cache: RwLock<Snapshot>,
+    refresh_slot: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Default)]
@@ -176,6 +206,7 @@ struct Snapshot {
     limits: BTreeMap<String, BTreeMap<String, CandidateLimits>>,
     entries: Arc<Vec<ModelEntry>>,
     fetched_at: Option<Instant>,
+    failed_at: Option<Instant>,
 }
 
 impl ModelCatalog {
@@ -237,6 +268,7 @@ impl ModelCatalog {
                 .map(|(id, route)| (id.clone(), route.candidates.clone()))
                 .collect(),
             context_caps: config.context_caps.clone(),
+            refresh_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             cache: RwLock::new(Snapshot::default()),
         })
     }
@@ -251,7 +283,9 @@ impl ModelCatalog {
             endpoints: Vec::new(),
             routes: BTreeMap::new(),
             context_caps: BTreeMap::new(),
+            refresh_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             cache: RwLock::new(Snapshot {
+                failed_at: None,
                 limits: BTreeMap::new(),
                 entries: Arc::new(entries),
                 fetched_at: Some(Instant::now()),
@@ -270,13 +304,7 @@ impl ModelCatalog {
 
     /// The catalogue, refreshing when the snapshot is stale.
     pub async fn entries(&self) -> Arc<Vec<ModelEntry>> {
-        let stale = {
-            let cache = self.cache.read().expect("catalog lock");
-            cache
-                .fetched_at
-                .is_none_or(|at| at.elapsed() >= CATALOG_TTL)
-        };
-        if stale && let Err(error) = self.refresh().await {
+        if let Err(error) = self.refresh_if_stale().await {
             tracing::warn!(error = %error, "model catalogue refresh failed; serving the previous list");
         }
         self.cached()
@@ -286,16 +314,55 @@ impl ModelCatalog {
     /// Unlike [`Self::entries`], this never serves stale metadata after a failed
     /// refresh: safety-critical request sizing must fail closed.
     pub async fn refresh_if_stale(&self) -> Result<()> {
-        let stale = {
-            let cache = self.cache.read().expect("catalog lock");
-            cache
-                .fetched_at
-                .is_none_or(|at| at.elapsed() >= CATALOG_TTL)
-        };
-        if stale {
-            self.refresh().await?;
+        if self.stale() {
+            let _permit = self.refresh_slot.acquire().await?;
+            if self.stale() {
+                return self.refresh_snapshot().await;
+            }
         }
         Ok(())
+    }
+
+    fn stale(&self) -> bool {
+        !self.endpoints.is_empty()
+            && self
+                .cache
+                .read()
+                .expect("catalog lock")
+                .fetched_at
+                .is_none_or(|at| at.elapsed() >= CATALOG_TTL)
+    }
+
+    /// Reserve the one discovery task before registering it with the runner.
+    /// No queue, no periodic retry. A failed probe never extends freshness.
+    pub fn background_refresh(
+        self: &Arc<Self>,
+    ) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
+        if !self.stale() {
+            return None;
+        }
+        let permit = Arc::clone(&self.refresh_slot).try_acquire_owned().ok()?;
+        if !self.stale()
+            || self
+                .cache
+                .read()
+                .expect("catalog lock")
+                .failed_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            return None;
+        }
+        let catalog = Arc::clone(self);
+        Some(async move {
+            let _permit = permit;
+            if let Err(error) = catalog.probe_snapshot().await {
+                catalog.cache.write().expect("catalog lock").failed_at = Some(Instant::now());
+                tracing::warn!(
+                    %error,
+                    "background model discovery failed; keeping previous limits"
+                );
+            }
+        })
     }
 
     /// The current snapshot without any IO — for paths that must not wait on
@@ -369,7 +436,11 @@ impl ModelCatalog {
                 .is_none_or(|at| at.elapsed() >= CATALOG_TTL),
             ..RuntimeLimits::default()
         };
+        let logical_model_bytes = json_string_len(model);
+        let mut model_name_overhead = 0usize;
         let mut add = |provider: &str, wire: &str| {
+            model_name_overhead =
+                model_name_overhead.max(json_string_len(wire).saturating_sub(logical_model_bytes));
             let candidate = cache
                 .limits
                 .get(provider)
@@ -382,8 +453,8 @@ impl ModelCatalog {
             // undisclosed smaller input cap can still cause upstream rejection.
             // Never borrow geometry from a different provider.
             let input = candidate.map_or(unknown, |limits| match limits.input {
-                Limit::Known { .. } => limits.input,
                 Limit::Unknown { .. } => limits.shared_context,
+                input => input,
             });
             let output = candidate.map_or(unknown, |limits| limits.output);
             if let Some(candidate) = candidate {
@@ -407,13 +478,21 @@ impl ModelCatalog {
                 });
             }
         }
-        if let Some(cap) = self.context_caps.get(model)
-            && let Limit::Known { tokens, .. } = result.shared_context
-        {
-            result.shared_context = Limit::Known {
-                tokens: tokens.min(u64::from(*cap)),
-                source: "context_cap",
-            };
+        result.model_name_overhead = model_name_overhead;
+        // Narrow the two intersections independently: an input-only route
+        // remains usable for live turns but has no shared summary window.
+        if let Some(&cap) = self.context_caps.get(model) {
+            let cap = u64::from(cap);
+            for limit in [&mut result.shared_context, &mut result.input] {
+                match limit {
+                    Limit::Known { tokens, source } if *tokens > cap => {
+                        *tokens = cap;
+                        *source = "context_cap";
+                    }
+                    Limit::Partial { tokens, .. } => *tokens = (*tokens).min(cap),
+                    _ => {}
+                }
+            }
         }
         Ok(result)
     }
@@ -425,18 +504,83 @@ impl ModelCatalog {
     /// returned untouched.
     /// Reload calls this to pre-warm a new catalogue before installing it.
     pub async fn refresh(&self) -> Result<()> {
+        let _permit = self.refresh_slot.acquire().await?;
+        self.refresh_snapshot().await
+    }
+
+    async fn refresh_snapshot(&self) -> Result<()> {
         if self.endpoints.is_empty() {
             // `from_entries` seeds a fetchless catalogue; a TTL refresh must
             // not replace the seed with an empty snapshot.
             return Ok(());
         }
+        let mut lists = Vec::with_capacity(self.endpoints.len());
+        for endpoint in &self.endpoints {
+            lists.push(self.fetch_endpoint(endpoint).await);
+        }
+        self.publish_snapshot(lists)
+    }
+
+    /// Drive one probe per configured endpoint in the caller's task. Dropping
+    /// the task cancels every GET; a timeout only fails its own endpoint. Keep
+    /// the original order for ties in the stable catalogue sort.
+    async fn probe_snapshot(&self) -> Result<()> {
+        use std::task::Poll;
+        let mut lists: Vec<_> = self.endpoints.iter().map(|_| None).collect();
+        let mut probes: Vec<_> = self
+            .endpoints
+            .iter()
+            .zip(&mut lists)
+            .map(|(endpoint, list)| {
+                Box::pin(async move { *list = Some(self.probe_endpoint(endpoint).await) })
+            })
+            .collect();
+        std::future::poll_fn(move |cx| {
+            probes.retain_mut(|probe| probe.as_mut().poll(cx).is_pending());
+            if probes.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        let results = lists
+            .into_iter()
+            .map(|list| list.context("missing model list probe result").flatten());
+        self.publish_snapshot(results)
+    }
+
+    async fn probe_endpoint(&self, endpoint: &CatalogEndpoint) -> Result<Vec<ModelRow>> {
+        let rows = tokio::time::timeout(Duration::from_secs(2), self.fetch_endpoint(endpoint))
+            .await
+            .context("model list probe timed out")??;
+        anyhow::ensure!(
+            !rows.is_empty() || !endpoint.seeds.is_empty(),
+            "model list probe returned no usable rows"
+        );
+        Ok(rows)
+    }
+
+    fn publish_snapshot(
+        &self,
+        lists: impl IntoIterator<Item = Result<Vec<ModelRow>>>,
+    ) -> Result<()> {
         let mut entries: Vec<ModelEntry> = Vec::new();
         let mut limits = BTreeMap::new();
         let mut failures = 0usize;
-        for endpoint in &self.endpoints {
-            match self.fetch_endpoint(endpoint, &mut limits).await {
-                Ok(mut fetched) => {
-                    entries.append(&mut fetched);
+        for (endpoint, result) in self.endpoints.iter().zip(lists) {
+            match result {
+                Ok(rows) if rows.is_empty() && !endpoint.seeds.is_empty() => {
+                    record_seed_limits(&mut limits, endpoint);
+                    entries.extend(seeded_entries(endpoint));
+                }
+                Ok(rows) => {
+                    record_limits(&mut limits, endpoint, &rows);
+                    entries.extend(rows.into_iter().map(|row| {
+                        let mut entry = row.into_entry(&endpoint.name);
+                        merge_seed(&mut entry, endpoint.seeds);
+                        entry
+                    }));
                 }
                 // A builtin ships its model table, so an unreachable list is a
                 // degraded start, not an empty catalogue: the seeds are the
@@ -472,46 +616,43 @@ impl ModelCatalog {
             .filter_map(|endpoint| endpoint.builtin)
             .collect();
         entries = Self::merge_entries(&self.routes, entries, &builtin_providers);
-        // Caps that cannot bite are configuration drift the operator should
-        // see: at or over the reported window (inert), or on a model with no
-        // reported context at all (inactive — the unknown-window fallback
-        // governs, not the cap).
-        for (id, cap) in &self.context_caps {
-            match entries
-                .iter()
-                .find(|entry| &entry.id == id)
-                .and_then(|entry| entry.context)
-            {
-                // The cap lowers the window (`window_of` takes the minimum), so
-                // it bites exactly when the catalogue reports more than it.
-                Some(reported) if reported > i64::from(*cap) => {}
-                Some(reported) => tracing::warn!(
-                    model = %id, cap = cap, reported = reported,
-                    "context cap is inert: the catalogue reports no more than this"
-                ),
-                None => tracing::warn!(
-                    model = %id, cap = cap,
-                    "context cap is inactive: the catalogue reports no context length for this model"
-                ),
-            }
-        }
         let count = entries.len();
         {
             let mut cache = self.cache.write().expect("catalog lock");
             cache.entries = Arc::new(entries);
             cache.limits = limits;
             cache.fetched_at = Some(Instant::now());
+            cache.failed_at = None;
+        }
+        // A display entry may omit a direct model or show only the first
+        // candidate. Diagnose caps against the same routes as admission.
+        for (id, cap) in &self.context_caps {
+            let limits = self
+                .endpoints
+                .iter()
+                .filter_map(|endpoint| self.runtime_limits_for(Some(&endpoint.name), id).ok());
+            let largest = limits
+                .flat_map(|route| [route.shared_context.known_cap(), route.input.known_cap()])
+                .flatten()
+                .max();
+            match largest {
+                None => tracing::warn!(
+                    model = %id, cap,
+                    "context cap cannot establish unknown shared context or input limits"
+                ),
+                Some(limit) if limit < u64::from(*cap) => tracing::warn!(
+                    model = %id, cap, limit,
+                    "context cap exceeds all known shared context and input limits"
+                ),
+                _ => {}
+            }
         }
         tracing::debug!(models = count, "model catalogue refreshed");
         Ok(())
     }
 
     /// Fetch and parse one endpoint's model list.
-    async fn fetch_endpoint(
-        &self,
-        endpoint: &CatalogEndpoint,
-        limits: &mut BTreeMap<String, BTreeMap<String, CandidateLimits>>,
-    ) -> Result<Vec<ModelEntry>> {
+    async fn fetch_endpoint(&self, endpoint: &CatalogEndpoint) -> Result<Vec<ModelRow>> {
         let url = format!("{}{}", endpoint.base_url, endpoint.models_path);
         let mut request = self.client.get(&url);
         if let Some(key) = &endpoint.api_key {
@@ -529,20 +670,7 @@ impl ModelCatalog {
                 body.chars().take(200).collect::<String>()
             );
         }
-        let rows = parse_list(&body)?;
-        record_limits(limits, endpoint, &rows);
-        let mut entries: Vec<ModelEntry> = rows
-            .into_iter()
-            .map(|row| row.into_entry(&endpoint.name))
-            .collect();
-        for entry in &mut entries {
-            merge_seed(entry, endpoint.seeds);
-        }
-        if entries.is_empty() && !endpoint.seeds.is_empty() {
-            record_seed_limits(limits, endpoint);
-            entries = seeded_entries(endpoint);
-        }
-        Ok(entries)
+        parse_list(&body)
     }
 
     fn merge_entries(
@@ -641,13 +769,21 @@ fn intersect(previous: Limit, next: Limit, count: usize) -> Limit {
     if count == 0 {
         return next;
     }
+    use Limit::*;
     match (previous, next) {
-        (Limit::Known { tokens: left, .. }, Limit::Known { tokens: right, .. }) => Limit::Known {
+        (Known { tokens: left, .. }, Known { tokens: right, .. }) => Known {
             tokens: left.min(right),
             source: "all_candidates_minimum",
         },
-        (Limit::Unknown { reason }, _) | (_, Limit::Unknown { reason }) => {
-            Limit::Unknown { reason }
+        // Preserve the first missing reason even if later candidates tighten the cap.
+        (Unknown { reason } | Partial { reason, .. }, _)
+        | (_, Unknown { reason } | Partial { reason, .. }) => {
+            let cap = previous
+                .known_cap()
+                .into_iter()
+                .chain(next.known_cap())
+                .min();
+            cap.map_or(Unknown { reason }, |tokens| Partial { tokens, reason })
         }
     }
 }

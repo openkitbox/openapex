@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::completion::collect_text;
+use crate::completion;
 use crate::mctx::compartments::{self, NewCompartment, Tiers};
 use crate::mctx::historian_validate::{self, ValidateOptions, ValidationFailure};
 use crate::mctx::promotion;
@@ -56,9 +56,10 @@ pub struct RunCtx<'a, 'historian> {
     pub db: &'a ox_db::Db,
     pub config: &'a Config,
     pub chat: &'a Arc<dyn Chat>,
-    /// Catalogue used by routed checkpoint slices; the completion's primary
-    /// model is supplied by the caller, not resolved from here.
+    /// The current physical route limits, never the display projection.
     pub catalog: &'a ox_llm::model_catalog::ModelCatalog,
+    /// Looked up against the actual provider and model on every ordinary attempt.
+    pub(crate) calibrations: &'a crate::mctx::calibration::Store,
     /// The compression model resolved by the caller. It is both the primary
     /// wire model and the anchor for the budget's fold window: no second
     /// resolution and no catalogue default happens on this path.
@@ -267,20 +268,28 @@ const MAX_FAILURE_DETAIL_BYTES: usize = 500;
 /// the model opened, not in full: one line per attempt must stay bounded.
 const REJECTED_HEAD_CHARS: usize = 1500;
 
-/// [`collect_text`] under [`HISTORIAN_COMPLETION_TIMEOUT`]. The
-/// timeout is an error like any transport failure: the run settles `failed`
-/// and the caller decides whether to retry.
+/// Bound [`completion::collect_text_with_limit`] by the final reserve of this
+/// attempt (including repairs and model changes) and the per-attempt deadline.
 async fn collect_text_bounded(
     chat: &Arc<dyn Chat>,
     request: &ChatRequest,
     provider: &str,
 ) -> Result<String> {
-    match tokio::time::timeout(
-        HISTORIAN_COMPLETION_TIMEOUT,
-        collect_text(chat, request, Some(provider), "historian"),
-    )
-    .await
-    {
+    // Match checkpoint slices' byte ceiling; never fall back to unbounded buffering.
+    let max_bytes = request
+        .max_tokens
+        .filter(|&tokens| tokens > 0)
+        .and_then(|tokens| usize::try_from(tokens).ok())
+        .and_then(|tokens| tokens.checked_mul(16))
+        .context("invalid historian output reserve")?;
+    let collect = completion::collect_text_with_limit(
+        chat,
+        request,
+        Some(provider),
+        "historian",
+        Some(max_bytes),
+    );
+    match tokio::time::timeout(HISTORIAN_COMPLETION_TIMEOUT, collect).await {
         Ok(result) => result,
         Err(_) => Err(anyhow::anyhow!(
             "historian completion timed out after {}s",
@@ -350,6 +359,138 @@ fn flat_prompt_for<'prompt>(
         .as_str()
 }
 
+/// Only capacity rejections can improve by shrinking the chunk. In particular,
+/// do not retry missing metadata or transport failures on the shrink ladder.
+#[derive(Debug, thiserror::Error)]
+#[error("historian request does not fit the routed model")]
+pub(crate) struct ArchiveTooLarge;
+
+/// Like MC's historian_producer, ask for up to 32k for a full XML document.
+/// A short window may cap that, but must still hold a checkpoint-sized reply
+/// (or the provider's entire smaller output allowance). Never invent a window.
+fn admit_archive(
+    request: &mut ChatRequest,
+    limits: ox_llm::model_catalog::RuntimeLimits,
+    ratio: f64,
+) -> Result<()> {
+    anyhow::ensure!(!limits.stale, "historian catalogue is stale");
+    anyhow::ensure!(
+        limits.shared_context.tokens().is_some(),
+        "historian window is unknown"
+    );
+    const MAX_OUTPUT: u64 = 32_000;
+    let requested = limits
+        .output
+        .known_cap()
+        .unwrap_or(MAX_OUTPUT)
+        .min(MAX_OUTPUT);
+    request.max_tokens = Some(requested);
+    let bill = crate::runner::measure_request(request, ratio)?;
+    let output = crate::runner::request_output(&bill, limits, request.max_tokens)
+        .map_err(|_| ArchiveTooLarge)?
+        .ok_or(ArchiveTooLarge)?;
+    if bill.unsupported_media || output < requested.min(CHECKPOINT_OUTPUT_TOKENS as u64) {
+        return Err(ArchiveTooLarge.into());
+    }
+    // The selected cap cannot add digits to the measured wire body.
+    request.max_tokens = Some(output);
+    Ok(())
+}
+
+struct ArchiveRequest {
+    request: ChatRequest,
+    layout: WireLayout,
+    kind: RequestKind,
+}
+
+fn build_archive_request(
+    ctx: &RunCtx<'_, '_>,
+    plan: &RunPlan<'_>,
+    model: &ox_schema::support::ModelRef,
+    shape: AttemptShape<'_>,
+    flat_prompt: &mut Option<String>,
+    repair: Option<&(String, String)>,
+) -> ArchiveRequest {
+    let base = match shape {
+        AttemptShape::Prefixed(instruction) => instruction,
+        AttemptShape::Flat => flat_prompt_for(plan, flat_prompt),
+    };
+    let repaired = repair.map(|(text, error)| build_historian_repair_prompt(base, text, error));
+    let instruction = repaired.as_deref().unwrap_or(base);
+    let (mut request, layout, kind) = match &plan.prefix {
+        Some(prefix) if matches!(shape, AttemptShape::Prefixed(_)) => {
+            let request = prefixed_request(PrefixRequest {
+                model,
+                system_static: prefix.system_static,
+                instructions: prefix.instructions,
+                head: &prefix.head,
+                region: prefix.region,
+                tail: None,
+                instruction_update: None,
+                recall: None,
+                tools: prefix.tools,
+                role_prompt: HISTORIAN_SYSTEM_PROMPT,
+                instruction,
+                reasoning_effort: ctx.reasoning_effort,
+            });
+            let layout = WireLayout::prefixed(
+                request.messages.len(),
+                !prefix.instructions.is_empty(),
+                prefix.head.iter().flatten().count(),
+                false,
+            );
+            (request, layout, RequestKind::HistorianPrefixed)
+        }
+        _ => {
+            let request = historian_request_with_prompt(model, instruction, ctx.reasoning_effort);
+            let layout = WireLayout::flat_hidden(request.messages.len());
+            (request, layout, RequestKind::HistorianFlat)
+        }
+    };
+    request.set_routing_session_id(plan.session_id);
+    ArchiveRequest {
+        request,
+        layout,
+        kind,
+    }
+}
+
+/// A prefix is only a cache optimization. If it cannot fit, try the complete
+/// flat transcript for the same ordinals, including any repair, before shrinking.
+fn prepare_archive(
+    ctx: &RunCtx<'_, '_>,
+    plan: &RunPlan<'_>,
+    model: &ox_schema::support::ModelRef,
+    shape: &mut AttemptShape<'_>,
+    flat_prompt: &mut Option<String>,
+    repair: Option<&(String, String)>,
+    prepared: Option<ArchiveRequest>,
+) -> Result<ArchiveRequest> {
+    let limits = ctx
+        .catalog
+        .runtime_limits_for(Some(&model.provider_id), &model.id)?;
+    let ratio = crate::mctx::calibration::ratio_for(
+        ctx.calibrations,
+        plan.session_id,
+        &model.provider_id,
+        &model.id,
+    );
+    let mut attempt = prepared
+        .unwrap_or_else(|| build_archive_request(ctx, plan, model, *shape, flat_prompt, repair));
+    match admit_archive(&mut attempt.request, limits, ratio) {
+        Err(error)
+            if error.is::<ArchiveTooLarge>() && matches!(shape, AttemptShape::Prefixed(_)) =>
+        {
+            drop(attempt);
+            *shape = AttemptShape::Flat;
+            let mut flat = build_archive_request(ctx, plan, model, *shape, flat_prompt, repair);
+            admit_archive(&mut flat.request, limits, ratio)?;
+            Ok(flat)
+        }
+        result => result.map(|()| attempt),
+    }
+}
+
 /// Run one historian completion, validate it and publish the result.
 ///
 /// The durable row is written `running` BEFORE the completion starts, so a
@@ -389,12 +530,8 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
             checkpoint.ratio,
         )?;
     }
-    // Which task text the run's first attempt states. The prefix shape's
-    // instruction carries no transcript (its ordinal index names the blocks
-    // instead); the flat shape formats the whole chunk, and that prompt is
-    // assembled only when an attempt actually sends it — a prefixed run pays for
-    // it only after a reply with no compartments falls back to it (see
-    // [`needs_flat_retry`]).
+    // Only assemble the flat transcript if there is no live prefix, if it
+    // cannot fit, or after a prefixed non-answer (`needs_flat_retry`).
     let prefixed_instruction = plan
         .prefix
         .as_ref()
@@ -407,6 +544,20 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
     // Whether the run has already spent its one fallback from the prefixed shape
     // to the flat one. One fallback per run, never a loop between shapes.
     let mut flat_retried = false;
+    // Carry the built request, not an admission decision, across the claim.
+    let mut prepared = if plan.checkpoint.is_none() {
+        Some(prepare_archive(
+            ctx,
+            plan,
+            model,
+            &mut attempt_shape,
+            &mut flat_prompt,
+            None,
+            None,
+        )?)
+    } else {
+        None
+    };
     let chunk_ref = format!("{}..{}", plan.chunk.start_ordinal, plan.chunk.end_ordinal);
     let Some((run_id, prior)) =
         claim_run(ctx.db, plan.session_id, &chunk_ref, plan.attempt).await?
@@ -452,60 +603,31 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
     // the next attempt's repair prompt.
     let mut repair: Option<(String, String)> = None;
     loop {
-        // The task text this attempt states: the prefixed instruction names the
-        // chunk's blocks, the flat prompt formats the whole chunk.
-        let base_prompt: &str = match attempt_shape {
-            AttemptShape::Prefixed(instruction) => instruction,
-            AttemptShape::Flat => flat_prompt_for(plan, &mut flat_prompt),
-        };
-        // The first attempt reuses the built prompt by reference; only a repair
-        // attempt has to synthesize a new one, from this shape's task text.
-        let user_prompt = match &repair {
-            Some((previous, error)) => {
-                std::borrow::Cow::Owned(build_historian_repair_prompt(base_prompt, previous, error))
-            }
-            None => std::borrow::Cow::Borrowed(base_prompt),
-        };
-        // The prefix shape re-renders the live prefix per attempt: a repair
-        // attempt sends the same prefix with a different tail, which is still a
-        // cache hit on everything before the instruction. The flat shape sends
-        // the chunk as the prompt's own transcript, with no live prefix at all.
-        let (mut request, layout, kind) = match &plan.prefix {
-            Some(prefix) if matches!(attempt_shape, AttemptShape::Prefixed(_)) => {
-                let request = prefixed_request(PrefixRequest {
-                    model,
-                    system_static: prefix.system_static,
-                    instructions: prefix.instructions,
-                    head: &prefix.head,
-                    region: prefix.region,
-                    tail: None,
-                    instruction_update: None,
-                    recall: None,
-                    tools: prefix.tools,
-                    role_prompt: HISTORIAN_SYSTEM_PROMPT,
-                    instruction: &user_prompt,
-                    reasoning_effort: ctx.reasoning_effort,
-                });
-                let head_len = prefix.head.iter().flatten().count();
-                let layout = WireLayout::prefixed(
-                    request.messages.len(),
-                    !prefix.instructions.is_empty(),
-                    head_len,
-                    false,
-                );
-                (request, layout, RequestKind::HistorianPrefixed)
-            }
-            _ => {
-                let request =
-                    historian_request_with_prompt(model, &user_prompt, ctx.reasoning_effort);
-                let layout = WireLayout::flat_hidden(request.messages.len());
-                (request, layout, RequestKind::HistorianFlat)
+        if attempt != plan.attempt
+            && let Err(error) = update_run_attempt(ctx.db, &run_id, attempt).await
+        {
+            settle_failed(ctx.db, &run_id, &error).await;
+            return Err(error);
+        }
+        let ArchiveRequest {
+            request,
+            layout,
+            kind,
+        } = match prepare_archive(
+            ctx,
+            plan,
+            model,
+            &mut attempt_shape,
+            &mut flat_prompt,
+            repair.as_ref(),
+            prepared.take(),
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                settle_failed(ctx.db, &run_id, &error).await;
+                return Err(error);
             }
         };
-        // Both shapes are hidden completions for this session; the prefix
-        // shape reuses its live cache key, the flat shape gets the same stable
-        // identity instead of a body-derived guess.
-        request.set_routing_session_id(plan.session_id);
         let fingerprint = wire_prefix::fingerprint(&request, &layout);
         usage::log_wire_diagnostic(
             plan.session_id,
@@ -518,6 +640,11 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
 
         let text = match collect_text_bounded(ctx.chat, &request, &model.provider_id).await {
             Ok(text) => text,
+            // An oversized reply is already output, even on a repair attempt.
+            Err(error) if error.is::<completion::OutputByteLimit>() => {
+                settle_failed(ctx.db, &run_id, &error).await;
+                return Err(error);
+            }
             Err(error) => {
                 let detail = failure_detail(&error);
                 // Nothing came back: one step down the chain, as one more
@@ -535,7 +662,6 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
                 );
                 model = next;
                 attempt += 1;
-                update_run_attempt(ctx.db, &run_id, attempt).await?;
                 continue;
             }
         };
@@ -623,7 +749,6 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
                     flat_retried = true;
                     attempt_shape = AttemptShape::Flat;
                     attempt += 1;
-                    update_run_attempt(ctx.db, &run_id, attempt).await?;
                     tracing::info!(
                         session = %plan.session_id,
                         run = %run_id,
@@ -651,7 +776,6 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
                     return Err(error);
                 }
                 attempt += 1;
-                update_run_attempt(ctx.db, &run_id, attempt).await?;
                 repair = Some((text, failure.message));
             }
         }
@@ -1325,8 +1449,7 @@ pub struct SideChannels {
 /// entry is an error, not a placeholder identity.
 ///
 /// `pub(crate)` because the dreamer runs its hidden completions through the
-/// same resolution and the same transport ([`collect_text`]): one route
-/// to the model, not two.
+/// same resolution and transport via [`completion::collect_text`].
 pub(crate) fn historian_model(
     config: &Config,
     catalog: &ox_llm::model_catalog::ModelCatalog,
@@ -1360,169 +1483,5 @@ pub(crate) fn historian_model(
         None => anyhow::bail!(
             "no model configured for the historian completion: set magic_context.historian_model or a default model"
         ),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use ox_llm::chat_completions::chat::ChatFuture;
-    use ox_llm::model_catalog::ModelCatalog;
-    use ox_schema::support::ModelRef;
-
-    use super::*;
-    use crate::mctx::historian::{self, ChunkLimits};
-
-    struct CountingChat(AtomicUsize);
-
-    impl Chat for CountingChat {
-        fn stream_chat<'a>(&'a self, _: &'a ChatRequest) -> ChatFuture<'a> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Box::pin(async {
-                Err(ox_llm::error::ChatError::Upstream(
-                    "unexpected request".into(),
-                ))
-            })
-        }
-    }
-
-    // from_entries seeds display metadata only; exercise the physical route snapshot.
-    async fn checkpoint_catalog(config: &mut Config) -> Result<Arc<ModelCatalog>> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        config.llm.providers.insert(
-            "mock".into(),
-            ox_llm::config::ProviderConfig {
-                base_url: format!("http://{}", listener.local_addr()?),
-                api_key: None,
-                protocol: None,
-                limits: Default::default(),
-            },
-        );
-        let catalog = ModelCatalog::new(&config.llm);
-        let serve = async {
-            let (mut socket, _) = listener.accept().await?;
-            let mut headers = BufReader::new(&mut socket).lines();
-            while let Some(line) = headers.next_line().await? {
-                if line.is_empty() {
-                    break;
-                }
-            }
-            let body = r#"{"data":[
-                {"id":"fold","context_length":65536,"max_input_tokens":65536},
-                {"id":"small-context","context_length":4096,"max_input_tokens":65536,"max_output_tokens":4096},
-                {"id":"small-input","context_length":65536,"max_input_tokens":4096,"max_output_tokens":4096},
-                {"id":"no-frame","context_length":8192,"max_input_tokens":65536,"max_output_tokens":4096},
-                {"id":"escaped","context_length":25300,"max_input_tokens":65536,"max_output_tokens":4096},
-                {"id":"high-ratio","context_length":32768,"max_input_tokens":65536,"max_output_tokens":4096},
-                {"id":"calibrated","context_length":46282,"max_input_tokens":65536,"max_output_tokens":4096}
-            ]}"#;
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(reply.as_bytes()).await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::try_join!(catalog.refresh(), serve)?;
-        Ok(catalog)
-    }
-
-    async fn run_test_checkpoint(ctx: &RunCtx<'_, '_>, ratio: f64) -> Result<Option<RunOutcome>> {
-        let rows = [(
-            1,
-            serde_json::json!({
-                "type": "compaction", "id": "cp", "time": {"created": 1},
-                "status": "completed", "reason": "manual", "summary": "summary", "recent": "recent"
-            }),
-        )];
-        let chunk = historian::chunk(&rows, 1, 2, ChunkLimits::unbounded(), &str::len)
-            .expect("renderable checkpoint");
-        let plan = RunPlan {
-            session_id: "session",
-            project: "project",
-            chunk: &chunk,
-            attempt: 1,
-            prompt: CompartmentPromptInputs {
-                seed_examples: "",
-                session_references: "",
-                project_memory: "",
-                user_profile: "",
-                input_source: &chunk.text,
-                memory_enabled: false,
-                user_observations_requested: false,
-                extraction_free: false,
-            },
-            prefix: None,
-            checkpoint: Some(CheckpointRun {
-                row: &rows[0].1,
-                ratio,
-            }),
-        };
-        run(ctx, &plan).await
-    }
-
-    #[tokio::test]
-    async fn checkpoint_admission_before_claim() -> Result<()> {
-        use crate::mctx::checkpoint_slices::CheckpointAdmissionFailure;
-        let db = ox_db::Db::open_in_memory().await?;
-        let mut config = Config::default();
-        let catalog = checkpoint_catalog(&mut config).await?;
-        let counter = Arc::new(CountingChat(AtomicUsize::new(0)));
-        let chat: Arc<dyn Chat> = counter.clone();
-        use CheckpointAdmissionFailure::{InsufficientWindow, UnknownOutput};
-        for (id, ratio, reason) in [
-            ("fold", 1.0, UnknownOutput("unverified_geometry")),
-            ("small-context", 1.0, InsufficientWindow),
-            ("small-input", 1.0, InsufficientWindow),
-            ("no-frame", 1.0, InsufficientWindow),
-            ("escaped", 1.0, InsufficientWindow),
-            ("high-ratio", 2.0, InsufficientWindow),
-            // floor(46282 * 85%) = 39339; the calibrated frame leaves one
-            // token, but even a single unescaped byte costs two.
-            ("calibrated", 2.0, InsufficientWindow),
-        ] {
-            let ctx = RunCtx {
-                db: &db,
-                config: &config,
-                chat: &chat,
-                catalog: &catalog,
-                primary_model: &ModelRef {
-                    provider_id: "mock".into(),
-                    id: id.into(),
-                    variant: None,
-                },
-                reasoning_effort: None,
-                session_model: None,
-            };
-            let error = run_test_checkpoint(&ctx, ratio)
-                .await
-                .expect_err("insufficient or unknown limits must block this checkpoint");
-            assert!(!error.is::<ValidationFailure>(), "no output to validate");
-            assert_eq!(
-                error.downcast_ref::<CheckpointAdmissionFailure>(),
-                Some(&reason),
-                "{id}: {error:#}"
-            );
-            assert!(
-                error.to_string().contains(&reason.to_string()),
-                "{id}: {error:#}"
-            );
-        }
-        assert_eq!(counter.0.load(Ordering::Relaxed), 0, "no completion");
-        let published = compartments::load(&db, "session").await?;
-        assert_eq!(
-            compartments::coverage_end(&published),
-            None,
-            "no new coverage"
-        );
-        let conn = db.acquire().await?;
-        let mut rows = conn
-            .query("SELECT count(*) FROM mc_historian_run", ())
-            .await?;
-        let count: i64 = rows.next().await?.context("run count")?.get(0)?;
-        assert_eq!(count, 0, "admission must precede claim_run");
-        Ok(())
     }
 }

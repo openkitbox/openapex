@@ -367,23 +367,18 @@ pub(super) fn responses_compacted(messages: &[Message]) -> bool {
         .is_some_and(|state| state.contains_key(super::super::compaction::RESPONSES_COMPACTED_KEY))
 }
 
-/// The provider-reported context cost of one decoded row: the decoded twin
-/// of [`super::super::historian_trigger::prompt_tokens`] — the same
-/// `tokens.input + tokens.cache.read` sum over the projected JSON, read
-/// from the already-decoded tail so the step-boundary fold trigger costs no
-/// query (plan D1: one measurement, one meaning).
-///
-/// Parity with the raw reader is pinned per row shape by
-/// `tests::assistant_tokens_parity_with_raw_prompt_tokens`
-/// (bottom of this file) — change both readers or neither.
+/// Provider measurement for one decoded assistant in the live history window.
 pub(super) fn assistant_tokens(message: &Message) -> Option<i64> {
-    match message {
-        Message::Assistant(assistant) => {
-            let tokens = assistant.tokens.as_ref()?;
-            Some(tokens.input + tokens.cache.read)
-        }
-        _ => None,
-    }
+    let Message::Assistant(assistant) = message else {
+        return None;
+    };
+    let tokens = assistant.tokens.as_ref()?;
+    crate::mctx::budget::reported_input(
+        tokens.input,
+        tokens.cache.read,
+        tokens.cache.write,
+        tokens.estimated,
+    )
 }
 
 /// The effective end of a row for gap measurement (upstream

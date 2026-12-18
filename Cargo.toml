@@ -13,7 +13,6 @@ members = [
   "crates/ox-schema",
   "crates/ox-server",
   "crates/ox-tools",
-  "crates/ox-tui",
 ]
 resolver = "2"
 

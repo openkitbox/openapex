@@ -1143,12 +1143,6 @@ impl Config {
 // [magic_context] section
 // ---------------------------------------------------------------------------
 
-pub use ox_context::budget::{
-    MAX_EXECUTE_PCT, MAX_FOLD_TARGET_PCT, MAX_HISTORY_SHARE, MIN_EXECUTE_PCT, MIN_FOLD_TARGET_PCT,
-    MIN_HISTORY_SHARE, default_execute_threshold_percentage, default_fold_target_percentage,
-    default_history_budget_percentage,
-};
-
 /// The `[magic_context]` section of `ox.toml`. Every field tolerates a
 /// missing key; the section itself is optional and defaults to enabled.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -1164,42 +1158,20 @@ pub struct MctxConfig {
     /// model resolution applies.
     #[serde(default)]
     pub historian_model: Option<String>,
-    /// Context usage (percent of the model window) at which folding is due.
-    /// Everything else — the proactive floor, the force band, the protected
-    /// tail, the trigger and history budgets — is derived from it, so this is
-    /// the knob the numbers hang off; `fold_target_percentage` below sets only
-    /// where a pressure event stops folding.
-    #[serde(default = "default_execute_threshold_percentage")]
-    pub execute_threshold_percentage: f64,
-    /// The fold's low-water target, as a percent of the model window: after a
-    /// fold the historian keeps folding (within the same pressure event) until
-    /// the estimated prompt is at or below it. One fold per event only removes
-    /// one chunk, so a tail that grew far above the target would otherwise sit
-    /// above it until the next event — which is what made folds fire back to
-    /// back in production. The derived target is additionally kept five points
-    /// below the proactive floor (`execute_threshold_percentage - 2`), so a
-    /// configured target at or above that floor cannot re-arm every step.
-    #[serde(default = "default_fold_target_percentage")]
-    pub fold_target_percentage: f64,
-    /// Share of the usable window the `m[0]` history block may carry. Upstream
-    /// default 0.15, range 0.05–0.5.
-    #[serde(default = "default_history_budget_percentage")]
-    pub history_budget_percentage: f64,
-    /// Global absolute token threshold for starting a background fold from the
-    /// locally estimated request input. With a known window the effective
-    /// threshold is `min(80% of the window, this value)`; with an unknown
-    /// window it is this value, or no threshold when unset. It only decides
-    /// when a fold starts — it does not change admission or the pressure bands.
+    /// Legacy settings: detect presence even for explicitly configured former
+    /// defaults, then report and discard the entire group during validation.
+    #[serde(default)]
+    pub execute_threshold_percentage: Option<f64>,
+    #[serde(default)]
+    pub fold_target_percentage: Option<f64>,
+    #[serde(default)]
+    pub history_budget_percentage: Option<f64>,
     #[serde(default)]
     pub fold_threshold_tokens: Option<u32>,
-    /// **Deprecated, ignored** (kept only so an old `ox.toml` is warned about
-    /// instead of silently misread): the bands now come from
-    /// [`Self::execute_threshold_percentage`].
-    #[serde(default = "default_soft_threshold")]
-    pub soft_threshold: f32,
-    /// **Deprecated, ignored** — see [`Self::soft_threshold`].
-    #[serde(default = "default_hard_threshold")]
-    pub hard_threshold: f32,
+    #[serde(default)]
+    pub soft_threshold: Option<f32>,
+    #[serde(default)]
+    pub hard_threshold: Option<f32>,
     /// Whether the dreamer (the scheduled memory-maintenance loop) runs. On by
     /// default with the module: it only issues a hidden completion when a
     /// project actually holds memories whose cited files changed.
@@ -1252,79 +1224,38 @@ impl MctxConfig {
             })
     }
 
-    /// The config with its invariants enforced: the new budget numbers are
-    /// clamped into their documented ranges, the deprecated threshold pair is
-    /// warned about and dropped, and a dreamer requested while the module is
-    /// off is turned back off.
-    ///
-    /// Clamping (not rejecting) is the established treatment for a
-    /// `[magic_context]` number: a bad value must not stop the server, and a
-    /// degenerate one (a zero window share) must not change when the historian
-    /// runs.
+    fn take_legacy_fold_keys(&mut self) -> Vec<&'static str> {
+        [
+            self.execute_threshold_percentage
+                .take()
+                .map(|_| "execute_threshold_percentage"),
+            self.fold_target_percentage
+                .take()
+                .map(|_| "fold_target_percentage"),
+            self.history_budget_percentage
+                .take()
+                .map(|_| "history_budget_percentage"),
+            self.fold_threshold_tokens
+                .take()
+                .map(|_| "fold_threshold_tokens"),
+            self.soft_threshold.take().map(|_| "soft_threshold"),
+            self.hard_threshold.take().map(|_| "hard_threshold"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Discard obsolete fold settings before comparing hot-reload snapshots,
+    /// and enforce the independent dreamer invariants.
     pub fn validated(mut self) -> Self {
-        // The bands are derived from the execute threshold, so an out-of-range
-        // value would silently move every budget with it.
-        // The ranges are owned by `budget`: they are the ranges its arithmetic
-        // is written against.
-        if !(MIN_EXECUTE_PCT..=MAX_EXECUTE_PCT).contains(&self.execute_threshold_percentage) {
+        let keys = self.take_legacy_fold_keys();
+        if !keys.is_empty() {
             tracing::warn!(
-                setting = "execute_threshold_percentage",
-                value = self.execute_threshold_percentage,
-                "invalid [magic_context] execute threshold (expected {}..={}); using the default",
-                MIN_EXECUTE_PCT,
-                MAX_EXECUTE_PCT
+                settings = ?keys,
+                "obsolete [magic_context] keys ignored; automatic folding now starts at {}% of the effective window",
+                ox_context::budget::FOLD_THRESHOLD_PCT
             );
-            self.execute_threshold_percentage = default_execute_threshold_percentage();
-        }
-        if !(MIN_FOLD_TARGET_PCT..=MAX_FOLD_TARGET_PCT).contains(&self.fold_target_percentage) {
-            tracing::warn!(
-                setting = "fold_target_percentage",
-                value = self.fold_target_percentage,
-                "invalid [magic_context] fold target (expected {}..={}); using the default",
-                MIN_FOLD_TARGET_PCT,
-                MAX_FOLD_TARGET_PCT
-            );
-            self.fold_target_percentage = default_fold_target_percentage();
-        }
-        if !(MIN_HISTORY_SHARE..=MAX_HISTORY_SHARE).contains(&self.history_budget_percentage) {
-            tracing::warn!(
-                setting = "history_budget_percentage",
-                value = self.history_budget_percentage,
-                "invalid [magic_context] history budget share (expected {}..={}); using the default",
-                MIN_HISTORY_SHARE,
-                MAX_HISTORY_SHARE
-            );
-            self.history_budget_percentage = default_history_budget_percentage();
-        }
-        // Zero would make the local estimate reach the threshold on every
-        // step; treat it as unset so the 80% window share governs instead.
-        if self.fold_threshold_tokens == Some(0) {
-            tracing::warn!(
-                setting = "fold_threshold_tokens",
-                value = 0,
-                "invalid [magic_context] fold threshold (0 would fold on every step); ignoring it"
-            );
-            self.fold_threshold_tokens = None;
-        }
-        // A deprecated key that was actually set is a real misconfiguration:
-        // the operator believes they tuned the bands and nothing reads them.
-        for (name, set) in [
-            (
-                "soft_threshold",
-                self.soft_threshold != default_soft_threshold(),
-            ),
-            (
-                "hard_threshold",
-                self.hard_threshold != default_hard_threshold(),
-            ),
-        ] {
-            if set {
-                tracing::warn!(
-                    setting = name,
-                    "deprecated [magic_context] key ignored; the pressure bands now follow \
-                     execute_threshold_percentage"
-                );
-            }
         }
         // The interval is enforced apart from everything else: a zero interval
         // would make every dreamer task due on every tick, i.e. a hot loop of
@@ -1355,25 +1286,13 @@ impl MctxConfig {
 }
 
 impl From<&MctxConfig> for ox_context::budget::BudgetConfig {
-    fn from(config: &MctxConfig) -> Self {
-        Self {
-            execute_threshold_percentage: config.execute_threshold_percentage,
-            fold_target_percentage: config.fold_target_percentage,
-            history_budget_percentage: config.history_budget_percentage,
-            fold_threshold_tokens: config.fold_threshold_tokens,
-        }
+    fn from(_: &MctxConfig) -> Self {
+        Self::default()
     }
 }
+
 fn default_external_content_tools() -> Vec<String> {
     vec!["webfetch".to_owned()]
-}
-
-fn default_soft_threshold() -> f32 {
-    0.70
-}
-
-fn default_hard_threshold() -> f32 {
-    0.85
 }
 
 fn default_dreamer_interval_minutes() -> u64 {
@@ -1385,12 +1304,12 @@ impl Default for MctxConfig {
         Self {
             enabled: default_enabled(),
             historian_model: None,
-            execute_threshold_percentage: default_execute_threshold_percentage(),
-            fold_target_percentage: default_fold_target_percentage(),
-            history_budget_percentage: default_history_budget_percentage(),
+            execute_threshold_percentage: None,
+            fold_target_percentage: None,
+            history_budget_percentage: None,
             fold_threshold_tokens: None,
-            soft_threshold: default_soft_threshold(),
-            hard_threshold: default_hard_threshold(),
+            soft_threshold: None,
+            hard_threshold: None,
             dreamer_enabled: default_enabled(),
             historian_prefix_cache: false,
             embedding: EmbeddingConfig::default(),

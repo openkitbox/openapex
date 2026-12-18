@@ -1,27 +1,10 @@
-//! Model-window geometry and the four token budgets derived from it.
+//! Model-window budgets for compression and history assembly.
 //!
-//! Everything that measures context pressure or decides how much history the
-//! head carries reads its numbers from one [`Budget`], derived once per drain
-//! from the model catalogue. Four budgets, not one, because they answer four
-//! different questions (upstream `derive-budgets.ts`):
-//!
-//! | field | question | anchor |
-//! |---|---|---|
-//! | [`Budget::trigger`] | how long may the unfolded tail grow | main model's usable window |
-//! | [`Budget::history`] | how much history may `m[0]` carry | main model's usable window |
-//! | [`Budget::target`] | how far down must a pressure event fold | main model's window |
-//! | [`Budget::historian_chunk`] | how much may one historian run read | the historian model's own window |
-//!
-//! Ported from the reference `boundary.rs` and its escalation bands, collapsed
-//! to what ox can know: the catalogue reports no output reservation
-//! (`ModelEntry::output` is always `None`), so the usable window is the window
-//! itself, and using a single gateway abstraction leaves the provider-geometry
-//! table (`separate` / `shared_truncating` / `shared_upfront`) nothing to
-//! select between. Both constants are documented below so the omission is a
-//! decision, not a gap.
-//!
-//! Pure: no IO, no DB, no config file. Callers pass the two windows and read
-//! the fields.
+//! Unlike magic-context's mc-module/src/boundary.rs (lines 42, 897, 983),
+//! ox does not start two points early or use tail size as an independent
+//! trigger for a known window. The complete input must reach 80%. Tail size
+//! still informs protected space and the unknown-window fallback. Request
+//! admission is a separate safety check, not another fold threshold.
 
 /// The window assumed for the **historian** model when the catalogue does not
 /// name it: the reference's own `BoundaryContext` default (§8.2). Erring small
@@ -35,77 +18,25 @@ const ASSUMED_HISTORIAN_WINDOW: u32 = 128_000;
 const FALLBACK_TRIGGER: u32 = 60_000;
 const FALLBACK_HISTORY: u32 = 60_000;
 
-/// The proactive floor sits this far below the execute threshold
-/// (`PROACTIVE_TRIGGER_OFFSET_PERCENTAGE`): the gap is what keeps a tail that
-/// merely grazed the floor from being treated as execute pressure.
-const SOFT_OFFSET_PCT: f64 = 2.0;
-/// Floor of the force band (`MIN_FORCE_MATERIALIZE_PERCENTAGE`).
+/// One threshold for both local estimates and reported prompt usage.
+const FOLD_PERCENT: u64 = 80;
+pub const FOLD_THRESHOLD_PCT: f64 = FOLD_PERCENT as f64;
+const FOLD_TARGET_PCT: f64 = 28.0;
+const HISTORY_SHARE: f64 = 0.15;
+/// Escalation for an already due fold, not a second start condition.
 const HARD_FLOOR_PCT: f64 = 85.0;
-/// Margin between the low-water target and the proactive floor. A target at
-/// or above that floor is unreachable while pressure is active: the band stops
-/// the event first and immediately arms another one at the next step boundary.
-const TARGET_MARGIN_PCT: f64 = 5.0;
 
-/// Share of the model window at which the locally estimated request input
-/// starts a background fold even without a provider usage report. At 80% of
-/// the window the guarded estimate (`estimated_input × 1.15`) is about 92%,
-/// still inside the 99% admission ceiling: the fold starts while the request
-/// can still be admitted and has room to land before an overflow.
-pub const FOLD_THRESHOLD_PCT: f64 = 80.0;
-
-/// Bounds of the fold trigger, in percent of the model window.
+// Legacy range exports retained for engine re-exports, not used for sizing.
 pub const MIN_EXECUTE_PCT: f64 = 20.0;
 pub const MAX_EXECUTE_PCT: f64 = 90.0;
-
-/// Bounds of the fold's low-water target, in percent of the model window.
-/// The derived budget additionally caps the effective target below the
-/// proactive floor.
 pub const MIN_FOLD_TARGET_PCT: f64 = 5.0;
 pub const MAX_FOLD_TARGET_PCT: f64 = 80.0;
-
-/// Bounds of the history share of the usable window.
 pub const MIN_HISTORY_SHARE: f64 = 0.05;
 pub const MAX_HISTORY_SHARE: f64 = 0.5;
 
-#[must_use]
-pub fn default_execute_threshold_percentage() -> f64 {
-    55.0
-}
-
-#[must_use]
-pub fn default_fold_target_percentage() -> f64 {
-    28.0
-}
-
-#[must_use]
-pub fn default_history_budget_percentage() -> f64 {
-    0.15
-}
-
-/// The four numeric settings used by the budget arithmetic.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BudgetConfig {
-    /// Context usage at which folding is due, in percent of the model window.
-    pub execute_threshold_percentage: f64,
-    /// Low-water target, in percent of the model window.
-    pub fold_target_percentage: f64,
-    /// History share of the usable window, as a fraction rather than percent.
-    pub history_budget_percentage: f64,
-    /// Absolute token ceiling on the local fold threshold, or `None` to use
-    /// [`FOLD_THRESHOLD_PCT`] of the model window only.
-    pub fold_threshold_tokens: Option<u32>,
-}
-
-impl Default for BudgetConfig {
-    fn default() -> Self {
-        Self {
-            execute_threshold_percentage: default_execute_threshold_percentage(),
-            fold_target_percentage: default_fold_target_percentage(),
-            history_budget_percentage: default_history_budget_percentage(),
-            fold_threshold_tokens: None,
-        }
-    }
-}
+/// Compatibility argument for callers of [`Budget::derive`]. Fold policy is fixed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BudgetConfig {}
 
 /// `derive_trigger_budget`: a share of the usable window, clamped so a small
 /// window still folds something and a large one cannot let the tail grow
@@ -137,34 +68,23 @@ pub struct Budget {
     /// The main model's context window; `None` when the catalogue does not
     /// report one, which makes the session's usage percentage unknown.
     window: Option<u32>,
-    /// Pressure bands, in percent of `window`.
+    /// Start and escalation percentages, meaningful only for a known window.
     pub soft_pct: f64,
     pub hard_pct: f64,
-    /// Tokens the unfolded tail may reach before a historian run starts.
+    /// Tail size budget for headroom and the unknown-window fallback.
     pub trigger: u32,
     /// Tokens the `m[0]` history block may carry (the decay budget).
     pub history: u32,
     /// Tokens one historian run may read.
     pub historian_chunk: u32,
-    /// The low-water target in tokens (`window × fold_target_percentage`): a
-    /// pressure event keeps folding until its post-fold estimate reaches this.
-    /// `None` when the window is unknown — with no target there is nothing to
-    /// fold down to, not a single-fold limit. The bands and per-event cap still
-    /// bound the event; only a session with no reported usage folds just once.
+    /// Low-water goal, not a guarantee about the size after a fold.
     pub target: Option<u32>,
-    /// The usable working space (`window × execute_threshold`), kept because
-    /// the protected tail is a fraction of it.
+    /// Working space for history, the protected tail and the cache head.
     usable: u32,
-    /// Tokens the request carries before any conversation: the static system
-    /// layer and the tools array. Subtracted from both sides of the usage
-    /// reading ([`Self::usage_percentage`]) so the percentage measures the
-    /// conversation's share of what the conversation can actually use.
+    /// Fixed request layers consume headroom but are part of the full input.
     baseline: u32,
-    /// Absolute token threshold on the locally estimated request input at
-    /// which a background fold starts even when the provider reported no
-    /// usage: `min(round(window × FOLD_THRESHOLD_PCT), configured)` for a
-    /// known window, the configured value (or `None`) when the window is
-    /// unknown — without a window there is no 80% share to compare.
+    /// First complete input size due for folding: ceil(4W/5), or no threshold
+    /// when the main model's effective input window is unknown.
     pub fold_threshold: Option<u64>,
 }
 
@@ -173,108 +93,42 @@ impl Budget {
     pub fn window(&self) -> Option<u32> {
         self.window
     }
-    /// Derive the budgets for one session.
-    ///
-    /// `window` is the main model's context window, `historian` the window of
-    /// the model that backs the fold. A missing main window falls back to the
-    /// pre-budget numbers ([`FALLBACK_TRIGGER`] and friends) rather than to a
-    /// different code path: the "gateway is down" case must not change the
-    /// compression strategy, only where its numbers come from.
+
+    /// Derive the budgets from the effective session and historian windows.
     #[must_use]
     pub fn derive(
-        config: impl Into<BudgetConfig>,
+        _config: impl Into<BudgetConfig>,
         window: Option<u32>,
         historian: Option<u32>,
     ) -> Self {
-        let config = config.into();
-        // Callers may validate configuration before deriving the budgets, but
-        // `BudgetConfig` is plain data: a NaN carried in from a test or a future
-        // caller would truncate to `history = 0`, and a zero history budget
-        // silently disables decay (`render_m0` renders everything at P1). The
-        // clamp belongs to the only place that turns the numbers into budgets.
-        let execute = percent(
-            config.execute_threshold_percentage,
-            default_execute_threshold_percentage(),
-            MIN_EXECUTE_PCT,
-            MAX_EXECUTE_PCT,
-        );
-        let soft_pct = (execute - SOFT_OFFSET_PCT).max(0.0);
-        let history_share = percent(
-            config.history_budget_percentage,
-            default_history_budget_percentage(),
-            MIN_HISTORY_SHARE,
-            MAX_HISTORY_SHARE,
-        );
-        // The raw percentage is clamped during config validation, but the
-        // derived target must also stay below the soft band. Otherwise a
-        // reachable stop becomes unreachable: pressure clears before the
-        // target is reached, so every step boundary would fold again.
-        let fold_target = percent(
-            config.fold_target_percentage,
-            default_fold_target_percentage(),
-            MIN_FOLD_TARGET_PCT,
-            MAX_FOLD_TARGET_PCT,
-        )
-        .min(soft_pct - TARGET_MARGIN_PCT);
         let historian_chunk = clamp_u32(
             (f64::from(historian.unwrap_or(ASSUMED_HISTORIAN_WINDOW)) * HISTORIAN_CHUNK_SHARE)
                 .round(),
             HISTORIAN_CHUNK_MIN,
             HISTORIAN_CHUNK_MAX,
         );
-        let configured_fold_threshold = config.fold_threshold_tokens.map(u64::from);
-        let Some(window) = window else {
-            return Self {
-                window: None,
-                // The bands are still derived (a reported usage percentage
-                // cannot exist without a window, so only `usage_percentage`
-                // returning `None` uses this).
-                soft_pct,
-                hard_pct: (execute + 2.0).max(HARD_FLOOR_PCT),
-                trigger: FALLBACK_TRIGGER,
-                history: FALLBACK_HISTORY,
-                historian_chunk,
-                target: None,
-                usable: 0,
-                baseline: 0,
-                fold_threshold: configured_fold_threshold,
-            };
-        };
-        let usable = usable_tokens(window, execute);
-        let window_fold_threshold = (f64::from(window) * FOLD_THRESHOLD_PCT / 100.0).round() as u64;
-        let fold_threshold = Some(
-            configured_fold_threshold.map_or(window_fold_threshold, |configured| {
-                configured.min(window_fold_threshold)
-            }),
-        );
+        let window = window.filter(|&size| size > 0);
+        let threshold = window.map(|size| (u64::from(size) * FOLD_PERCENT).div_ceil(100) as u32);
         Self {
-            window: Some(window),
-            // Upstream derives both bands from the execute threshold, never
-            // from each other: a misconfigured pair cannot invert them.
-            soft_pct,
-            hard_pct: (execute + 2.0).max(HARD_FLOOR_PCT),
-            trigger: clamp_u32(
-                (f64::from(usable) * TRIGGER_SHARE).round(),
-                TRIGGER_MIN,
-                TRIGGER_MAX,
-            ),
-            history: clamp_u32(
-                (f64::from(usable) * history_share).floor(),
-                1.0,
-                f64::from(usable),
-            ),
+            window,
+            soft_pct: FOLD_THRESHOLD_PCT,
+            hard_pct: HARD_FLOOR_PCT,
+            trigger: threshold.map_or(FALLBACK_TRIGGER, |tokens| {
+                clamp_u32(
+                    (f64::from(tokens) * TRIGGER_SHARE).round(),
+                    TRIGGER_MIN,
+                    TRIGGER_MAX,
+                )
+            }),
+            history: threshold.map_or(FALLBACK_HISTORY, |tokens| {
+                (f64::from(tokens) * HISTORY_SHARE).floor().max(1.0) as u32
+            }),
             historian_chunk,
-            // A percentage of a real window, clamped into `1..=window`: a tiny
-            // window still gets a target of one token rather than zero, which
-            // would read as "already reached" and stop every event early.
-            target: Some(clamp_u32(
-                (f64::from(window) * fold_target / 100.0).round(),
-                1.0,
-                f64::from(window.max(1)),
-            )),
-            usable,
+            target: window
+                .map(|size| (f64::from(size) * FOLD_TARGET_PCT / 100.0).round().max(1.0) as u32),
+            usable: threshold.unwrap_or_default(),
             baseline: 0,
-            fold_threshold,
+            fold_threshold: threshold.map(u64::from),
         }
     }
 
@@ -288,36 +142,17 @@ impl Budget {
         self
     }
 
-    /// The share of the main model's window the newest assistant turn filled,
-    /// or `None` when the window is unknown (the pressure is then measured from
-    /// the tail alone).
-    ///
-    /// `prompt_tokens` is what the provider reported for that turn —
-    /// `tokens.input + tokens.cache.read`, the same sum the client's footer
-    /// divides by this same window.
-    ///
-    /// The fixed baseline ([`Self::with_baseline`]) is taken off both sides:
-    /// a 20k system layer in a 128k window is 16% "used" before the first
-    /// word, and on a small window it can sit above the fold target, so a
-    /// reading that counted it would fold early and never reach its stop.
-    /// Measured against the room the conversation has, the empty session
-    /// reads 0% and the thresholds mean what they say. A baseline at or over
-    /// the window leaves no room; the reading then degrades to the raw share.
+    /// Full prompt share including fixed layers, fresh input and cache reads
+    /// and writes. Without a window, no percentage can be inferred.
     #[must_use]
     pub fn usage_percentage(&self, prompt_tokens: i64) -> Option<f64> {
-        let window = f64::from(self.window?);
-        let baseline = f64::from(self.baseline);
-        if baseline <= 0.0 || baseline >= window {
-            return Some(prompt_tokens as f64 / window * 100.0);
-        }
-        let used = (prompt_tokens as f64 - baseline).max(0.0);
-        Some(used / (window - baseline) * 100.0)
+        Some(prompt_tokens.max(0) as f64 * 100.0 / f64::from(self.window?))
     }
 
     /// Conservative token ceiling for the volatile cache head. The fixed
     /// request layers (system/instructions/tools) are `baseline`; the frozen
     /// baseline is bounded by `m0_tokens`; and `trigger` reserves room for the
-    /// live tail. The usable window also reserves the configured pressure margin.
+    /// live tail. The usable window also reserves the pressure margin.
     /// An unknown window retains the conservative fallback history ceiling.
     /// The request-budget layer still derives the output cap from
     /// the final serialized request, so this gate never relies on a guessed
@@ -425,23 +260,6 @@ fn share_of_history(
         return *bounds.start();
     }
     ((history_tokens.max(0.0) * share).round() as usize).clamp(*bounds.start(), *bounds.end())
-}
-
-/// `usable = window × execute%`, at least one token and never more than the
-/// window itself.
-fn usable_tokens(window: u32, execute_pct: f64) -> u32 {
-    let usable = (f64::from(window) * execute_pct / 100.0).round();
-    clamp_u32(usable, 1.0, f64::from(window.max(1)))
-}
-
-/// A configured percentage, brought into its accepted range. `NaN`/`inf` take
-/// the default: `f64::clamp` would pass NaN through, and NaN truncates to 0.
-fn percent(value: f64, default: f64, min: f64, max: f64) -> f64 {
-    if value.is_finite() {
-        value.clamp(min, max)
-    } else {
-        default
-    }
 }
 
 fn clamp_u32(value: f64, min: f64, max: f64) -> u32 {

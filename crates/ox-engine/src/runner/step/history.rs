@@ -265,20 +265,40 @@ pub(crate) fn decode_row(value: &serde_json::Value) -> Result<Message> {
 /// value is dead the moment it is decoded: merging `id`/`type` in place and
 /// deserializing from the moved value keeps the tail from being copied a second
 /// time on the way into [`Message`]s.
-pub(crate) fn decode_row_owned(value: serde_json::Value) -> Result<Message> {
-    if value
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .is_none()
-    {
+pub(crate) fn decode_row_owned(mut value: Value) -> Result<Message> {
+    if value.get("id").and_then(Value::as_str).is_none() {
         anyhow::bail!("session_message row without an id");
     }
-    if value
-        .get("type")
-        .and_then(serde_json::Value::as_str)
-        .is_none()
-    {
+    let Some(kind) = value.get("type").and_then(Value::as_str) else {
         anyhow::bail!("session_message row without a type");
+    };
+    if kind == "assistant" {
+        normalize_usage(value.get_mut("tokens"))?;
     }
     Ok(Message::from_merged_row(value)?)
+}
+
+/// Older rows may omit cache counters. Reject positional arrays before
+/// serde can decode them as structs unseen by the named-field usage reader.
+fn normalize_usage(tokens: Option<&mut Value>) -> Result<()> {
+    let tokens = match tokens {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Object(tokens)) => tokens,
+        Some(_) => anyhow::bail!("assistant tokens must be an object or null"),
+    };
+    match tokens.get_mut("cache") {
+        None => {
+            tokens.insert("cache".into(), serde_json::json!({"read":0,"write":0}));
+        }
+        Some(Value::Object(cache)) => {
+            if !cache.contains_key("read") {
+                cache.insert("read".into(), Value::from(0));
+            }
+            if !cache.contains_key("write") {
+                cache.insert("write".into(), Value::from(0));
+            }
+        }
+        Some(_) => anyhow::bail!("assistant tokens.cache must be an object"),
+    }
+    Ok(())
 }

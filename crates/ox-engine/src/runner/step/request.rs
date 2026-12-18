@@ -19,13 +19,14 @@ use super::super::context_updates;
 use super::super::drain::DrainCtx;
 use super::super::instructions;
 use super::super::output_budget::{ToolView, apply_relief_commit};
+use super::super::request_budget::{self, Layers};
 use super::super::wire_prefix::WireLayout;
 use super::attempt::StepParams;
 use super::context::{
-    assistant_tokens, build_chat_messages, mctx_head, responses_compacted, responses_replay_state,
+    assistant_tokens, build_chat_messages, responses_compacted, responses_replay_state,
 };
 use super::history::load_history_after;
-use super::load_overlaid_tail;
+use super::{load_overlaid_tail, mctx_head};
 /// Candidates fetched for one turn's recall: the renderer still caps the hint
 /// at three lines, so a few extra hits let dedup fill those lines.
 const RECALL_CANDIDATE_LIMIT: usize = 9;
@@ -44,17 +45,57 @@ const RECALL_QUERY_CHARS: usize = 600;
 /// message of a final step. Never persisted.
 const MAX_STEPS_PROMPT: &str = "The maximum number of steps allowed for this task has been reached. Tools are disabled until next user input. Respond with text only.";
 
-/// Assemble the chat request for one attempt: the transcript is rebuilt from
-/// the durable rows (upstream refreshes context on retry and continuation),
-/// so a continuation attempt observes the settled partial row plus the
-/// continuation prompt.
+/// Keep the wire layout and byte attribution with the body across retries.
+pub(super) struct PreparedRequest {
+    pub request: ChatRequest,
+    pub layout: WireLayout,
+    layers: Layers,
+    origin: Option<RequestBoundary>,
+}
+
+/// The history can move while opening a stream. Keep the served boundary,
+/// not the rows or a fresh lookup at settlement time.
+struct RequestBoundary {
+    floor: i64,
+    checkpoint: Option<String>,
+}
+
+impl PreparedRequest {
+    /// Record once, after opening the stream but before consuming any usage.
+    /// A transparent retry uses the same assistant and history boundary.
+    pub(super) async fn record_origin(&mut self, ctx: &DrainCtx, assistant: &str) -> Result<()> {
+        if let Some(origin) = self.origin.take() {
+            crate::mctx::budget::InputOrigin {
+                assistant,
+                floor: origin.floor,
+                checkpoint: origin.checkpoint.as_deref(),
+            }
+            .record(&ctx.db, &ctx.session_id)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Backoff can change the limits, and a continuation can grow the body.
+    /// The previous output cap was derived, not requested by the caller.
+    pub(super) fn readmit(mut self, ctx: &DrainCtx, params: &StepParams<'_>) -> Result<Self> {
+        self.request.max_tokens = None;
+        request_budget::apply(
+            ctx,
+            &mut self.request,
+            &params.model.provider_id,
+            self.layers,
+        )?;
+        Ok(self)
+    }
+}
+
+/// A fresh assistant (including a published continuation) reads history,
+/// carries its origin and schedules work once, never on a transparent retry.
 pub(super) async fn build_request(
     ctx: &DrainCtx,
     params: &StepParams<'_>,
-) -> Result<(ChatRequest, WireLayout)> {
-    // The transcript is rebuilt per attempt (upstream refreshes context
-    // on retry and continuation): a continuation attempt must observe
-    // the settled partial row plus the continuation prompt.
+) -> Result<PreparedRequest> {
     // The magic-context head replaces everything it covers: the pass mints
     // the frozen bytes and reports the ordinal floor, so the transcript
     // starts after the covered range.
@@ -69,6 +110,8 @@ pub(super) async fn build_request(
         &observed,
     )
     .await;
+    // Stale geometry is unknown for folding, not permission to skip admission.
+    ctx.refresh_catalog();
     let budget = ctx.budget_for(params.model, system_static.len());
     let head = mctx_head(ctx, budget, params.model).await;
     let super::context::MctxHead {
@@ -131,7 +174,7 @@ pub(super) async fn build_request(
         &[head_m0.as_deref(), head_m1.as_deref()],
         &rows,
     );
-    let mut layers = super::super::request_budget::Layers {
+    let mut layers = Layers {
         system_static: system_static.len(),
         frozen: instructions_initial.len(),
         m0: head_m0.as_ref().map_or(0, String::len),
@@ -187,37 +230,7 @@ pub(super) async fn build_request(
         layers.context_snapshot = text.len();
         chat_messages.push(ChatMessage::user(text));
     }
-    // Pressure is checked after the pass: the floor it reports is what the
-    // live tail is measured above. Both windows were resolved once, when the
-    // budget was derived. The trigger is called here rather than next to
-    // `mctx_head`, because the historian's prefix-reusing request continues
-    // *this* request: it reuses the frozen head, the static system layer and
-    // the session's initial instruction render, so the bytes it sends are the
-    // bytes this step sends up through the transcript. The volatile memory
-    // up to the transcript is the shared cached prefix; the historian's
-    // request ends with its own instruction after the current durable rows. The head
-    // halves and the two static layers are handed over by move / `Arc<str>`
-    // clone, so a step that fires no fold pays no copy of the prefix it just
-    // rendered.
-    //
-    super::super::historian_trigger::mctx_historian(
-        ctx,
-        budget,
-        floor,
-        params.model.variant.clone(),
-        super::super::historian_trigger::PrefixContext {
-            system_static: Arc::clone(&system_static),
-            instructions: Arc::clone(&instructions_initial),
-            head_m0,
-            head_m1,
-            model_id: params.model.id.clone(),
-            provider_id: params.model.provider_id.clone(),
-            // The same `Arc` the request below advertises, by refcount: providers
-            // render the tools array *before* the system prompt, so a fold that
-            // offered none would share no cached prefix at all.
-            tools: ctx.tools.definitions_shared(),
-        },
-    );
+
     // Relief applies only after an overflow: reuse the persisted projection
     // snapshot for old completed tool results and background-shell notices
     // (durable rows stay untouched) so the retry fits while the quiet fold
@@ -261,42 +274,78 @@ pub(super) async fn build_request(
         apply_final_step(&mut request);
         layers.final_step = MAX_STEPS_PROMPT.len();
     }
-    let bill =
-        super::super::request_budget::apply(ctx, &mut request, &params.model.provider_id, layers)?;
-    // Step-boundary fold trigger (plan D2): the tail is already decoded in
-    // memory, so the usage criterion costs no query — the newest assistant
-    // row's provider-reported tokens against this attempt's budget.
-    // `fold_due` reads the same `budget.soft_pct` the tail gate reads, so the
-    // two boundaries cannot disagree. At or over the band a detached silent
-    // fold starts; it re-runs the full gate itself, so this site stays cheap
-    // and may double-fire harmlessly (single-flight CAS + the gate).
-    //
-    // Only an admitted request pays for this: a request over the window is the
-    // overflow path's to fold, and a fold started here would hold the very
-    // slot that path needs to shrink the request — the turn would then fail
-    // closed on a busy slot it claimed itself.
-    let usage_pct = rows
-        .iter()
-        .rev()
-        .find_map(assistant_tokens)
-        .and_then(|tokens| budget.usage_percentage(tokens));
-    if super::super::compression::fold_due(&budget, usage_pct) {
-        super::super::compaction::spawn_background_fold(ctx);
-    } else if super::super::compression::local_fold_due(&budget, bill.estimated_input) {
-        // The provider usage reading is missing, stale or below the soft band,
-        // but the local request estimate reached the absolute fold threshold.
-        // `FoldTrigger::Budget` covers both admission-overflow requests and
-        // this local threshold; unlike pressure it may fall back to a template
-        // summary when the head lags the local tail. `session.generate` shares
-        // the measurement but is read-only (no checkpoint writes), so it
-        // deliberately does not gate here, and the turn-end pressure fold
-        // keeps its own semantics.
-        super::super::compaction::spawn_background_fold_for(
+    let live = &rows[super::context::compaction_boundary(rows.iter())..];
+    let checkpoint = match live.first() {
+        Some(Message::Compaction(item))
+            if matches!(
+                item.compaction,
+                ox_schema::message::Compaction::Completed(_)
+            ) =>
+        {
+            Some(item.id.as_str())
+        }
+        _ => None,
+    };
+    let previous = live.iter().rev().find_map(|row| {
+        let Message::Assistant(assistant) = row else {
+            return None;
+        };
+        Some((assistant, assistant_tokens(row)?))
+    });
+    let reported = if let Some((assistant, input)) = previous
+        && assistant.model == *params.model
+    {
+        let prior = crate::mctx::budget::InputOrigin {
+            assistant: &assistant.id,
+            floor,
+            checkpoint,
+        };
+        prior
+            .accepts(&ctx.db, &ctx.session_id)
+            .await?
+            .then_some(input)
+    } else {
+        None
+    };
+    // Admit once after the last await, before letting background work claim a slot.
+    let bill = request_budget::apply(ctx, &mut request, &params.model.provider_id, layers)?;
+    let budget = ctx.budget_for(params.model, system_static.len());
+    if let Some(pressure) =
+        super::super::compression::fold_pressure(&budget, reported, bill.estimated_input)
+    {
+        super::super::compaction::spawn_admitted_fold(
             ctx,
-            super::super::compaction::FoldTrigger::Budget,
+            params.model,
+            floor,
+            checkpoint,
+            pressure,
+        );
+    } else if budget.window().is_none() && ctx.config.magic_context.enabled {
+        super::super::historian_trigger::mctx_historian(
+            ctx,
+            budget,
+            floor,
+            params.model.variant.clone(),
+            super::super::historian_trigger::PrefixContext {
+                system_static,
+                instructions: instructions_initial,
+                head_m0,
+                head_m1,
+                model_id: params.model.id.clone(),
+                provider_id: params.model.provider_id.clone(),
+                tools: ctx.tools.definitions_shared(),
+            },
         );
     }
-    Ok((request, layout))
+    Ok(PreparedRequest {
+        request,
+        layout,
+        layers,
+        origin: Some(RequestBoundary {
+            floor,
+            checkpoint: checkpoint.map(str::to_owned),
+        }),
+    })
 }
 
 /// Replay state is attached only when the current route still points at the

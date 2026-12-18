@@ -227,10 +227,12 @@ impl Chat for EndpointRouter {
                     Ok(stream) => return Ok(stream),
                     Err(error) => {
                         let failover = should_failover(&error);
+                        let (error_kind, status) = attempt_diagnostics(&error);
                         tracing::warn!(
                             provider = %candidate.provider,
                             model = %request.model,
-                            error = %error,
+                            error_kind = %error_kind,
+                            status,
                             failover,
                             "chat endpoint attempt failed"
                         );
@@ -320,6 +322,19 @@ fn gated(chat: Arc<dyn Chat>, limits: &EndpointLimits, provider: &str) -> Arc<dy
     match limits.max_concurrent {
         Some(max) => Arc::new(LimitedChat::new(chat, max, provider)),
         None => chat,
+    }
+}
+
+/// Keep bodies and transport URLs out of logs without changing the caller's error.
+fn attempt_diagnostics(error: &ChatError) -> (&'static str, Option<u16>) {
+    match error {
+        ChatError::Http { status, .. } => ("http", Some(*status)),
+        ChatError::Transport(_) => ("transport", None),
+        ChatError::NoRoute { .. } => ("no_route", None),
+        ChatError::PrivacyBlocked => ("privacy_blocked", None),
+        ChatError::Upstream(_) => ("upstream", None),
+        ChatError::EarlyClose => ("early_close", None),
+        ChatError::Sse(_) => ("sse", None),
     }
 }
 

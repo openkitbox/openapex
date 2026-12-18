@@ -10,7 +10,7 @@ use ox_llm::chat_completions::chat::BoxChatStream;
 use ox_llm::chat_completions::stream::StreamEvent;
 use ox_llm::chat_completions::wire::{ChatRequest, Usage};
 use ox_schema::event::SessionEventData;
-use ox_schema::support::FinishReason;
+use ox_schema::support::{FinishReason, Record};
 
 use super::super::drain::DrainCtx;
 use super::super::loop_guard::fingerprint;
@@ -100,7 +100,7 @@ async fn consume_owned(
     let mut usage: Option<Usage> = None;
     // Opaque native state is held only in memory until a clean finish; a
     // cancelled or failed attempt never reaches the durable settlement below.
-    let mut provider_state: Option<ox_schema::support::Record> = None;
+    let mut provider_state: Option<Record> = None;
     // Tool-call fragments by stream index.
     let mut tool_acc: BTreeMap<u32, ToolAccum> = BTreeMap::new();
     // Model output was received in this attempt (unlike `started`, which a
@@ -423,7 +423,7 @@ async fn consume_owned(
             assistant_message_id: params.assistant_message_id.clone(),
             finish: mapped_finish,
             raw_finish: Some(raw_finish),
-            provider_state,
+            provider_state: ended_state(provider_state, mapped_finish, params.final_step),
             cost: ox_schema::support::Finite::Int(0),
             tokens: attempt_tokens(
                 ctx,
@@ -442,6 +442,52 @@ async fn consume_owned(
         calls,
         empty_inputs,
     }))
+}
+
+/// Only the runner can end a turn on a finish that otherwise looks like a
+/// continuation or failed attempt. Keep the provider's actual finish intact.
+pub(in crate::runner) const FINAL_STEP_KEY: &str = "ox.runner.final-step.v1";
+
+fn ended_state(
+    mut state: Option<Record>,
+    finish: FinishReason,
+    final_step: bool,
+) -> Option<Record> {
+    if final_step
+        && matches!(
+            finish,
+            FinishReason::Length | FinishReason::ToolCalls | FinishReason::Error
+        )
+    {
+        state
+            .get_or_insert_default()
+            .insert(FINAL_STEP_KEY.into(), true.into());
+    } else if let Some(native) = &mut state {
+        native.remove(FINAL_STEP_KEY);
+    }
+    state
+}
+
+#[test]
+fn burst_summary_final_step_marker_is_runner_owned() {
+    use ox_llm::responses::replay::REPLAY_KEY;
+
+    for finish in [
+        FinishReason::Length,
+        FinishReason::ToolCalls,
+        FinishReason::Error,
+    ] {
+        let native = Record::from([
+            (REPLAY_KEY.into(), "opaque".into()),
+            (FINAL_STEP_KEY.into(), true.into()),
+        ]);
+        let state = ended_state(Some(native), finish, false).expect("native state");
+        assert!(!state.contains_key(FINAL_STEP_KEY), "forged boundary");
+        let state = ended_state(Some(state), finish, true).expect("final step");
+        assert_eq!(state[FINAL_STEP_KEY], true);
+        assert_eq!(state[REPLAY_KEY], "opaque");
+    }
+    assert!(ended_state(None, FinishReason::Stop, true).is_none());
 }
 
 /// Publish one text delta of the open text block.

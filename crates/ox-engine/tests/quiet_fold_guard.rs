@@ -305,6 +305,39 @@ async fn rewritten_row_inside_the_window_fails_closed() {
 }
 
 #[tokio::test]
+async fn attachment_added_to_carried_turn_after_tail_read_refuses_publish() {
+    let db = seeded_session().await;
+    let (summarized, _) = CheckpointWindow::read(&db, SESSION, SUMMARIZED.0, LAST_ROW)
+        .await
+        .expect("summary snapshot");
+    insert_row(
+        &db,
+        "user",
+        LAST_ROW + 1,
+        r#"{"time":{"created":8},"text":"turn 8"}"#,
+    )
+    .await;
+    let (carried, _) = CheckpointWindow::read_to_end(&db, SESSION, LAST_ROW)
+        .await
+        .expect("tail snapshot");
+    let conn = db.acquire().await.expect("connection pool");
+    conn.execute(
+        "UPDATE session_message SET data = ?3 WHERE session_id = ?1 AND seq = ?2",
+        (SESSION, LAST_ROW + 1, r#"{"time":{"created":8},"text":"turn 8","files":[{"mime":"text/plain","data":"bmV3","source":{"type":"inline"}}]}"#),
+    ).await.expect("attach file to carried text");
+    drop(conn);
+    let published = EventBus::new(db.clone())
+        .publish_quiet_checkpoint(quiet_fold(), &summarized.followed_by(carried))
+        .await
+        .expect("publish quiet checkpoint");
+    assert!(
+        !published,
+        "unchanged text does not cover the new attachment"
+    );
+    assert_eq!(count_rows(&db, "compaction", None).await, 0);
+}
+
+#[tokio::test]
 async fn running_compaction_fails_closed() {
     let db = seeded_session().await;
 

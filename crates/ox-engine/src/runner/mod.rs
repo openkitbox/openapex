@@ -25,6 +25,8 @@
 
 pub use generate::GenerateResult;
 pub use ox_llm::chat_completions::chat::Chat;
+// Hidden archive requests share only the pure wire meter, not live-step admission.
+pub(crate) use request_budget::{measure as measure_request, output as request_output};
 pub use services::{Live, ServiceSet, Services};
 pub use step::usage::SessionCache;
 
@@ -1107,7 +1109,7 @@ impl ActorTask {
                             // The fold resolves its own selection once, so the
                             // model and its reasoning policy cannot diverge.
                             ctx.refresh();
-                            compaction::spawn_background_fold(&ctx);
+                            compaction::spawn_turn_end_fold(&ctx);
                             break;
                         }
                         // Fresh work: the next pass starts at an input boundary.

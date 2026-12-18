@@ -76,7 +76,9 @@ pub(crate) use context::{
     tool_input,
 };
 pub(crate) use history::{
-    decode_row, load_history_after, load_overlaid_tail, load_overlaid_tail_with_ordinals,
-    preview_overlaid_tail, recent_turns, rows_after_with_seq, settled_tail,
+    decode_row, decode_row_owned, load_history_after, load_overlaid_tail,
+    load_overlaid_tail_with_ordinals, preview_overlaid_tail, recent_turns, rows_after_with_seq,
+    settled_tail,
 };
 pub(crate) use request::{instruction_update_preview, recall_block};
+pub(super) use stream::FINAL_STEP_KEY;

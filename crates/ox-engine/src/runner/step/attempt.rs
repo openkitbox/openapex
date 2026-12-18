@@ -4,19 +4,19 @@ use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
 use ox_llm::chat_completions::ChatError;
-use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest};
+use ox_llm::chat_completions::wire::ChatMessage;
 use ox_schema::event::SessionEventData;
 use ox_schema::id;
 use ox_schema::support::{FinishReason, ModelRef, SessionError, SnapshotId, TokenUsage};
 
 use super::super::drain::DrainCtx;
 use super::super::output_budget::ToolView;
+use super::super::request_budget::NeedsCompaction;
 use super::super::retry::{self, RetryKind};
-use super::super::wire_prefix::WireLayout;
 use super::error::{
     invalid_output_error, pairing_rejection_ids, to_session_error, tool_call_digest,
 };
-use super::request::build_request;
+use super::request;
 use super::stream::consume;
 use super::usage;
 use super::usage::RequestKind;
@@ -52,10 +52,9 @@ pub(crate) enum StepOutcome {
         /// declares parameters. The drain stops the turn after two such steps.
         empty_inputs: u32,
     },
-    /// The provider rejected the request as context overflow before any
-    /// output; the drain starts one quiet fold and retries the step with a
-    /// relief tool-output view.
-    Overflow { error: SessionError },
+    /// Local or provider overflow before output. A retry may have already
+    /// opened a row; it is settled before the drain can replace its ID.
+    Overflow { error: SessionError, settled: bool },
     /// The cancellation token fired. The assistant row is settled
     /// (`step.failed` / `aborted`) when the step had started.
     Interrupted,
@@ -210,33 +209,37 @@ pub(crate) async fn run(
     // The request of the previous attempt, kept when that attempt produced no
     // output so the retry does not re-read the transcript. Its layout travels
     // with it so the retry diagnostic reads the same boundaries.
-    let mut prepared: Option<(ChatRequest, WireLayout)> = None;
+    let mut prepared: Option<request::PreparedRequest> = None;
     let mut perturbed = false;
     loop {
         attempt += 1;
         // A no-output retry normally reuses the request; from the second such
         // failure one in-memory user turn is appended so a deterministic
         // empty stream is not replayed verbatim. Published failures continue.
-        let (mut request, layout) = match prepared.take() {
-            Some(prepared) => prepared,
-            None => match build_request(ctx, params).await {
-                Ok(prepared) => prepared,
-                Err(error) if error.is::<super::super::request_budget::NeedsCompaction>() => {
-                    return Ok(StepOutcome::Overflow {
-                        error: SessionError {
-                            kind: "context-overflow".to_owned(),
-                            message: error.to_string(),
-                            status: None,
-                            response: None,
-                        },
-                    });
-                }
-                Err(error) => return Err(error),
-            },
+        let admitted = match prepared.take() {
+            Some(retry) => retry.readmit(ctx, params),
+            None => request::build_request(ctx, params).await,
         };
-        let diagnostic =
-            ctx.cache_ledger
-                .observe_wire(&ctx.session_id, RequestKind::Live, &request, &layout);
+        let mut current = match admitted {
+            Ok(current) => current,
+            Err(error) if error.is::<NeedsCompaction>() => {
+                let error = SessionError {
+                    kind: "context-overflow".to_owned(),
+                    message: error.to_string(),
+                    status: None,
+                    response: None,
+                };
+                return overflow(ctx, params, started, error).await;
+            }
+            Err(error) => return internal_failure(ctx, params, started, error).await,
+        };
+        let request = &current.request;
+        let diagnostic = ctx.cache_ledger.observe_wire(
+            &ctx.session_id,
+            RequestKind::Live,
+            request,
+            &current.layout,
+        );
         usage::log_wire_diagnostic(&ctx.session_id, RequestKind::Live, &diagnostic);
 
         // The connect / endpoint-queue phase is interruptible too: a request
@@ -244,7 +247,7 @@ pub(crate) async fn run(
         // the turn past an interrupt. Dropping the open future abandons the
         // queue slot or half-open connection.
         let opened = tokio::select! {
-            opened = ctx.chat.stream_chat_for(&request, Some(&params.model.provider_id)) => opened,
+            opened = ctx.chat.stream_chat_for(request, Some(&params.model.provider_id)) => opened,
             () = token.cancelled() => {
                 return settle_interrupted(ctx, params, started, None).await;
             }
@@ -271,7 +274,7 @@ pub(crate) async fn run(
                         tracing::warn!(
                             session = %ctx.session_id,
                             upstream_unanswered = ?complained,
-                            sent_tool_calls = %tool_call_digest(&request),
+                            sent_tool_calls = %tool_call_digest(request),
                             "upstream rejected tool-call pairing"
                         );
                     }
@@ -280,14 +283,12 @@ pub(crate) async fn run(
                 // fold and retries with a bounded tool view; a second overflow
                 // fails the turn, and connect errors never carry output.
                 if super::super::provider_error::is_overflow_error(&error) {
-                    return Ok(StepOutcome::Overflow {
-                        error: to_session_error(&error),
-                    });
+                    return overflow(ctx, params, started, to_session_error(&error)).await;
                 }
                 // Connect failure: nothing was published for this attempt.
                 if let Some(delay) = backoff.on_failure(retry::classify(&error), false) {
                     let delay = delay.max(error.retry_after().unwrap_or_default());
-                    schedule_retry(
+                    if let Err(error) = schedule_retry(
                         ctx,
                         params,
                         &mut started,
@@ -295,30 +296,48 @@ pub(crate) async fn run(
                         delay,
                         &to_session_error(&error),
                     )
-                    .await?;
+                    .await
+                    {
+                        return internal_failure(ctx, params, started, error).await;
+                    }
                     if !sleep_backoff(token, delay).await {
                         return settle_interrupted(ctx, params, started, None).await;
                     }
-                    prepared = Some((request, layout));
+                    prepared = Some(current);
                     continue;
                 }
                 return fail_step(ctx, params, to_session_error(&error), None, started).await;
             }
         };
-        match consume(ctx, token, params, &request, dispatch, &mut started, stream).await? {
-            Attempt::Done(outcome) => return Ok(outcome),
-            Attempt::Failed {
+        if let Err(error) = current
+            .record_origin(ctx, &params.assistant_message_id)
+            .await
+        {
+            return internal_failure(ctx, params, started, error).await;
+        }
+        let result = consume(
+            ctx,
+            token,
+            params,
+            &current.request,
+            dispatch,
+            &mut started,
+            stream,
+        )
+        .await;
+        match result {
+            Err(error) => return internal_failure(ctx, params, started, error).await,
+            Ok(Attempt::Done(outcome)) => return Ok(outcome),
+            Ok(Attempt::Failed {
                 failure,
                 published,
                 tokens,
-            } => {
+            }) => {
                 failure.observe_quota();
                 // Overflow recovery is a pre-output concern (upstream gates
                 // Outcome.Compacted on `!outputStarted`).
                 if !published && failure.is_overflow() {
-                    return Ok(StepOutcome::Overflow {
-                        error: failure.session_error(),
-                    });
+                    return overflow(ctx, params, started, failure.session_error()).await;
                 }
                 let error = failure.session_error();
                 // Upstream retry policy (step.ts): transparent retry before
@@ -340,9 +359,13 @@ pub(crate) async fn run(
                         // The partial assistant settles `step.failed` with
                         // the stream error first (upstream failAssistant —
                         // no step.ended, finish `error`).
-                        fail_step(ctx, params, error.clone(), tokens, started).await?;
+                        publish_failed(ctx, params, error.clone(), tokens).await?;
                     }
-                    schedule_retry(ctx, params, &mut started, attempt, delay, &error).await?;
+                    if let Err(error) =
+                        schedule_retry(ctx, params, &mut started, attempt, delay, &error).await
+                    {
+                        return internal_failure(ctx, params, started && !published, error).await;
+                    }
                     if !sleep_backoff(token, delay).await {
                         if published {
                             // The row already settled; the interrupt only
@@ -369,14 +392,15 @@ pub(crate) async fn run(
                         dispatch = id::now_millis();
                     } else {
                         if should_perturb_request(&failure, published, attempt, perturbed) {
-                            request
+                            current
+                                .request
                                 .messages
                                 .push(ChatMessage::user(CONTINUE_AFTER_INCOMPLETE_STREAM));
                             perturbed = true;
                         }
                         // The perturbation appends after `prefix_end`, so the
                         // cached prefix bounds stay valid.
-                        prepared = Some((request, layout));
+                        prepared = Some(current);
                     }
                     continue;
                 }
@@ -384,6 +408,40 @@ pub(crate) async fn run(
             }
         }
     }
+}
+
+/// A retry opens a row even without output. Close it before recovery can
+/// allocate a new ID, while keeping a first-attempt overflow silent.
+async fn overflow(
+    ctx: &DrainCtx,
+    params: &StepParams<'_>,
+    started: bool,
+    error: SessionError,
+) -> Result<StepOutcome> {
+    if started {
+        publish_failed(ctx, params, error.clone(), None).await?;
+    }
+    Ok(StepOutcome::Overflow {
+        error,
+        settled: started,
+    })
+}
+
+/// Preserve the original error for the drain; don't turn a persistence or
+/// readmission error into a retryable provider failure.
+async fn internal_failure(
+    ctx: &DrainCtx,
+    params: &StepParams<'_>,
+    started: bool,
+    error: anyhow::Error,
+) -> Result<StepOutcome> {
+    if started {
+        let failure = super::super::unknown_error(error.to_string());
+        if let Err(settlement) = publish_failed(ctx, params, failure, None).await {
+            return Err(error.context(format!("failed to settle retry: {settlement:#}")));
+        }
+    }
+    Err(error)
 }
 
 /// Interrupted settlement: an open assistant row settles with `step.failed`
@@ -396,7 +454,7 @@ pub(super) async fn settle_interrupted(
     tokens: Option<TokenUsage>,
 ) -> Result<StepOutcome> {
     if started {
-        fail_step(
+        publish_failed(
             ctx,
             params,
             SessionError {
@@ -406,7 +464,6 @@ pub(super) async fn settle_interrupted(
                 response: None,
             },
             tokens,
-            true,
         )
         .await?;
     }
@@ -477,7 +534,16 @@ pub(crate) async fn fail_step(
     if !started {
         publish_started(ctx, params, id::now_millis()).await?;
     }
-    let outcome = StepOutcome::Failed(error.clone());
+    publish_failed(ctx, params, error.clone(), tokens).await?;
+    Ok(StepOutcome::Failed(error))
+}
+
+async fn publish_failed(
+    ctx: &DrainCtx,
+    params: &StepParams<'_>,
+    error: SessionError,
+    tokens: Option<TokenUsage>,
+) -> Result<()> {
     ctx.bus
         .publish(SessionEventData::StepFailed {
             session_id: ctx.session_id.clone(),
@@ -491,8 +557,7 @@ pub(crate) async fn fail_step(
             snapshot: params.snapshot_start.clone(),
             files: None,
         })
-        .await?;
-    Ok(outcome)
+        .await
 }
 
 /// Provider output arrived: mark the attempt produced and start the

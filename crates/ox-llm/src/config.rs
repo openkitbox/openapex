@@ -419,11 +419,9 @@ pub struct LlmConfig {
     /// requests; an unrouted model needs an explicitly selected provider.
     pub models: BTreeMap<String, ModelRouteConfig>,
     /// Per-model context-window caps (`[context_caps]`, `model id = tokens`).
-    /// A cap never *raises* a window: the compaction geometry runs on
-    /// `min(catalogue-reported, cap)`, so an over-typed cap can only fold
-    /// earlier, never overflow the model. A cap for a model the catalogue
-    /// reports no context for does nothing (the unknown-window fallback
-    /// stands); inert or unknown caps warn at catalogue refresh.
+    /// A cap can only lower known shared context and input limits across
+    /// the route's candidates. It cannot establish an unknown limit or turn
+    /// an input-only bound into a shared window for summary admission.
     pub context_caps: BTreeMap<String, u32>,
     /// Model backing sessions without an explicit selection: either a
     /// qualified reference (`provider/id`) or a bare id that names a catalogue

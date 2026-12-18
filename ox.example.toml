@@ -48,7 +48,8 @@ candidates = [
   { provider = "example", model = "example-small-model" },
 ]
 
-# Values are token limits and may only lower an advertised context window.
+# Token caps only lower known shared context and input limits for each route.
+# An input limit alone does not establish a shared window for summaries.
 [context_caps]
 example = 128_000
 slim = 32_000
@@ -62,15 +63,7 @@ compaction = "example"
 [magic_context]
 enabled = true
 # historian_model = "example/example-model"
-# Percent of the model context window used to trigger a fold (20..=90).
-execute_threshold_percentage = 55.0
-# Low-water fold target as a percentage of the model window (5..=80).
-fold_target_percentage = 28.0
-# Share of the usable window available to assembled history (0.05..=0.5).
-history_budget_percentage = 0.15
-# Global absolute fold threshold in tokens: effective threshold is
-# min(80% of the model window, this value), used only to decide when a fold starts.
-# fold_threshold_tokens = 200000
+# Automatic folding starts at 80% of the known effective input window.
 # Scheduled memory maintenance is off in this copy-safe example.
 dreamer_enabled = false
 dreamer_interval_minutes = 15

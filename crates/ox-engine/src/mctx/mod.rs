@@ -13,13 +13,11 @@ use ox_schema::support::ModelRef;
 /// The session model's window comes from the catalogue; the fold's window from
 /// `compression`, the model the caller already resolved for its hidden
 /// completion. Passing it in rather than resolving a second time keeps the
-/// chunk budget anchored to the model the wire actually uses. A model the
-/// catalogue does not know leaves its window unknown, which [`Budget::derive`]
-/// answers with the reference's assumed default.
+/// chunk budget anchored to the model the wire actually uses. Unknown or stale
+/// session limits leave percentage pressure unavailable.
 ///
-/// `baseline_tokens` is what the request carries before any conversation
-/// (the static system layer and the tools array): the usage reading measures
-/// the conversation against the room left after it.
+/// `baseline_tokens` reserves room for fixed layers in head planning, not in
+/// the usage reading: the provider's full input already includes those layers.
 ///
 /// Lives in `mctx` because it is the one place that knows both models; the
 /// runner resolves the compression model once and passes it here and to the
@@ -32,14 +30,13 @@ pub(crate) fn budget_for(
     compression: Option<&ModelRef>,
     baseline_tokens: u32,
 ) -> budget::Budget {
-    let historian =
-        compression.and_then(|model| catalog.window_of_for(&model.provider_id, &model.id));
-    budget::Budget::derive(
-        &config.magic_context,
-        catalog.window_of_for(provider, model_id),
-        historian,
-    )
-    .with_baseline(baseline_tokens)
+    let window = |provider: &str, id: &str| {
+        let limits = catalog.runtime_limits_for(Some(provider), id).ok()?;
+        budget::fold_window(limits)
+    };
+    let historian = compression.and_then(|model| window(&model.provider_id, &model.id));
+    budget::Budget::derive(&config.magic_context, window(provider, model_id), historian)
+        .with_baseline(baseline_tokens)
 }
 
 /// The `ctx_*` family's shared one-line system-layer guidance. The family's

@@ -53,7 +53,11 @@ where
     collect_with_limit(chat, request, provider, None, on_delta).await
 }
 
-async fn collect_with_limit<Delta, Pending>(
+#[derive(Debug, thiserror::Error)]
+#[error("hidden completion exceeds output byte budget")]
+pub(crate) struct OutputByteLimit;
+
+pub(crate) async fn collect_with_limit<Delta, Pending>(
     chat: &Arc<dyn Chat>,
     request: &ChatRequest,
     provider: Option<&str>,
@@ -73,13 +77,18 @@ where
     let mut finish = None;
     let mut usage = None;
     while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        // A buffered stream can keep returning Ready even for events which
+        // don't spend the text budget. Let cancellation and deadlines run.
+        if max_bytes.is_some() {
+            tokio::task::consume_budget().await;
+        }
         match event
             .map_err(observe_error)
             .context("hidden completion stream failed")?
         {
             StreamEvent::TextDelta(delta) => {
                 if max_bytes.is_some_and(|limit| delta.len() > limit.saturating_sub(text.len())) {
-                    anyhow::bail!("hidden completion exceeds output byte budget");
+                    return Err(OutputByteLimit.into());
                 }
                 text.push_str(&delta);
                 on_delta(delta).await?;

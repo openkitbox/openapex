@@ -1,5 +1,5 @@
-//! The step-boundary historian trigger: measure the live tail, classify the
-//! pressure band, and fold the oldest eligible range into compartments.
+//! Archive older history after a successful template fold. Unknown windows
+//! retain the step-boundary live-tail fallback instead.
 //!
 //! Two properties are worth knowing when reading the logs. First, the chunker
 //! admits an oversize block (a single message bigger than the request budget)
@@ -510,20 +510,8 @@ pub(in crate::runner) struct PrefixContext {
     pub(in crate::runner) tools: Arc<Vec<ToolDef>>,
 }
 
-/// Fire the historian when the live tail has reached a pressure band.
-///
-/// Detached on purpose: a run is a full hidden completion (seconds), and the
-/// tail still has budget headroom when a band trips — the step that notices the
-/// pressure is not the one that must wait for it. The pass in the next step
-/// picks up whatever compartments the run published.
-///
-/// `live` is the step request's own prefix, handed over so a run can continue
-/// it rather than re-send the conversation as a flat chunk. The fail-open rule
-/// lives in [`request_shape`]: anything that cannot reuse the prefix byte for
-/// byte sends the flat shape instead.
-///
-/// Failures surface as synthetic notices without failing a turn. Repeated
-/// checkpoint admission rejections share one notice until recovery.
+/// Unknown-window fallback. Only this path continues a live step prefix;
+/// already checkpointed history no longer belongs to that prefix.
 pub(in crate::runner) fn mctx_historian(
     ctx: &DrainCtx,
     budget: Budget,
@@ -531,141 +519,148 @@ pub(in crate::runner) fn mctx_historian(
     reasoning_effort: Option<String>,
     live: PrefixContext,
 ) {
-    if !ctx.config.magic_context.enabled {
-        return;
-    }
-    let db = ctx.db.clone();
-    let config = ctx.config.clone();
-    let chat = Arc::clone(&ctx.chat);
-    let bus = ctx.bus.clone();
-    let catalog = Arc::clone(&ctx.model_catalog);
-    let calibrations = Arc::clone(&ctx.calibrations);
-    let ladder = Arc::clone(&ctx.historian_ladder);
-    let checkpoint_failures = Arc::clone(&ctx.checkpoint_failures);
-    let session_id = ctx.session_id.clone();
-    let project = ctx.directory.to_string_lossy().into_owned();
-    let session_model = ModelRef {
+    let model = ModelRef {
         id: live.model_id.clone(),
         provider_id: live.provider_id.clone(),
-        variant: None,
+        variant: reasoning_effort,
     };
-    let model = match compression_model(&ctx.config, &ctx.model_catalog, &session_model) {
-        Ok(model) => model,
-        Err(error) => {
-            tracing::warn!(session = %ctx.session_id, error = %error, "no model for the hidden historian fold");
-            return;
-        }
-    };
-    // Resolved here, not inside the detached task: the measurement is the
-    // session's current value at the step boundary that decided to fire.
-    let ratio = calibration::ratio_for(
-        &ctx.calibrations,
-        &ctx.session_id,
-        &live.provider_id,
-        &live.model_id,
-    );
-    if let Err(error) = ctx.tasks.spawn_auxiliary(async move {
-        let firing = Firing {
-            db: &db,
-            config: &config,
-            chat: &chat,
-            catalog: &catalog,
-            calibrations: &calibrations,
-            model: &model,
-            budget,
-            session_id: &session_id,
-            project: &project,
-            ratio,
-            ladder: &ladder,
-            checkpoint_failures: &checkpoint_failures,
-            reasoning_effort,
-            prefix: Some(live),
-        };
-        match firing.run(floor).await {
-            Ok(Some(published)) => {
-                // A transcript notice: a fold is background work with no tool
-                // call of its own, so without this the only trace is the head
-                // changing under the conversation. `text` is empty — the model
-                // already has the compartments — so only the human-facing
-                // `description` is set (the TUI renders it as a `◈` row).
-                let notice = ox_schema::event::SessionEventData::SessionSynthetic {
-                    session_id: session_id.clone(),
-                    text: String::new(),
-                    description: Some(format!(
-                        "historian folded {} · {} compartment{}",
-                        published.covered,
-                        published.compartments,
-                        if published.compartments == 1 { "" } else { "s" }
-                    )),
-                    metadata: None,
-                };
-                if let Err(error) = bus.publish(notice).await {
-                    tracing::warn!(
-                        session = %session_id,
-                        error = %error,
-                        "publish the fold notice failed"
-                    );
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                // One owned message: the log and the user-facing description
-                // read the same text, and the description moves into the event.
-                let message = error.to_string();
-                tracing::warn!(session = %session_id, error = %message, "historian run failed");
-                let notice = ox_schema::event::SessionEventData::SessionSynthetic {
-                    session_id: session_id.clone(),
-                    text: String::new(),
-                    description: Some(super::compression::failure_description(
-                        "historian",
-                        &message,
-                    )),
-                    metadata: None,
-                };
-                if let Err(publish) = bus.publish(notice).await {
-                    tracing::warn!(
-                        session = %session_id,
-                        error = %publish,
-                        "publish the historian failure notice failed"
-                    );
-                }
-            }
-        }
+    let tasks = ctx.tasks.clone();
+    let ctx = ctx.clone();
+    if let Err(error) = tasks.spawn_auxiliary(async move {
+        archive(&ctx, budget, floor, &model, Archive::Live(live)).await;
     }) {
         tracing::debug!(%error, "historian registration closed");
     }
 }
 
-/// The context the assistant asked the provider for, as the provider reported
-/// it: `input + cache.read` — the same sum the client's footer divides by the
-/// model window. `None` when the tail holds no assistant turn (a fresh session)
-/// or the row carries no token counts.
-///
-/// One measurement, one meaning: the background fold's usage criterion reads
-/// the tail through this same function (plan D1), so the two triggers can
-/// never disagree about what a turn cost. Its decoded twin is step.rs's
-/// `assistant_tokens`; the parity test
-/// `step::tests::assistant_tokens_parity_with_raw_prompt_tokens`
-/// (bottom of step.rs) locks the two to one meaning per row shape.
+/// The two inputs are mutually exclusive. A known window only archives
+/// backlog strictly before the *previous* checkpoint, never the range just
+/// summarized. A missing window retains the original live-tail policy.
+pub(super) enum Archive {
+    Live(PrefixContext),
+    Backlog { before: i64, pressure: i64 },
+}
+
+pub(super) async fn archive(
+    ctx: &DrainCtx,
+    budget: Budget,
+    floor: i64,
+    session_model: &ModelRef,
+    archive: Archive,
+) {
+    let session_id = &ctx.session_id;
+    let bus = &ctx.bus;
+    // Detached archives may outlive the snapshot the live step saw. Refresh
+    // off the critical path; every actual send still refuses stale metadata.
+    ctx.refresh_catalog();
+    let model = match compression_model(&ctx.config, &ctx.model_catalog, session_model) {
+        Ok(model) => model,
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "no model for the hidden historian fold");
+            return;
+        }
+    };
+    let project = ctx.directory.to_string_lossy();
+    let (prefix, backlog) = match archive {
+        Archive::Live(live) => (Some(live), None),
+        Archive::Backlog { before, pressure } => (None, Some((before, pressure))),
+    };
+    let firing = Firing {
+        db: &ctx.db,
+        config: &ctx.config,
+        chat: &ctx.chat,
+        catalog: &ctx.model_catalog,
+        calibrations: &ctx.calibrations,
+        model: &model,
+        budget,
+        session_id,
+        project: &project,
+        ratio: calibration::ratio_for(
+            &ctx.calibrations,
+            session_id,
+            &session_model.provider_id,
+            &session_model.id,
+        ),
+        ladder: &ctx.historian_ladder,
+        checkpoint_failures: &ctx.checkpoint_failures,
+        reasoning_effort: session_model.variant.clone(),
+        prefix,
+    };
+    match firing.run(floor, backlog).await {
+        Ok(Some(published)) => {
+            // A transcript notice: a fold is background work with no tool
+            // call of its own, so without this the only trace is the head
+            // changing under the conversation. `text` is empty — the model
+            // already has the compartments — so only the human-facing
+            // `description` is set (the TUI renders it as a `◈` row).
+            let notice = ox_schema::event::SessionEventData::SessionSynthetic {
+                session_id: session_id.clone(),
+                text: String::new(),
+                description: Some(format!(
+                    "historian folded {} · {} compartment{}",
+                    published.covered,
+                    published.compartments,
+                    if published.compartments == 1 { "" } else { "s" }
+                )),
+                metadata: None,
+            };
+            if let Err(error) = bus.publish(notice).await {
+                tracing::warn!(
+                    session = %session_id,
+                    error = %error,
+                    "publish the fold notice failed"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            // One owned message: the log and the user-facing description
+            // read the same text, and the description moves into the event.
+            let message = error.to_string();
+            tracing::warn!(session = %session_id, error = %message, "historian run failed");
+            let notice = ox_schema::event::SessionEventData::SessionSynthetic {
+                session_id: session_id.clone(),
+                text: String::new(),
+                description: Some(super::compression::failure_description(
+                    "historian",
+                    &message,
+                )),
+                metadata: None,
+            };
+            if let Err(publish) = bus.publish(notice).await {
+                tracing::warn!(
+                    session = %session_id,
+                    error = %publish,
+                    "publish the historian failure notice failed"
+                );
+            }
+        }
+    }
+}
+
+/// Provider measurement for one projected assistant row.
 pub(super) fn prompt_tokens(row: &serde_json::Value) -> Option<i64> {
-    if row.get("type").and_then(|kind| kind.as_str()) != Some("assistant") {
+    if row.get("type")?.as_str()? != "assistant" {
         return None;
     }
-    let tokens = row.get("tokens")?;
-    let input = tokens.get("input")?.as_i64()?;
-    let cached = tokens
-        .get("cache")
-        .and_then(|cache| cache.get("read"))
-        .and_then(|read| read.as_i64())
-        .unwrap_or(0);
-    Some(input + cached)
+    crate::mctx::budget::reported_tokens(row.get("tokens")?)
+}
+
+/// A completed checkpoint replaces the earlier history even when the
+/// materialized head floor has not caught up to its ordinal yet.
+pub(super) fn latest_prompt_tokens(rows: &[(i64, serde_json::Value)]) -> Option<i64> {
+    rows.iter()
+        .rev()
+        .take_while(|(_, row)| {
+            row.get("type").and_then(|kind| kind.as_str()) != Some("compaction")
+                || row.get("status").and_then(|status| status.as_str()) != Some("completed")
+        })
+        .find_map(|(_, row)| prompt_tokens(row))
 }
 
 /// The tail's total `session_message.data` size in bytes, above `floor`.
-/// One aggregate row: the rows stream through the storage engine without
-/// materializing here. The fold's cut path shares it to refuse a tail
-/// `recent` cannot carry before reading it.
-pub(super) async fn tail_bytes(db: &Db, session_id: &str, floor: i64) -> Result<i64> {
+/// One aggregate row lets the unknown-window path skip small tails.
+async fn tail_bytes(db: &Db, session_id: &str, floor: i64) -> Result<i64> {
     let conn = db.acquire().await?;
     let mut stmt = conn
         .prepare(
@@ -680,146 +675,36 @@ pub(super) async fn tail_bytes(db: &Db, session_id: &str, floor: i64) -> Result<
     }
 }
 
-/// The usage number the gate will compare against the soft band — the same
-/// number the full evaluation's back-scan derives (`rows.rev().find_map`),
-/// read without loading the tail. The third state is the honesty valve: a
-/// back-scan that exhausts its bounded window without finding tokens has NOT
-/// proven "no usage" — an older row could still report, and only the full
-/// load can answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NewestUsage {
-    /// The newest assistant row above the floor that reports tokens carries
-    /// this `input + cache.read`.
-    Reported(i64),
-    /// No assistant row above the floor at all: the full path's back-scan
-    /// finds nothing either, so the byte bound alone decides.
-    NoneReported,
-    /// Assistant rows exist but none of the newest
-    /// [`GATE_BACKSCAN_ROWS`] carries tokens. Never a skip.
-    Ambiguous,
-}
-
-/// How many newest assistant rows the gate's usage back-scan may decode
-/// before it gives up and lets the full evaluation look further. One row
-/// answers in the common case; a run of this many tokenless assistant rows
-/// means failed steps in a row, where paying the full load is the old
-/// behavior anyway.
-const GATE_BACKSCAN_ROWS: i64 = 8;
-
-/// The usage the newest assistant rows reported, above `floor` — the same
-/// number the full evaluation derives from the loaded rows (back-scan to the
-/// newest row carrying tokens), read here without loading them. The `type`
-/// column filters (the row JSON does not carry it reliably), so it is
-/// injected before the shared extractor runs.
-async fn newest_reported_usage(db: &Db, session_id: &str, floor: i64) -> Result<NewestUsage> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT data FROM session_message \
-             WHERE session_id = ?1 AND type = 'assistant' AND seq > ?2 \
-             ORDER BY seq DESC LIMIT {GATE_BACKSCAN_ROWS}"
-        ))
-        .await?;
-    let mut rows = stmt.query((session_id, floor)).await?;
-    let mut saw_rows = false;
-    while let Some(row) = rows.next().await? {
-        saw_rows = true;
-        let mut data: serde_json::Value = serde_json::from_str(&row.get::<String>(0)?)?;
-        data["type"] = serde_json::json!("assistant");
-        if let Some(tokens) = prompt_tokens(&data) {
-            return Ok(NewestUsage::Reported(tokens));
-        }
-    }
-    Ok(if saw_rows {
-        NewestUsage::Ambiguous
-    } else {
-        NewestUsage::NoneReported
-    })
-}
-
-/// Whether the trigger's full evaluation could only answer [`historian::Trigger::No`],
-/// which makes the whole-tail load unnecessary.
-///
-/// An ambiguous usage scan never skips: uncertainty is the full load's cue.
-/// A usage at or above the soft band forces an evaluation (the band alone
-/// decides Speculative/Forced, and the chunk selection and fence math need
-/// the rows). Otherwise the tail's raw JSON byte length decides: it embeds
-/// every byte the rendered text carries plus keys and escaping, so the
-/// chunker's estimate — bytes of rendered text over four, scaled by the
-/// session's provider ratio — is bounded above by `ratio × tail_bytes / 4`.
-/// Strictly below the trigger budget, the estimate cannot exceed the trigger
-/// and the decision is No; the bound is deliberately strict so a tail at the
-/// budget still loads.
-fn tail_load_skippable(usage: NewestUsage, tail_bytes: i64, budget: &Budget, ratio: f64) -> bool {
-    match usage {
-        NewestUsage::Ambiguous => return false,
-        NewestUsage::Reported(tokens) => {
-            if budget
-                .usage_percentage(tokens)
-                .is_some_and(|pct| pct >= budget.soft_pct)
-            {
-                return false;
-            }
-        }
-        NewestUsage::NoneReported => {}
-    }
-    (tail_bytes as f64) / 4.0 * ratio < f64::from(budget.trigger)
-}
-
-/// The background fold's synchronous patch (plan D6): at most one historian
-/// run folding the explicit range past `floor`, as far as the chunk budget
-/// and the protected-tail fence allow. Returns whether a run published
-/// compartments (the floor advanced); `Ok(false)` covers every benign skip —
-/// a run already in flight, an empty tail, the fence. Errors are the
-/// caller's cue to fall back (the template path), not retried here.
-///
-/// This path sends the flat shape: it runs from the compaction drain, which has
-/// no step request in hand (see [`FlatReason::NoLiveContext`]). Reassembling one
-/// here — a second `prompt::system_static`, a second baseline read — would be a
-/// second renderer of the bytes the next step sends, so the patch keeps the
-/// fail-open request instead.
-pub(super) async fn patch_fold(
-    ctx: &DrainCtx,
-    budget: Budget,
+/// The raw archive is read-only, unlike a checkpoint publication: no
+/// fingerprint is needed. Old checkpoints represent the same raw history
+/// already scanned or archived. Preserve their ordinals as pending noise
+/// without sending their summary/recent through either chunking path.
+async fn archive_rows(
+    db: &Db,
+    session: &str,
     floor: i64,
-    reasoning_effort: Option<String>,
-    model: &ox_schema::support::ModelRef,
-) -> Result<bool> {
-    let project = ctx.directory.to_string_lossy();
-    let firing = Firing {
-        db: &ctx.db,
-        config: &ctx.config,
-        chat: &ctx.chat,
-        catalog: &ctx.model_catalog,
-        calibrations: &ctx.calibrations,
-        model,
-        budget,
-        session_id: &ctx.session_id,
-        project: &project,
-        ratio: calibration::ratio_for(
-            &ctx.calibrations,
-            &ctx.session_id,
-            &model.provider_id,
-            &model.id,
-        ),
-        ladder: &ctx.historian_ladder,
-        checkpoint_failures: &ctx.checkpoint_failures,
-        reasoning_effort,
-        prefix: None,
-    };
-    match firing.patch(floor).await {
-        Ok(Some(published)) => {
-            tracing::info!(
-                session = %ctx.session_id,
-                covered = %published.covered,
-                compartments = published.compartments,
-                "historian patch published"
-            );
-            Ok(true)
+    before: i64,
+) -> Result<Vec<(i64, serde_json::Value)>> {
+    let conn = db.acquire().await?;
+    let mut rows = conn
+        .query(
+            "SELECT seq, id, type, data FROM session_message
+            WHERE session_id = ?1 AND seq > ?2 AND seq < ?3 ORDER BY seq",
+            (session, floor, before),
+        )
+        .await?;
+    let mut archive = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let kind: String = row.get(2)?;
+        let mut message: serde_json::Value = serde_json::from_str(&row.get::<String>(3)?)?;
+        Message::merge_row_columns(&row.get::<String>(1)?, &kind, &mut message);
+        if kind == "compaction" && message["status"] == "completed" {
+            message["summary"] = serde_json::Value::String(String::new());
+            message["recent"] = serde_json::Value::String(String::new());
         }
-        Ok(None) => Ok(false),
-        Err(error) => Err(error),
+        archive.push((row.get(0)?, message));
     }
+    Ok(archive)
 }
 
 /// Which request shape a historian run sends.
@@ -840,7 +725,7 @@ enum RequestShape {
 enum FlatReason {
     /// `magic_context.historian_prefix_cache = false`: expected, quiet.
     ConfiguredOff,
-    /// The calling path never held a step request (the background fold's patch).
+    /// Archived history is outside the live request.
     /// Structural, not a degradation.
     NoLiveContext,
     /// The hidden completion is not routed to the session's model, so the
@@ -1014,8 +899,7 @@ struct Firing<'a> {
     checkpoint_failures: &'a CheckpointFailureStore,
     /// Snapshot of the owning session's reasoning policy for this firing.
     reasoning_effort: Option<String>,
-    /// The step request this firing may continue; `None` on the background
-    /// fold's patch path, which has no step request in hand.
+    /// Only live-tail events can continue the request prefix.
     prefix: Option<PrefixContext>,
 }
 
@@ -1028,7 +912,11 @@ impl Firing<'_> {
     /// cannot be re-measured is the provider's usage number — stale until the
     /// next completion — so the post-fold estimate subtracts what the folds
     /// covered instead ([`fold_step`]).
-    async fn run(&self, event_floor: i64) -> Result<Option<Published>> {
+    async fn run(
+        &self,
+        event_floor: i64,
+        backlog: Option<(i64, i64)>,
+    ) -> Result<Option<Published>> {
         let db = self.db;
         let budget = self.budget;
         let session_id = self.session_id;
@@ -1042,35 +930,27 @@ impl Firing<'_> {
         if historian::has_running_run(db, session_id).await? {
             return Ok(None);
         }
-        // Cheap pre-gate: size the tail without materializing it. Loading the
-        // whole tail (raw rows plus the rendered text) is the trigger's
-        // largest transient allocation, and it is paid on every step boundary
-        // even when the decision is No. The aggregate and the newest
-        // assistant row answer "could this possibly fire?" in O(1) memory;
-        // only a tail that might fire pays the full load below.
-        let (tail_bytes, gate_usage) = tokio::try_join!(
-            tail_bytes(db, session_id, event_floor),
-            newest_reported_usage(db, session_id, event_floor)
-        )?;
-        if tail_load_skippable(gate_usage, tail_bytes, &budget, ratio) {
-            tracing::debug!(
-                session = %session_id,
-                tail_bytes,
-                "historian skipped: tail far below the trigger budget"
-            );
-            return Ok(None);
-        }
-        let rows = rows_after_with_seq(db, session_id, event_floor).await?;
-        // The tail's usage as the provider last reported it — `None` before the
-        // session's first completion, when the tail size is the only signal.
-        let usage = rows.iter().rev().find_map(|(_, row)| prompt_tokens(row));
+        let (rows, usage) = if let Some((before, pressure)) = backlog {
+            // The prior checkpoint is the exclusive fence for the chunker.
+            // Never consult reports from the archived portion of the transcript.
+            let rows = archive_rows(db, session_id, event_floor, before).await?;
+            (rows, Some(pressure))
+        } else {
+            let bytes = tail_bytes(db, session_id, event_floor).await?;
+            if (bytes as f64) / 4.0 * ratio < f64::from(budget.trigger) {
+                return Ok(None);
+            }
+            let rows = rows_after_with_seq(db, session_id, event_floor).await?;
+            let usage = latest_prompt_tokens(&rows);
+            (rows, usage)
+        };
         let usage_pct = usage.and_then(|tokens| budget.usage_percentage(tokens));
-        // The newest row is never covered: it is the turn in flight. Everything
-        // older competes for the chunk budget, which stops the run at the fence.
+        // For live history exclude the turn in flight. The bounded archive
+        // already excludes its fence, so its last raw row is eligible.
         let Some((last_ordinal, _)) = rows.last() else {
             return Ok(None);
         };
-        let eligible_end = *last_ordinal;
+        let eligible_end = backlog.map_or(*last_ordinal, |(before, _)| before);
         let count = tokens::counter_fn(ratio);
         let target = budget.target;
         // The provider's usage number is stale until the next completion, so
@@ -1204,7 +1084,7 @@ impl Firing<'_> {
                         break;
                     }
                     let executed = match self
-                        .execute_checkpoint(&checkpoint_chunk, row, Some(trigger))
+                        .execute_checkpoint(&checkpoint_chunk, row, trigger)
                         .await
                     {
                         Ok(outcome) => {
@@ -1262,7 +1142,7 @@ impl Firing<'_> {
                 }
                 break;
             };
-            let executed = match self.execute(&chunk, Some(trigger), event_floor).await {
+            let executed = match self.execute(&chunk, trigger, event_floor).await {
                 Ok(Some(executed)) => executed,
                 Ok(None) => {
                     // Another run holds the claim; it will publish, and the next
@@ -1279,13 +1159,14 @@ impl Firing<'_> {
                     // `historian::run` wraps the validator's message in
                     // `ValidationFailure`, which is what tells a rejection apart
                     // from a transport failure.
-                    let rejected = error.is::<historian::ValidationFailure>();
+                    let oversized = error.is::<historian::ArchiveTooLarge>();
+                    let rejected = oversized || error.is::<historian::ValidationFailure>();
                     if rejected
                         && let Some(next) = smaller_block_ceiling(chunk.blocks.len(), shrinks)
                     {
                         block_ceiling = Some(next);
                         shrinks += 1;
-                        tracing::warn!(
+                        tracing::debug!(
                             session = %session_id,
                             chunk = %format!("{}..{}", chunk.covered.start(), chunk.covered.end()),
                             blocks = chunk.blocks.len(),
@@ -1308,6 +1189,15 @@ impl Firing<'_> {
                     if rejected {
                         let next_ceiling =
                             ladder_failed(self.ladder, session_id, chunk.blocks.len());
+                        if oversized {
+                            tracing::debug!(
+                                session = %session_id,
+                                next_ceiling,
+                                %error,
+                                "historian archive deferred"
+                            );
+                            break;
+                        }
                         if chunk.blocks.len() == 1 {
                             tracing::warn!(
                                 session = %session_id,
@@ -1372,107 +1262,7 @@ impl Firing<'_> {
         Ok(Some(published))
     }
 
-    /// One synchronous patch run for the background fold (plan D6): fold the
-    /// explicit range past `floor` as far as the chunk budget allows — the
-    /// same fence as [`Firing::run`] (never fold into the protected tail) —
-    /// but no pressure-band classification, because the caller has already
-    /// decided a fold must happen (the checkpoint's recent budget is busted).
-    /// One attempt, no retry; the single-flight claim stays `historian::run`'s,
-    /// so a detached run already in flight wins and this returns `Ok(None)`.
-    ///
-    /// Deliberately single-fold, unlike [`Firing::run`]: this path repairs one
-    /// checkpoint whose recent budget overflowed, and it has no live usage
-    /// number to measure a low-water target against — one drain, one fold.
-    async fn patch(&self, floor: i64) -> Result<Option<Published>> {
-        let db = self.db;
-        let budget = self.budget;
-        let session_id = self.session_id;
-        let ratio = self.ratio;
-        // Shortcut, not the authority: the claim below is one statement, so a
-        // run started after this check simply loses it and returns `None`.
-        if historian::has_running_run(db, session_id).await? {
-            return Ok(None);
-        }
-        let rows = rows_after_with_seq(db, session_id, floor).await?;
-        // The newest row stays uncovered, exactly as in [`Firing::run`]: it is
-        // the turn in flight, and the fence below protects its neighbourhood.
-        let Some((last_ordinal, _)) = rows.last() else {
-            return Ok(None);
-        };
-        let usage = rows.iter().rev().find_map(|(_, row)| prompt_tokens(row));
-        let usage_pct = usage.and_then(|tokens| budget.usage_percentage(tokens));
-        // The same fence arithmetic as [`Firing::run`]: what a run may fold is
-        // the tail's real size minus the protected tail. Here the surviving
-        // tail becomes the checkpoint's recent part rather than the model's
-        // verbatim budget, but the guard is the same — never fold a session
-        // down to nothing verbatim.
-        let count = tokens::counter_fn(ratio);
-        let Some(whole) =
-            historian::chunk(&rows, floor + 1, i64::MAX, ChunkLimits::unbounded(), &count)
-        else {
-            return Ok(None);
-        };
-        let protected = budget.protected_tail(usage_pct.unwrap_or(0.0));
-        let foldable = whole.context_tokens.saturating_sub(protected as usize);
-        if foldable == 0 {
-            tracing::debug!(
-                session = %session_id,
-                tail_tokens = whole.context_tokens,
-                protected_tail = protected,
-                "historian patch skipped: nothing outside the protected tail"
-            );
-            return Ok(None);
-        }
-        let Some(chunk) = historian::chunk(
-            &rows,
-            floor + 1,
-            *last_ordinal,
-            ChunkLimits {
-                request: budget.historian_chunk as usize,
-                context: foldable,
-                blocks: usize::MAX,
-            },
-            &count,
-        ) else {
-            if let Some((checkpoint_chunk, row)) = checkpoint_chunk(
-                &rows,
-                floor + 1,
-                *last_ordinal,
-                foldable,
-                budget.historian_chunk as usize,
-                &count,
-            ) {
-                return Ok(self
-                    .execute_checkpoint(&checkpoint_chunk, row, None)
-                    .await?
-                    .map(|executed| Published {
-                        covered: format!(
-                            "{}..{}",
-                            checkpoint_chunk.start_ordinal, executed.covered_end
-                        ),
-                        compartments: executed.compartments,
-                    }));
-            }
-            tracing::debug!(
-                session = %session_id,
-                foldable,
-                protected_tail = protected,
-                "historian patch skipped: the oldest eligible block crosses the protected tail or checkpoint request budget"
-            );
-            return Ok(None);
-        };
-        Ok(self
-            .execute(&chunk, None, floor)
-            .await?
-            .map(|executed| Published {
-                covered: format!("{}..{}", chunk.start_ordinal, executed.covered_end),
-                compartments: executed.compartments,
-            }))
-    }
-
-    /// The prompt assembly and the run itself, shared by the detached
-    /// pressure trigger and the background fold's patch path. `trigger` is
-    /// logged — `Some` for a pressure-band firing, `None` for a patch run.
+    /// Assemble and submit one archive chunk.
     ///
     /// The chunk is borrowed: the pressure loop needs its range and context
     /// cost after the run, and its rendered text is tens of KB — copying it
@@ -1485,7 +1275,7 @@ impl Firing<'_> {
     async fn execute(
         &self,
         chunk: &historian::Chunk,
-        trigger: Option<historian::Trigger>,
+        trigger: historian::Trigger,
         prefix_floor: i64,
     ) -> Result<Option<Executed>> {
         let db = self.db;
@@ -1528,6 +1318,7 @@ impl Firing<'_> {
             config,
             chat,
             catalog,
+            calibrations: self.calibrations,
             primary_model: self.model,
             // The policy is borrowed: `Firing` lives for the whole pressure
             // event and lends the same string to every run it executes, so
@@ -1645,7 +1436,7 @@ impl Firing<'_> {
         &self,
         chunk: &historian::Chunk,
         row: &serde_json::Value,
-        trigger: Option<historian::Trigger>,
+        trigger: historian::Trigger,
     ) -> Result<Option<Executed>> {
         // Refresh stale metadata before slice admission: it rechecks freshness
         // and every routed candidate, and a refresh failure must surface before
@@ -1684,10 +1475,10 @@ impl Firing<'_> {
             config: self.config,
             chat: self.chat,
             catalog: self.catalog,
+            calibrations: self.calibrations,
             primary_model: model,
             reasoning_effort: self.reasoning_effort.as_deref(),
-            // No live session model on the patch path: the chain has no
-            // transport fallback, exactly as when primary and session matched.
+            // Sliced checkpoints cannot switch models after admission.
             session_model: None,
         };
         let Some(outcome) = historian::run(&run_ctx, &plan).await? else {
@@ -1756,209 +1547,11 @@ struct Executed {
     compartments: usize,
 }
 
-/// What one pressure event or patch published, for the transcript notice.
+/// What one pressure event published, for the transcript notice.
 struct Published {
     /// Aggregate ordinal range covered (`a..b`), spanning every chunk when a
     /// pressure event folded more than one.
     covered: String,
-    /// Compartments the event or patch published.
+    /// Compartments the event published.
     compartments: usize,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn model(provider: &str, id: &str) -> ModelRef {
-        ModelRef {
-            provider_id: provider.to_owned(),
-            id: id.to_owned(),
-            variant: None,
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn checkpoint_admission_notice_is_atomic_for_sixteen_rejections() -> Result<()> {
-        let store = CheckpointFailureStore::default();
-        let mut tasks = tokio::task::JoinSet::new();
-        for _ in 0..16 {
-            let store = Arc::clone(&store);
-            tasks.spawn(async move {
-                let model = model("cardinal", "deepseek-flash");
-                let error =
-                    anyhow::Error::new(CheckpointAdmissionFailure::UnknownOutput("missing"))
-                        .context("checkpoint cardinal/deepseek-flash");
-                should_report_checkpoint_failure(
-                    &mut crate::runner::lock(&store),
-                    "ses_a",
-                    Some("cp-1"),
-                    &model,
-                    &error,
-                )
-            });
-        }
-        let mut notices = 0;
-        while let Some(result) = tasks.join_next().await {
-            notices += usize::from(result?);
-        }
-        assert_eq!(
-            notices, 1,
-            "concurrent attempts must share the first notice"
-        );
-        assert!(
-            !should_skip_checkpoint(&crate::runner::lock(&store), "ses_a", "cp-1"),
-            "an admission rejection must not skip the next catalogue check"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn checkpoint_admission_notice_distinguishes_identity_and_typed_reason() {
-        use CheckpointAdmissionFailure::{UnknownInput, UnknownOutput};
-        let mut failures = CheckpointFailures::default();
-        let mut report = |session, id, model: &ModelRef, reason| {
-            let error = anyhow::Error::new(reason);
-            should_report_checkpoint_failure(&mut failures, session, id, model, &error)
-        };
-        let primary = model("p", "m");
-        let missing = UnknownOutput("absent");
-        let id = Some("cp-1");
-        assert!(report("a", id, &primary, missing), "first notice");
-        assert!(report("b", id, &primary, missing), "independent session");
-        assert!(
-            !report("a", id, &primary, missing),
-            "session a still remembers"
-        );
-        assert!(
-            report("a", id, &primary, UnknownOutput("invalid")),
-            "new cause"
-        );
-        assert!(
-            report("a", id, &primary, UnknownInput("invalid")),
-            "new dimension"
-        );
-        assert!(report("a", id, &primary, missing), "new streak");
-        assert!(report("a", id, &model("q", "m"), missing), "new provider");
-        assert!(report("a", id, &model("q", "n"), missing), "new model");
-        assert!(
-            report("a", Some("cp-2"), &model("q", "n"), missing),
-            "new checkpoint"
-        );
-        for _ in 0..2 {
-            assert!(report("a", None, &primary, missing), "no id to compare");
-        }
-        assert_eq!(failures.len(), 2, "retain one entry per session");
-    }
-
-    #[test]
-    fn checkpoint_admission_notice_resets_only_on_matching_recovery_or_cleanup() {
-        let mut failures = CheckpointFailures::default();
-        let primary = model("p", "m");
-        let id = Some("cp-1");
-        let error = anyhow::Error::new(CheckpointAdmissionFailure::Stale);
-        let report = |table: &mut CheckpointFailures| {
-            should_report_checkpoint_failure(table, "a", id, &primary, &error)
-        };
-        assert!(report(&mut failures), "first notice");
-        checkpoint_finished(&mut failures, "a", Some("cp-2"), &primary, true);
-        checkpoint_finished(&mut failures, "a", id, &model("q", "m"), false);
-        assert!(
-            !report(&mut failures),
-            "unrelated attempts cannot clear this rejection"
-        );
-        checkpoint_finished(&mut failures, "a", id, &primary, false);
-        assert!(
-            failures.is_empty(),
-            "admitted even if another run won the claim"
-        );
-        assert!(report(&mut failures), "notice after recovery");
-        for publisher in [&primary, &model("p", "other")] {
-            checkpoint_finished(&mut failures, "a", id, publisher, true);
-            assert!(
-                failures.is_empty(),
-                "publishing on {} must retire this checkpoint's notice",
-                publisher.id
-            );
-            assert!(report(&mut failures), "notice after publication");
-        }
-        let transport = anyhow::anyhow!("transport closed before response");
-        assert!(
-            should_report_checkpoint_failure(&mut failures, "a", id, &primary, &transport),
-            "a transport failure must surface"
-        );
-        assert!(
-            report(&mut failures),
-            "transport failure broke the admission streak"
-        );
-        forget_checkpoint(&mut failures, "a");
-        assert!(
-            failures.is_empty(),
-            "session cleanup must remove the notice"
-        );
-    }
-
-    #[test]
-    fn failed_checkpoint_is_skipped_until_identity_changes() {
-        let mut failures = CheckpointFailures::default();
-        let rejected = anyhow::Error::new(historian::ValidationFailure {
-            message: "invalid document".to_owned(),
-        });
-
-        assert!(
-            !should_skip_checkpoint(&failures, "ses_a", "cp-1"),
-            "a session with no recorded failure must retry a checkpoint"
-        );
-        assert!(
-            should_report_checkpoint_failure(
-                &mut failures,
-                "ses_a",
-                Some("cp-1"),
-                &model("p", "m"),
-                &rejected
-            ),
-            "a validation rejection must be recorded"
-        );
-        assert!(
-            should_skip_checkpoint(&failures, "ses_a", "cp-1"),
-            "the same identity must be skipped after a validation rejection"
-        );
-        assert!(
-            !should_skip_checkpoint(&failures, "ses_a", "cp-2"),
-            "a new checkpoint identity must be retryable"
-        );
-        assert!(
-            !should_skip_checkpoint(&failures, "ses_b", "cp-1"),
-            "one session's failure must not suppress another session's checkpoint"
-        );
-        checkpoint_finished(&mut failures, "ses_a", Some("cp-1"), &model("p", "m"), true);
-        assert!(
-            !should_skip_checkpoint(&failures, "ses_a", "cp-1"),
-            "a published checkpoint must clear the recorded failure"
-        );
-    }
-
-    #[test]
-    fn transport_failure_does_not_record_checkpoint() {
-        let mut failures = CheckpointFailures::default();
-        let transport = anyhow::anyhow!("transport closed before response");
-
-        assert!(
-            should_report_checkpoint_failure(
-                &mut failures,
-                "ses_a",
-                Some("cp-1"),
-                &model("p", "m"),
-                &transport
-            ),
-            "a transport failure must be reported"
-        );
-        assert!(
-            failures.is_empty(),
-            "a transport error is not a deterministic rejection"
-        );
-        assert!(
-            !should_skip_checkpoint(&failures, "ses_a", "cp-1"),
-            "a transport failure must leave the checkpoint retryable"
-        );
-    }
 }
