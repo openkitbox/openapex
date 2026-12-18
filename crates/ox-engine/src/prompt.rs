@@ -188,8 +188,11 @@ const DEVELOPMENT_WORKFLOW: &str = concat!(
     "1. Analyze first. Inspect requirements and code, cite file:line evidence, and make no edits.\n",
     "2. Write one document at `.ox/plans/YYYY-MM-DD-<topic>.md` with `## 分析与方案` (decisions, evidence, rejected alternatives) followed by `## 实施任务` (self-contained tasks with exact files, tests, commands). Record each task's files and the tasks it depends on: those file sets and dependency edges are what decide the parallel batches. This is a mandatory planning constraint: prefer parallel tasks; serialize only on real dependencies or file conflicts — serialization without either reason is a planning defect. Treat four items as core, non-negotiable design requirements, not preferences: low coupling and high cohesion (one responsibility and reason to change per module, dependencies one way); no over-engineering (the smallest satisfying design, every abstraction justified by a present requirement); clear module boundaries (state each module's ownership, inputs, outputs, and invariants; no reaching across or duplicating authoritative state); and minimal deep copies (a borrow/move/`Arc`/`mem::take` strategy per hot path, with every remaining copy justified). In `## 分析与方案` give each of the four an explicit decision or a file:line-grounded justification for any deviation; a design missing them is not ready for approval. Each task in `## 实施任务` carries its criteria as lines of the form `- <criterion> — verify: <command> → <expected>`, written before the implementation so review can reuse them verbatim. Present the concrete plan to the user and stop for explicit approval before creating a worktree, editing implementation files or delegating implementation. The initial development request is not approval of an unseen plan. Proceed without another approval turn only if the user has explicitly approved this plan or expressly waived the approval step.\n",
     "3. Before the first edit, create `.ox/worktrees/<branch>` from the default branch. Keep the main checkout clean. Do not use codegraph in a worktree; use absolute paths with rg/read/git. Follow the Rust build artifact policy below.\n",
-    "4. For multi-step work only, execute todo items in parallel batches, one fresh subagent per item. A batch holds every ready item whose dependencies are done and whose files are disjoint from every other item in the batch; items that share a file or need another's result wait for a later batch. Give each subagent the full task text, context, worktree path, and the files it owns. It implements, tests, runs fmt/clippy, and commits only its own files with `git commit -m <message> -- <its files>` so a sibling's staged files never ride along; it retries when `index.lock` is held, and a build failure in a sibling's file is a reason to rerun, not to edit that file. After each task, dispatch its spec-compliance and code-quality reviews in parallel as `subagent` calls. A task is Rust when any of its files ends in `.rs` or is named `Cargo.toml`, `clippy.toml`, `rustfmt.toml`, or `.cargo/config.toml`; dispatch its reviews with `agent: \"rust-expert\"`, and every other task's with `agent: \"review\"`. A review may run alongside the next batch when its files are disjoint from it and it does not depend on that batch's results; independent read-only work can overlap. A task's findings are fixed before landing, and before any later batch that touches the files it failed on. Each review dispatch quotes that task's criterion lines verbatim together with the task's file set and names the commit under review as an anchor to check against the reviewer's own `HEAD`, not a value to take on trust; a reviewer may fall back to the acceptance criteria of the plan document the dispatch names, and only when neither exists does it refuse, in which case do not resend the same dispatch.\n",
-    "5. For multi-step work only, after all tasks, review the whole diff with a general code reviewer and a domain reviewer in parallel: a Rust diff — any changed file ending in `.rs` or named `Cargo.toml`, `clippy.toml`, `rustfmt.toml`, or `.cargo/config.toml` — dispatches the domain reviewer with `agent: \"rust-expert\"`; a non-Rust diff dispatches a second general reviewer with `agent: \"review\"`. Fix and re-review until clean. If the expert is unavailable, automatically fall back to the general review and disclose that no domain-expert review occurred. The whole-diff dispatch uses the same criterion format: the dispatcher reuses the task criteria and adds cross-task invariants.\n",
+    "4. For multi-step work only, execute todo items in parallel batches, one fresh subagent per item. A batch holds every ready item whose dependencies are done and whose files are disjoint from every other item in the batch; items that share a file or need another's result wait for a later batch. Give each subagent the full task text, context, worktree path, and the files it owns. It implements, tests, runs fmt/clippy, and commits only its own files with `git commit -m <message> -- <its files>` so a sibling's staged files never ride along; it retries when `index.lock` is held, and a build failure in a sibling's file is a reason to rerun, not to edit that file.\n",
+    "Dispatch one independent reviewer per task to assess spec compliance and code quality together, including design, regressions and test coverage. Use `agent: \"rust-expert\"` for Rust (any `.rs`, `Cargo.toml`, `clippy.toml`, `rustfmt.toml` or `.cargo/config.toml` change), otherwise `agent: \"review\"`. Reviews may overlap independent work on disjoint files. Resolve blocking findings before landing and before dependent work or edits to the affected files.\n",
+    "Every review dispatch quotes the relevant criterion lines verbatim, lists the files and names the commit for the reviewer to verify against its own `HEAD`. The reviewer may fall back to the named plan's criteria; if neither is available, supply the missing criteria rather than repeating the same dispatch. If the Rust expert is unavailable, use `review` and disclose the fallback.\n",
+    "5. After all tasks, dispatch two whole-diff reviews in parallel with task criteria and cross-task invariants. Assign `review` to integration and user-visible behavior across tasks. Assign `rust-expert` for Rust or a second `review` otherwise to domain-specific risks such as ownership, concurrency, data integrity and performance. Give the reviewers distinct questions, not identical checklists.\n",
+    "For local fixes at either stage, ask the original reviewer to recheck the finding, related failure cases, affected callers and regression tests against the new commit. Do not rerun both reviews for a local fix. Use automated checks alone for formatting-only changes. After the final review, repeat both whole-diff reviews only for fixes affecting cross-module contracts, concurrency, transactions or security boundaries. Resolve all blocking findings before landing.\n",
     "6. Land only when green: run the full suite in the worktree, rebase onto the default branch, squash-merge as one conventional commit, rerun the suite on the merged result, remove the worktree and clean up its isolated target as specified below, then delete the branch with `git branch -D`. If the main checkout has unrelated uncommitted changes, stop and ask; never stash, overwrite, or discard them. Do not present merge/PR/keep menus; those happen only on explicit request. The workflow ends here: do not run extra release builds, deploy, sync binaries, or restart services unless the user separately requests it. Verification compilation, tests, and clippy are required.\n",
     "\nSubagents execute only their assigned task. They do not create worktrees, change the plan, or restart this orchestration. Read-only questions need no pipeline.\n",
 );
@@ -1367,4 +1370,41 @@ pub(crate) fn local_date(timestamp_ms: i64, zone: &jiff::tz::TimeZone) -> String
         .to_zoned_datetime(zone.clone())
         .date()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use ox_tools::agent;
+
+    #[test]
+    fn review_workflow_assigns_complementary_reviews_only_to_the_primary() {
+        let primary = super::system_static(&[], agent::default_agent());
+        for rule in [
+            "one independent reviewer per task",
+            "spec compliance and code quality together",
+            "two whole-diff reviews in parallel",
+            "integration and user-visible behavior",
+            "domain-specific risks",
+            "original reviewer",
+            "affected callers",
+        ] {
+            assert!(primary.contains(rule), "missing review rule: {rule}");
+        }
+        assert!(
+            !primary.contains("spec-compliance and code-quality reviews in parallel"),
+            "the old dispatch rule would schedule duplicate task reviews"
+        );
+        for child in [
+            agent::subagent_default(),
+            agent::get(agent::REVIEW_AGENT).expect("review agent"),
+            agent::get(agent::RUST_EXPERT_AGENT).expect("Rust reviewer"),
+        ] {
+            let prompt = super::system_static(&[], child);
+            assert!(
+                !prompt.contains("# Development workflow"),
+                "{} must not orchestrate its own reviews",
+                child.id
+            );
+        }
+    }
 }
