@@ -822,11 +822,6 @@ fn validate_checkpoint_tiers(
                 "checkpoint slice {slice_index} has unclosed tier p{digit}"
             )));
         };
-        if text[cursor..cursor + length].contains('<') {
-            return Err(validation_error(format!(
-                "checkpoint slice {slice_index} has nested or malformed tier content"
-            )));
-        }
         cursor += length + close.len();
     }
     if !seen.into_iter().all(|present| present) || !text[cursor..].trim().is_empty() {
@@ -2140,4 +2135,41 @@ fn checkpoint_fact_anchor_regex() -> Regex {
             .expect("checkpoint fact anchor regex")
     })
     .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_tier_accepts_literal_angle_bracket() {
+        let text = "<p1>滑块 < 阈值，含 <div> 的技术内容</p1><p2>b</p2><p3>c</p3><p4/>";
+        let result = validate_checkpoint_tiers(text, 0);
+        assert!(
+            result.is_ok(),
+            "literal '<' in tier body must be accepted: {result:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_tier_accepts_literal_tier_markup_in_body() {
+        let text = "<p1>正文含字面 <p2>嵌套文本</p2> 仍属于 p1</p1><p2>b</p2><p3>c</p3><p4/>";
+        let result = validate_checkpoint_tiers(text, 0);
+        assert!(
+            result.is_ok(),
+            "literal tier markup in tier body must be accepted: {result:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_tier_rejects_mismatched_close() {
+        let text = "<p1>x</p2><p2>y</p2><p3>z</p3><p4/>";
+        let error =
+            validate_checkpoint_tiers(text, 0).expect_err("mismatched close must fail closed");
+        assert!(
+            error.message.contains("unclosed tier p1"),
+            "expected unclosed tier p1, got: {}",
+            error.message
+        );
+    }
 }
