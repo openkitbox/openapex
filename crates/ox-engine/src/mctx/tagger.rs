@@ -57,6 +57,9 @@ use ox_db::turso::Connection;
 use ox_db::{Db, optional};
 use ox_schema::id::now_millis;
 
+use super::attachment_ref;
+use super::attachment_ref::{AttachmentRef, AttachmentSlot};
+
 /// One tagged item: the tag handle plus where the content lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaggedItem {
@@ -279,30 +282,63 @@ fn plan_tags<'a>(
 
 /// The taggable items of one decoded message: `(part_path, content)` pairs
 /// in part order. Assistant text/reasoning parts contribute their `text`;
-/// tool parts contribute their serialized `state` (input + output);
-/// user messages contribute their prompt text. [`crate::mctx::search`] reuses
-/// this to render a transcript hit from the same text the tagger tags.
+/// tool parts contribute a search projection of their `state` (input + output
+/// text + attachment placeholders, never file payloads); user messages
+/// contribute their prompt text with one attachment placeholder per file.
+/// [`crate::mctx::search`] reuses this to render a transcript hit from the
+/// same text the tagger tags.
 pub(crate) fn taggable_items(message: &Value) -> Vec<(String, String)> {
     let mut items = Vec::new();
+    let message_id = message.get("id").and_then(Value::as_str);
     match message.get("type").and_then(Value::as_str) {
         Some("user") => {
             if let Some(text) = message.get("text").and_then(Value::as_str) {
-                items.push(("text".to_owned(), text.to_owned()));
+                items.push((
+                    "text".to_owned(),
+                    user_search_text(message, message_id, text),
+                ));
             }
         }
         Some("assistant") => {
             if let Some(parts) = message.get("content").and_then(Value::as_array) {
+                let message_id = message_id.unwrap_or("");
                 for (index, part) in parts.iter().enumerate() {
-                    let Some(content) = part_content(part) else {
+                    let path = part_path(part, index);
+                    let Some(content) = part_search_content(message_id, &path, part) else {
                         continue;
                     };
-                    items.push((part_path(part, index), content));
+                    items.push((path, content));
                 }
             }
         }
         _ => {}
     }
     items
+}
+
+/// The user prompt text followed by one placeholder per attached file.
+/// Without files the text is returned byte-for-byte unchanged.
+fn user_search_text(message: &Value, message_id: Option<&str>, text: &str) -> String {
+    let mut out = text.to_owned();
+    let Some(message_id) = message_id else {
+        return out;
+    };
+    let Some(Value::Array(files)) = message.get("files") else {
+        return out;
+    };
+    for (index, file) in files.iter().enumerate() {
+        let ref_ = AttachmentRef {
+            message_id: message_id.to_owned(),
+            slot: AttachmentSlot::UserFile(index),
+        };
+        let label = file.get("name").and_then(Value::as_str);
+        let mime = file.get("mime").and_then(Value::as_str).unwrap_or("");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&attachment_ref::placeholder(&ref_, label, mime));
+    }
+    out
 }
 
 /// The `part_path` of one assistant content part. Tool parts are addressed
@@ -335,6 +371,38 @@ fn part_content(part: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The search projection of one assistant content part. Tool states are
+/// redacted through [`attachment_ref::redact_tool_state_for_search`] so file
+/// payloads never enter the transcript index, while recovery keeps using
+/// [`part_content`] on the raw stored state.
+fn part_search_content(message_id: &str, part_path: &str, part: &Value) -> Option<String> {
+    match part.get("type").and_then(Value::as_str) {
+        Some("text") | Some("reasoning") => Some(part.get("text")?.as_str()?.to_owned()),
+        Some("tool") => {
+            let state = part.get("state").filter(|state| state.is_object())?;
+            if !tool_state_has_file_payload(state) {
+                return part_content(part);
+            }
+            let part_id = part_path.strip_prefix("tool:").unwrap_or(part_path);
+            Some(attachment_ref::redact_tool_state_for_search(
+                state, message_id, part_id,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn tool_state_has_file_payload(state: &Value) -> bool {
+    state
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("file"))
+        })
 }
 
 /// FNV-1a 64-bit of `content`, hex — a cheap stable fingerprint whose only
@@ -880,4 +948,143 @@ fn resolve_part_path(data: &Value, part_path: &str) -> Option<String> {
     let index: usize = rest.strip_suffix(']')?.parse().ok()?;
     let part = data.get("content")?.get(index)?;
     part_content(part)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn user_files_project_placeholders_without_payload() {
+        let payload = "QUJD".repeat(200);
+        let row = json!({
+            "id": "msg_user",
+            "type": "user",
+            "text": "see photo",
+            "time": {"created": 1},
+            "files": [{
+                "data": payload,
+                "mime": "image/png",
+                "name": "shot.png"
+            }]
+        });
+        let items = taggable_items(&row);
+        assert_eq!(items.len(), 1, "user row must yield one text item");
+        assert_eq!(items[0].0, "text", "user file keeps the text part path");
+        assert_eq!(
+            items[0].1, "see photo\n[attachment ref=msg_user#files[0] shot.png (image/png)]",
+            "placeholders must follow the user text"
+        );
+        assert!(
+            !items[0].1.contains("data:image") && !items[0].1.contains(&payload),
+            "file payload must not enter search text: {}",
+            items[0].1
+        );
+    }
+
+    #[test]
+    fn tool_file_projects_placeholder_without_payload() {
+        let payload = "QUJD".repeat(200);
+        let row = json!({
+            "id": "msg_tool",
+            "type": "assistant",
+            "time": {"created": 2},
+            "content": [{
+                "type": "tool",
+                "id": "call_1",
+                "name": "read",
+                "time": {"created": 2},
+                "state": {
+                    "status": "completed",
+                    "input": {"path": "a/b.png"},
+                    "content": [
+                        {"type": "text", "text": "read image"},
+                        {
+                            "type": "file",
+                            "uri": format!("data:image/png;base64,{payload}"),
+                            "mime": "image/png",
+                            "name": "a/b.png"
+                        }
+                    ]
+                }
+            }]
+        });
+        let items = taggable_items(&row);
+        assert_eq!(items.len(), 1, "tool row must yield one item");
+        assert_eq!(
+            items[0].0, "tool:call_1",
+            "part_path must stay addressed by the part id"
+        );
+        let content = &items[0].1;
+        assert!(
+            content.contains("status: completed") && content.contains("text: read image"),
+            "state fields must stay searchable: {content}"
+        );
+        assert!(
+            content.contains("[attachment ref=msg_tool#tool:call_1/1 a/b.png (image/png)]"),
+            "file content must render a placeholder with ref, name and mime: {content}"
+        );
+        assert!(
+            !content.contains("data:image") && !content.contains(&payload),
+            "file payload must not enter search text: {content}"
+        );
+        assert_eq!(
+            resolve_part_path(&row, "tool:call_1"),
+            Some(serde_json::to_string(&row["content"][0]["state"]).unwrap()),
+            "recovery must keep the stored raw state"
+        );
+    }
+
+    #[test]
+    fn rows_without_attachments_project_unchanged() {
+        let user = json!({
+            "id": "msg_user",
+            "type": "user",
+            "text": "hello",
+            "files": []
+        });
+        assert_eq!(
+            taggable_items(&user),
+            vec![("text".to_owned(), "hello".to_owned())],
+            "user text without files must stay byte-identical"
+        );
+        let assistant = json!({
+            "id": "msg_assistant",
+            "type": "assistant",
+            "content": [
+                {"type": "reasoning", "text": "thinking"},
+                {"type": "text", "text": "answer"}
+            ]
+        });
+        assert_eq!(
+            taggable_items(&assistant),
+            vec![
+                ("content[0]".to_owned(), "thinking".to_owned()),
+                ("content[1]".to_owned(), "answer".to_owned()),
+            ],
+            "assistant text parts must stay byte-identical"
+        );
+        let tool = json!({
+            "id": "msg_tool",
+            "type": "assistant",
+            "content": [{
+                "type": "tool",
+                "id": "call_2",
+                "state": {
+                    "status": "completed",
+                    "input": {"path": "a/b.txt"},
+                    "content": [{"type": "text", "text": "file contents"}],
+                    "metadata": {"files": ["a/b.txt"]}
+                }
+            }]
+        });
+        let expected = serde_json::to_string(&tool["content"][0]["state"]).unwrap();
+        assert_eq!(
+            taggable_items(&tool),
+            vec![("tool:call_2".to_owned(), expected)],
+            "tool parts without file payloads must stay byte-identical"
+        );
+    }
 }

@@ -442,8 +442,7 @@ fn has_foldable_history(live: &[Message]) -> bool {
         match row {
             Message::Synthetic { .. } if consumed.is_none_or(|end| index > end) => continue,
             Message::User { prompt, .. }
-                if !prompt.files.as_deref().unwrap_or_default().is_empty()
-                    || !prompt.skills.as_deref().unwrap_or_default().is_empty()
+                if !prompt.skills.as_deref().unwrap_or_default().is_empty()
                     || !prompt.agents.as_deref().unwrap_or_default().is_empty() =>
             {
                 return false;
@@ -486,7 +485,7 @@ fn has_foldable_history(live: &[Message]) -> bool {
     false
 }
 
-/// Mirror compaction's text-only tool boundary on typed rows without
+/// Mirror compaction's foldable tool boundary on typed rows without
 /// serializing the transcript or copying result payloads.
 fn foldable_part(part: &ox_schema::message::AssistantContent) -> bool {
     use ox_schema::message::{AssistantContent, ToolState};
@@ -497,7 +496,7 @@ fn foldable_part(part: &ox_schema::message::AssistantContent) -> bool {
     match state.as_ref() {
         ToolState::Completed { content, .. } => content
             .iter()
-            .all(|item| matches!(item, Content::Text { .. })),
+            .all(|item| matches!(item, Content::Text { .. } | Content::File { .. })),
         ToolState::Error { content, .. } => content.is_none(),
         ToolState::Streaming { .. } | ToolState::Running { .. } => false,
     }
@@ -526,23 +525,47 @@ fn retry_can_cross_the_background_threshold_once() {
 }
 
 #[test]
-fn an_attachment_ends_the_prefix_even_when_its_reply_is_complete() {
+fn file_history_is_foldable_while_skills_and_agents_are_not() {
     use serde_json::json;
-    let mut rows: [Message; 2] = serde_json::from_value(json!([
-        {"type":"user", "id":"u", "time":{"created":1}, "text":"see file",
-         "files":[{"mime":"image/png", "data":"YQ==", "source":{"type":"inline"}}]},
-        {"type":"assistant", "id":"a", "time":{"created":2,"completed":3}, "agent":"apex",
-         "model":{"id":"m","providerID":"p"}, "content":[{"type":"text","text":"done"}]}
-    ]))
-    .unwrap();
-    assert!(
-        !has_foldable_history(&rows),
-        "reply follows an unrepresentable row"
-    );
-    rows.reverse();
+    let user = json!({"type":"user", "id":"u", "time":{"created":1}, "text":"see file",
+         "files":[{"mime":"image/png", "data":"YQ==", "source":{"type":"inline"}}]});
+    let assistant = json!({"type":"assistant", "id":"a", "time":{"created":2,"completed":3}, "agent":"apex",
+         "model":{"id":"m","providerID":"p"}, "content":[{"type":"text","text":"done"}]});
+    let rows: [Message; 2] =
+        serde_json::from_value(json!([user.clone(), assistant.clone()])).unwrap();
     assert!(
         has_foldable_history(&rows),
-        "the stable prefix precedes the file"
+        "attachment files fold as placeholders"
+    );
+    let pending: [Message; 1] = serde_json::from_value(json!([user.clone()])).unwrap();
+    assert!(
+        !has_foldable_history(&pending),
+        "a pending file prompt is not history"
+    );
+    for (field, attachment) in [
+        ("skills", json!([{"id":"s", "name":"skill"}])),
+        ("agents", json!([{"name":"agent"}])),
+    ] {
+        let mut blocked = user.clone();
+        blocked[field] = attachment;
+        let rows: [Message; 2] =
+            serde_json::from_value(json!([blocked, assistant.clone()])).unwrap();
+        assert!(
+            !has_foldable_history(&rows),
+            "a user row with {field} cannot fold"
+        );
+    }
+    let tool_row: [Message; 1] = serde_json::from_value(json!([{
+        "type":"assistant", "id":"tool", "time":{"created":2,"completed":3}, "agent":"apex",
+        "model":{"id":"m","providerID":"p"},
+        "content":[{"type":"tool", "id":"call", "name":"read", "time":{"created":2},
+            "state":{"status":"completed", "input":{},
+                "content":[{"type":"file", "uri":"data:image/png;base64,YQ==", "mime":"image/png", "name":"shot.png"}]}}]
+    }]))
+    .unwrap();
+    assert!(
+        has_foldable_history(&tool_row),
+        "a completed tool file result is foldable"
     );
 }
 

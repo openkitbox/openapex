@@ -6,6 +6,8 @@ use std::task::Poll;
 
 use anyhow::Result;
 
+use crate::mctx::attachment_ref;
+
 use super::{AskSummary, ChatMessage, ModelRef, SessionError, SummaryRun, SummaryWire};
 
 const CONCURRENCY: usize = 2;
@@ -81,7 +83,10 @@ fn flat_input(
     rows: impl Iterator<Item = (i64, serde_json::Value)>,
 ) -> Result<Vec<ChatMessage>, SessionError> {
     let messages: Vec<_> = rows
-        .map(|(_, value)| crate::runner::step::decode_row_owned(value))
+        .map(|(_, mut value)| {
+            attachment_ref::strip_row_attachments(&mut value);
+            crate::runner::step::decode_row_owned(value)
+        })
         .collect::<Result<_>>()
         .map_err(|_| super::unknown_error("Invalid compaction input row"))?;
     Ok(super::flat_summary_input(&messages))
@@ -389,5 +394,51 @@ mod tests {
             let result = generate_summary(Duration::from_secs(1), async { Err(error) }).await;
             assert_eq!(result.unwrap_err().0, expected);
         }
+    }
+
+    #[test]
+    fn flat_input_strips_attachment_payloads_into_placeholders() {
+        use serde_json::json;
+        let rows = [
+            (
+                1,
+                json!({
+                    "id": "msg_user", "type": "user", "time": {"created": 1},
+                    "text": "see photo",
+                    "files": [{"name": "shot.png", "mime": "image/png", "data": "QUJDREVGRw==", "source": {"type": "inline"}}]
+                }),
+            ),
+            (
+                2,
+                json!({
+                    "id": "msg_tool", "type": "assistant", "time": {"created": 2, "completed": 3},
+                    "agent": "apex", "model": {"id": "m", "providerID": "p"},
+                    "content": [{
+                        "type": "tool", "id": "call_1", "name": "read", "time": {"created": 2},
+                        "state": {
+                            "status": "completed", "input": {"path": "a/b.png"},
+                            "content": [
+                                {"type": "text", "text": "read image"},
+                                {"type": "file", "uri": "data:image/png;base64,QUJDREVGRw==", "mime": "image/png", "name": "a/b.png"}
+                            ]
+                        }
+                    }]
+                }),
+            ),
+        ];
+        let messages = flat_input(rows.into_iter()).expect("attachment rows must decode");
+        let rendered = serde_json::to_string(&messages).expect("serialize summary input");
+        assert!(
+            !rendered.contains("QUJDREVGRw==") && !rendered.contains("data:image"),
+            "attachment payload must be stripped: {rendered}"
+        );
+        assert!(
+            rendered.contains("[attachment ref=msg_user#files[0] shot.png (image/png)]"),
+            "user attachment placeholder missing: {rendered}"
+        );
+        assert!(
+            rendered.contains("[attachment ref=msg_tool#tool:call_1/1 a/b.png (image/png)]"),
+            "tool attachment placeholder missing: {rendered}"
+        );
     }
 }

@@ -12,7 +12,8 @@
 //!
 //! The argument shapes mirror the reference `magic-context` tools:
 //! `ctx_reduce` takes a single `drop` range string, `ctx_expand` a single
-//! `tag` (number or copied handle). See [`parse_range_string`] for the
+//! `tag` (number, copied handle, or attachment reference from an
+//! `[attachment ref=...]` placeholder). See [`parse_range_string`] for the
 //! exact range grammar and normalization rules.
 
 use std::collections::BTreeSet;
@@ -23,11 +24,12 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::runner::{Tool, ToolContext, ToolOutput};
-use ox_db::Db;
+use crate::runner::{Attachment, Tool, ToolContext, ToolOutput};
+use ox_db::{Db, optional};
 use ox_schema::wire::ToolDef;
 use ox_tools::{object_param, ok_text};
 
+use super::attachment_ref::{self, AttachmentRef};
 use super::tagger::{DropState, QueueOutcome, Recovered, queue_drop_outcome, recover};
 
 /// The maximum number of tag numbers one range — or the whole drop list —
@@ -347,15 +349,18 @@ impl Tool for CtxExpandTool {
             "ctx_expand",
             "Recover the original content behind a §N§ tag or a `[dropped §N§]` placeholder \
              from history. Pass the tag number or a copied handle (e.g. \"§12§\", \"tag 12\", \
-             \"[dropped §12§]\"). Returns that one item whole — a text, or a tool call with \
-             its full input and output. Items already dropped via ctx_reduce are reported as \
-             [dropped] but their content is still recovered.",
+             \"[dropped §12§]\"). To restore an attachment referenced by an \
+             `[attachment ref=...]` placeholder, pass that ref (e.g. \
+             \"ref=msg_1#files[0]\" or the bare ref \"msg_1#tool:call_1/1\"). Returns that one \
+             item whole — a text, a tool call with its full input and output, or the restored \
+             attachment. Items already dropped via ctx_reduce are reported as [dropped] but \
+             their content is still recovered.",
             object_param(
                 vec![(
                     "tag",
                     json!({
                         "type": ["integer", "string"],
-                        "description": "Tag number from a §N§ tag or a [dropped §N§] placeholder, not a message ordinal. Returns that one item in full. Use alone.",
+                        "description": "Tag number from a §N§ tag or a [dropped §N§] placeholder, not a message ordinal. Or an attachment ref from an [attachment ref=...] placeholder: \"ref=<ref>\" or the bare <ref>. Returns that one item in full, or the restored attachment. Use alone.",
                     }),
                 )],
                 &[],
@@ -372,11 +377,22 @@ impl Tool for CtxExpandTool {
     }
 }
 
-/// Resolve the `tag` argument: an integer is itself; a string is
-/// normalized and must resolve to exactly one tag. Every failure is the
-/// model-facing `Error: …` text (content, not a tool failure, mirroring the
-/// reference returning a string).
-fn parse_expand_tag(input: &Value) -> Result<u64, String> {
+/// What the `tag` argument resolves to: a transcript tag or an attachment
+/// reference inside the raw `session_message` store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExpandTarget {
+    /// A `§N§` tag number.
+    Tag(u64),
+    /// One attachment slot in one stored message row.
+    Attachment(AttachmentRef),
+}
+
+/// Resolve the `tag` argument: an integer is itself; a string is either an
+/// attachment reference (`ref=<ref>` or a bare `<ref>` containing `#`) or a
+/// copied tag handle that must resolve to exactly one tag. Every failure is
+/// the model-facing `Error: …` text (content, not a tool failure, mirroring
+/// the reference returning a string).
+fn parse_expand_tag(input: &Value) -> Result<ExpandTarget, String> {
     let Some(value) = input.get("tag") else {
         return Err("Error: 'tag' must be provided.".to_owned());
     };
@@ -384,15 +400,23 @@ fn parse_expand_tag(input: &Value) -> Result<u64, String> {
         Value::Null => Err("Error: 'tag' must be provided.".to_owned()),
         Value::Number(number) => number
             .as_u64()
+            .map(ExpandTarget::Tag)
             .ok_or_else(|| "Error: 'tag' must be a non-negative integer.".to_owned()),
         Value::String(text) => {
             if text.trim().is_empty() {
                 return Err("Error: 'tag' must be provided.".to_owned());
             }
+            let trimmed = text.trim();
+            if let Some(raw) = trimmed.strip_prefix("ref=") {
+                return parse_attachment_ref(raw.trim());
+            }
+            if trimmed.contains('#') {
+                return parse_attachment_ref(trimmed);
+            }
             let tags = parse_range_string(text)
                 .map_err(|message| format!("Error: Invalid tag. {message}"))?;
             match tags.as_slice() {
-                [tag] => Ok(*tag),
+                [tag] => Ok(ExpandTarget::Tag(*tag)),
                 other => Err(format!(
                     "Error: 'tag' must resolve to exactly one tag (got {}).",
                     other.len()
@@ -405,12 +429,25 @@ fn parse_expand_tag(input: &Value) -> Result<u64, String> {
     }
 }
 
+fn parse_attachment_ref(raw: &str) -> Result<ExpandTarget, String> {
+    raw.parse::<AttachmentRef>()
+        .map(ExpandTarget::Attachment)
+        .map_err(|error| format!("Error: Invalid attachment reference \"{raw}\": {error}."))
+}
+
 async fn run_expand(db: &Db, ctx: &ToolContext, input: &Value) -> ToolOutput {
-    let tag = match parse_expand_tag(input) {
-        Ok(tag) => tag,
+    let target = match parse_expand_tag(input) {
+        Ok(target) => target,
         Err(message) => return ok_text(message),
     };
-    let section = match recover(db, &ctx.session_id, tag).await {
+    match target {
+        ExpandTarget::Tag(tag) => ok_text(expand_tag(db, &ctx.session_id, tag).await),
+        ExpandTarget::Attachment(ref_) => expand_attachment(db, &ctx.session_id, &ref_).await,
+    }
+}
+
+async fn expand_tag(db: &Db, session_id: &str, tag: u64) -> String {
+    match recover(db, session_id, tag).await {
         Ok(None) => format!("§{tag}§ unknown tag for this session."),
         Ok(Some(Recovered::Missing)) => {
             format!("§{tag}§ raw content no longer recoverable (message removed or reshaped).")
@@ -429,6 +466,309 @@ async fn run_expand(db: &Db, ctx: &ToolContext, input: &Value) -> ToolOutput {
             format!("§{tag}§ [{state}] ({total} chars)\n{content}")
         }
         Err(error) => format!("§{tag}§ error: {error}"),
+    }
+}
+
+async fn load_message_data(
+    db: &Db,
+    session_id: &str,
+    message_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let conn = db.acquire().await?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT data FROM session_message
+             WHERE id = ?1 AND session_id = ?2",
+        )
+        .await?;
+    let Some(row) = optional(&mut stmt, (message_id, session_id)).await? else {
+        return Ok(None);
     };
-    ok_text(section)
+    Ok(Some(row.get(0)?))
+}
+
+async fn expand_attachment(db: &Db, session_id: &str, ref_: &AttachmentRef) -> ToolOutput {
+    let data = match load_message_data(db, session_id, &ref_.message_id).await {
+        Ok(Some(data)) => data,
+        Ok(None) => {
+            return ok_text(format!(
+                "Error: attachment {ref_} unknown for this session."
+            ));
+        }
+        Err(error) => {
+            return ok_text(format!(
+                "Error: attachment {ref_} could not be recovered: {error}"
+            ));
+        }
+    };
+    let value: Value = match serde_json::from_str(&data) {
+        Ok(value) => value,
+        Err(error) => {
+            return ok_text(format!(
+                "Error: attachment {ref_} has unreadable row data: {error}"
+            ));
+        }
+    };
+    let Some(recovered) = attachment_ref::recover_attachment(&value, ref_) else {
+        return ok_text(format!(
+            "Error: attachment {ref_} unknown or not a recoverable file for this session."
+        ));
+    };
+    let label = recovered.name.as_deref().unwrap_or("attachment");
+    let section = format!("Restored attachment {ref_} {label} ({}).", recovered.mime);
+    ok_text(section).with_attachments(vec![Attachment {
+        uri: recovered.uri,
+        mime: recovered.mime,
+        name: recovered.name,
+    }])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::runner::ToolRegistry;
+
+    fn test_context(session_id: &str) -> ToolContext {
+        ToolContext {
+            session_id: session_id.to_owned(),
+            directory: PathBuf::from("/test"),
+            assistant_message_id: "assistant".to_owned(),
+            call_id: "call".to_owned(),
+            cancellation: CancellationToken::new(),
+            registry: Arc::new(ToolRegistry::new()),
+        }
+    }
+
+    fn content_text(output: &ToolOutput) -> &str {
+        output
+            .content
+            .as_str()
+            .expect("tool output content must be text")
+    }
+
+    fn user_ref() -> AttachmentRef {
+        "msg_user#files[0]".parse().expect("fixture ref must parse")
+    }
+
+    #[test]
+    fn expand_target_distinguishes_attachment_refs_from_tags() {
+        assert_eq!(
+            parse_expand_tag(&json!({"tag": 12})),
+            Ok(ExpandTarget::Tag(12)),
+            "numeric input must stay a tag"
+        );
+        assert_eq!(
+            parse_expand_tag(&json!({"tag": "§12§"})),
+            Ok(ExpandTarget::Tag(12)),
+            "copied tag handles must stay tags"
+        );
+        assert_eq!(
+            parse_expand_tag(&json!({"tag": "tag 12"})),
+            Ok(ExpandTarget::Tag(12)),
+            "prose tag handles must stay tags"
+        );
+        assert_eq!(
+            parse_expand_tag(&json!({"tag": "ref=msg_user#files[0]"})),
+            Ok(ExpandTarget::Attachment(user_ref())),
+            "ref= must parse as an attachment reference"
+        );
+        assert_eq!(
+            parse_expand_tag(&json!({"tag": "msg_tool#tool:call_1/1"})),
+            Ok(ExpandTarget::Attachment(
+                "msg_tool#tool:call_1/1"
+                    .parse()
+                    .expect("fixture ref must parse")
+            )),
+            "bare ref with a slot must parse as an attachment reference"
+        );
+        for malformed in ["ref=", "ref=msg#files[x]", "msg#files[x]"] {
+            let error = parse_expand_tag(&json!({"tag": malformed}))
+                .expect_err("malformed reference must be rejected");
+            assert!(
+                error.starts_with("Error:"),
+                "malformed reference {malformed:?} must use the Error: style, got {error}"
+            );
+        }
+    }
+
+    async fn insert_message(db: &Db, session_id: &str, id: &str, kind: &str, seq: i64, data: &str) {
+        let conn = db.acquire().await.expect("acquire connection");
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES (?1, ?2, ?3, ?4, 1, 1, ?5)",
+            (id, session_id, kind, seq, data),
+        )
+        .await
+        .expect("insert message");
+    }
+
+    async fn fixture_db() -> Db {
+        let db = Db::open_in_memory().await.expect("in-memory database");
+        let conn = db.acquire().await.expect("acquire connection");
+        for session in ["s", "other"] {
+            conn.execute(
+                "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+                 VALUES (?1, 'p', ?1, '/test', '1', 1, 1)",
+                [session],
+            )
+            .await
+            .expect("insert session");
+        }
+        drop(conn);
+
+        insert_message(
+            &db,
+            "s",
+            "msg_user",
+            "user",
+            1,
+            &json!({
+                "text": "see photo",
+                "time": {"created": 1},
+                "files": [{
+                    "data": "QUJDREVGRw==",
+                    "mime": "image/png",
+                    "source": {"type": "inline"},
+                    "name": "shot.png"
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+        insert_message(
+            &db,
+            "s",
+            "msg_tool",
+            "assistant",
+            2,
+            &json!({
+                "time": {"created": 2},
+                "content": [{
+                    "type": "tool",
+                    "id": "call_1",
+                    "name": "read",
+                    "time": {"created": 2},
+                    "state": {
+                        "status": "completed",
+                        "input": {"path": "a/b.jpg"},
+                        "content": [
+                            {"type": "text", "text": "read image"},
+                            {
+                                "type": "file",
+                                "uri": "data:image/jpeg;base64,WFla",
+                                "mime": "image/jpeg",
+                                "name": "a/b.jpg"
+                            }
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+        insert_message(
+            &db,
+            "other",
+            "msg_other",
+            "user",
+            1,
+            &json!({
+                "text": "other session",
+                "time": {"created": 1},
+                "files": [{
+                    "data": "WldY",
+                    "mime": "image/png",
+                    "source": {"type": "inline"},
+                    "name": "other.png"
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+        insert_message(&db, "s", "msg_badjson", "user", 3, "{not json").await;
+        db
+    }
+
+    #[tokio::test]
+    async fn expand_restores_user_and_tool_attachments_from_reference() {
+        let db = fixture_db().await;
+        let ctx = test_context("s");
+
+        let user = run_expand(&db, &ctx, &json!({"tag": "ref=msg_user#files[0]"})).await;
+        assert!(
+            user.error.is_none(),
+            "restoring a user attachment must not fail"
+        );
+        assert!(
+            content_text(&user).starts_with("Restored attachment msg_user#files[0]"),
+            "success text must name the restored ref, got {}",
+            content_text(&user)
+        );
+        assert_eq!(
+            user.attachments,
+            Some(vec![Attachment {
+                uri: "data:image/png;base64,QUJDREVGRw==".to_owned(),
+                mime: "image/png".to_owned(),
+                name: Some("shot.png".to_owned()),
+            }]),
+            "user attachment must carry the rebuilt data URI, mime and name"
+        );
+
+        let tool = run_expand(&db, &ctx, &json!({"tag": "msg_tool#tool:call_1/1"})).await;
+        assert!(
+            tool.error.is_none(),
+            "restoring a tool attachment must not fail"
+        );
+        assert_eq!(
+            tool.attachments,
+            Some(vec![Attachment {
+                uri: "data:image/jpeg;base64,WFla".to_owned(),
+                mime: "image/jpeg".to_owned(),
+                name: Some("a/b.jpg".to_owned()),
+            }]),
+            "tool attachment must keep its stored uri, mime and name"
+        );
+    }
+
+    #[tokio::test]
+    async fn expand_rejects_unknown_malformed_cross_session_and_non_file_refs() {
+        let db = fixture_db().await;
+        let ctx = test_context("s");
+
+        for (raw, why) in [
+            ("msg_missing#files[0]", "unknown message row"),
+            ("msg_badjson#files[0]", "malformed row JSON"),
+            ("msg_other#files[0]", "row belongs to another session"),
+            ("msg_tool#tool:call_1/0", "slot is text, not a file"),
+            ("ref=msg_user#files[x]", "malformed reference syntax"),
+        ] {
+            let output = run_expand(&db, &ctx, &json!({"tag": raw})).await;
+            assert!(
+                output.attachments.is_none(),
+                "{why}: failed recovery must not return attachments"
+            );
+            assert!(
+                content_text(&output).starts_with("Error:"),
+                "{why}: failure must use the Error: text style, got {}",
+                content_text(&output)
+            );
+        }
+
+        let unknown_tag = run_expand(&db, &ctx, &json!({"tag": 99})).await;
+        assert_eq!(
+            content_text(&unknown_tag),
+            "§99§ unknown tag for this session.",
+            "original tag recovery text must stay unchanged"
+        );
+        assert!(
+            unknown_tag.attachments.is_none(),
+            "tag recovery must not return attachments"
+        );
+    }
 }

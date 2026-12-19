@@ -2,9 +2,11 @@
 # Install the OpenTUI native archive the `opencode` client links against.
 #
 # `opentui-sys` links a static archive but never downloads one: it reads
-# `OPENTUI_LIB_DIR` (`.opentui/<tag>/host` in this repository) and fails when
-# the directory is missing. This script fills that directory from OpenTUI's
-# release zip, checked against the sha256 table below and cached under
+# `OPENTUI_LIB_DIR` (`.opentui/current/host` in this repository) and fails
+# when the directory is missing. This script installs the Cargo.lock-pinned
+# tag under `.opentui/<tag>/host` and points the stable `.opentui/current`
+# symlink at it, filling the directory from OpenTUI's release zip, checked
+# against the sha256 table below and cached under
 # `$XDG_CACHE_HOME/opencode/opentui-native`, so a rebuild or a second checkout
 # needs no network.
 #
@@ -150,6 +152,22 @@ esac
 dest=${OPENTUI_DEST:-$root/.opentui/$tag/host}
 zip=opentui-native-$tag-$platform.zip
 
+# Point the stable `current` symlink at this tag's directory so the tracked
+# cargo config never names a release version. Replaced atomically.
+select_current() {
+    current="$root/.opentui/current"
+    if [ -L "$current" ] && [ "$(readlink "$current")" = "$tag" ]; then
+        return 0
+    fi
+    if [ -e "$current" ] && [ ! -L "$current" ]; then
+        fail "$current exists and is not a symlink"
+    fi
+    link="$root/.opentui/current.$$.tmp"
+    rm -f "$link"
+    ln -s "$tag" "$link"
+    mv -f "$link" "$current"
+}
+
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{ print $1 }'
@@ -165,6 +183,7 @@ if [ "$force" = false ] && [ -f "$dest/STAMP.json" ] && [ -f "$dest/$archive" ];
         grep -q "\"target\": \"$target\"" "$dest/STAMP.json" &&
         grep -q "\"sha256\": \"$sha256\"" "$dest/STAMP.json"; then
         printf 'opentui-native: %s (%s) is current in %s\n' "$zip" "$target" "${dest#"$root"/}"
+        select_current
         exit 0
     fi
 fi
@@ -221,4 +240,5 @@ STAMP
 rm -rf "$dest"
 mkdir -p "$(dirname -- "$dest")"
 mv "$staged" "$dest"
+select_current
 printf 'opentui-native: installed %s (%s) into %s\n' "$zip" "$target" "${dest#"$root"/}"

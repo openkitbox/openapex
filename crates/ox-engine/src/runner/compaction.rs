@@ -36,6 +36,8 @@
 
 mod segments;
 
+use std::borrow::Cow;
+
 use anyhow::Result;
 use ox_context::budget::Budget;
 use ox_core::checkpoint_window::CheckpointWindow;
@@ -58,6 +60,7 @@ use super::step::usage;
 use super::step::usage::RequestKind;
 use super::unknown_error;
 use super::wire_prefix::WireLayout;
+use crate::mctx::attachment_ref;
 use crate::mctx::historian::{HISTORIAN_COMPLETION_TIMEOUT, PrefixRequest, prefixed_request};
 
 /// The compaction request's system prompt. Upstream routes the summarization
@@ -89,7 +92,7 @@ const IMAGE_PLACEHOLDER: &str = "[image omitted for compaction]";
 /// the first-time summary instruction appended as the final user message. The
 /// reply is clamped to a caller-supplied output budget exactly like the update
 /// instruction, so the prompt says so.
-pub(crate) const SUMMARY_PROMPT: &str = "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\n\nOutput budget: the caller enforces a token budget on this reply and truncates it at a line boundary when it exceeds one. A summary shorter than the budget is correct: drop whole trailing sections (Relevant Files, Important Context) before shortening the ones that matter.\n\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\n\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\n<template>\n## Objective\n- [one or two brief sentences describing what the user is trying to accomplish]\n\n## Requirements\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \"(none)\"]\n\n## Decisions\n- [decisions already made and why, or \"(none)\"]\n\n## Work State\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\n### Completed\n- [goals that have been completed; otherwise \"(none)\"]\n\n### Active\n- [goals currently being worked on; otherwise \"(none)\"]\n\n### Blocked\n- [anything blocking progress, and why; otherwise \"(none)\"]\n\n## Next Move\n1. [ordered list of next actions, or \"(none)\"]\n\n## Relevant Files\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \"(none)\".\n- `[file or directory path]`: [brief reason it matters]\n\n## Important Context\n- [facts the next agent cannot continue without and cannot easily find on its own; or \"(none)\"]\n</template>\n\nRules:\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\n- Do not mention the summary process or that context was compacted.\n\nDo not continue the task or call tools.\n\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.";
+pub(crate) const SUMMARY_PROMPT: &str = "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\n\nOutput budget: the caller enforces a token budget on this reply and truncates it at a line boundary when it exceeds one. A summary shorter than the budget is correct: drop whole trailing sections (Relevant Files, Important Context) before shortening the ones that matter.\n\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\n\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\n<template>\n## Objective\n- [one or two brief sentences describing what the user is trying to accomplish]\n\n## Requirements\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \"(none)\"]\n\n## Decisions\n- [decisions already made and why, or \"(none)\"]\n\n## Work State\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\n### Completed\n- [goals that have been completed; otherwise \"(none)\"]\n\n### Active\n- [goals currently being worked on; otherwise \"(none)\"]\n\n### Blocked\n- [anything blocking progress, and why; otherwise \"(none)\"]\n\n## Next Move\n1. [ordered list of next actions, or \"(none)\"]\n\n## Relevant Files\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \"(none)\".\n- `[file or directory path]`: [brief reason it matters]\n\n## Important Context\n- [facts the next agent cannot continue without and cannot easily find on its own; or \"(none)\"]\n</template>\n\nRules:\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\n- Preserve every `[attachment ref=...]` placeholder verbatim; do not drop, shorten, or invent these references.\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\n- Do not mention the summary process or that context was compacted.\n\nDo not continue the task or call tools.\n\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.";
 /// Upstream `buildPrompt(true)` (compaction.ts:214-230, shared 201-207): the
 /// checkpoint-update instruction used when the transcript already contains a
 /// `<conversation-checkpoint>` — the previous summary is the baseline to update,
@@ -100,7 +103,7 @@ pub(crate) const SUMMARY_PROMPT: &str = "You MUST summarize the conversation abo
 /// that only ever absorbs text grows without limit. The reply therefore gets an
 /// explicit output budget the caller supplies and enforces, and dropping older
 /// detail — whole sections from the end — to fit it is stated as correct.
-pub(crate) const UPDATE_PROMPT: &str = "Update the existing checkpoint in the conversation above into one consolidated summary.\n\nNewer history always takes precedence over the existing checkpoint. You may drop previous information: remove anything newer history contradicts, supersedes, resolves or makes stale, and remove anything that does not fit the output budget below. A checkpoint that is shorter than the previous one is correct whenever that is what the budget requires.\n\nIncorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.\n\nOutput budget: the caller gives every checkpoint request a token budget and truncates your reply at a line boundary when it exceeds that budget. Your response MUST fit within the budget the caller supplied. Dropping older detail to fit is the correct trade: keep the newest Objective, Work State and Next Move, and drop whole trailing sections (Relevant Files, Important Context) rather than shortening the sections that matter.\n\nReturn only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, or `<recent-context>` wrapper tags from the previous checkpoint.\n\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\n\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\n<template>\n## Objective\n- [one or two brief sentences describing what the user is trying to accomplish]\n\n## Requirements\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \"(none)\"]\n\n## Decisions\n- [decisions already made and why, or \"(none)\"]\n\n## Work State\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\n### Completed\n- [goals that have been completed; otherwise \"(none)\"]\n\n### Active\n- [goals currently being worked on; otherwise \"(none)\"]\n\n### Blocked\n- [anything blocking progress, and why; otherwise \"(none)\"]\n\n## Next Move\n1. [ordered list of next actions, or \"(none)\"]\n\n## Relevant Files\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \"(none)\".\n- `[file or directory path]`: [brief reason it matters]\n\n## Important Context\n- [facts the next agent cannot continue without and cannot easily find on its own; or \"(none)\"]\n</template>\n\nRules:\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\n- Do not mention the summary process or that context was compacted.\n\nDo not continue the task or call tools.\n\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.";
+pub(crate) const UPDATE_PROMPT: &str = "Update the existing checkpoint in the conversation above into one consolidated summary.\n\nNewer history always takes precedence over the existing checkpoint. You may drop previous information: remove anything newer history contradicts, supersedes, resolves or makes stale, and remove anything that does not fit the output budget below. A checkpoint that is shorter than the previous one is correct whenever that is what the budget requires.\n\nIncorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.\n\nOutput budget: the caller gives every checkpoint request a token budget and truncates your reply at a line boundary when it exceeds that budget. Your response MUST fit within the budget the caller supplied. Dropping older detail to fit is the correct trade: keep the newest Objective, Work State and Next Move, and drop whole trailing sections (Relevant Files, Important Context) rather than shortening the sections that matter.\n\nReturn only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, or `<recent-context>` wrapper tags from the previous checkpoint.\n\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\n\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\n<template>\n## Objective\n- [one or two brief sentences describing what the user is trying to accomplish]\n\n## Requirements\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \"(none)\"]\n\n## Decisions\n- [decisions already made and why, or \"(none)\"]\n\n## Work State\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\n### Completed\n- [goals that have been completed; otherwise \"(none)\"]\n\n### Active\n- [goals currently being worked on; otherwise \"(none)\"]\n\n### Blocked\n- [anything blocking progress, and why; otherwise \"(none)\"]\n\n## Next Move\n1. [ordered list of next actions, or \"(none)\"]\n\n## Relevant Files\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \"(none)\".\n- `[file or directory path]`: [brief reason it matters]\n\n## Important Context\n- [facts the next agent cannot continue without and cannot easily find on its own; or \"(none)\"]\n</template>\n\nRules:\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\n- Preserve every `[attachment ref=...]` placeholder verbatim; do not drop, shorten, or invent these references.\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\n- Do not mention the summary process or that context was compacted.\n\nDo not continue the task or call tools.\n\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.";
 
 /// Pick the summary instruction for this transcript: first-time template for
 /// fresh history, update template once a checkpoint is present (plan
@@ -1844,6 +1847,34 @@ pub(super) fn representable(row: &serde_json::Value) -> bool {
     }
 }
 
+/// The quiet template fold summarizes attachment rows by replacing payloads
+/// with stable placeholders. Strict cut and historian archive keep the
+/// stricter [`representable`] boundary.
+pub(super) fn fold_representable(row: &serde_json::Value) -> bool {
+    match row["type"].as_str() {
+        Some("user") => attachment_ref::user_row_text_with_placeholders(row).is_some(),
+        Some("assistant") => row["content"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .all(|part| part["type"] != "tool" || foldable_tool(part))
+        }),
+        _ => true,
+    }
+}
+
+fn foldable_tool(part: &serde_json::Value) -> bool {
+    let state = &part["state"];
+    match state["status"].as_str() {
+        Some("completed") => state["content"].as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                (item["type"] == "text" && item["text"].is_string()) || item["type"] == "file"
+            })
+        }),
+        Some("error") => state["error"]["message"].is_string() && state["content"].is_null(),
+        _ => false,
+    }
+}
+
 /// A user with attachments cannot be represented just by its typed text.
 fn plain_user_text(row: &serde_json::Value) -> Option<&str> {
     for field in ["files", "skills", "agents"] {
@@ -1988,7 +2019,13 @@ fn pending_recent(
     }
     for (_, row) in active {
         if row["type"] == "user" {
-            remaining = append_user(&mut text, row, remaining, count_tokens)?;
+            remaining = append_user(
+                &mut text,
+                row,
+                remaining,
+                count_tokens,
+                UserFilePolicy::Placeholders,
+            )?;
         }
     }
     Ok(Recent { text, boundary })
@@ -2017,6 +2054,21 @@ fn checkpoint_pending(
     }
 }
 
+/// How [`append_user`] renders `files` on a pending user row.
+#[derive(Clone, Copy)]
+enum UserFilePolicy {
+    /// Strict cut: attachment rows cannot ride `recent`.
+    Reject,
+    /// Template fold: attachments ride as stable placeholders.
+    Placeholders,
+}
+
+fn has_user_files(row: &serde_json::Value) -> bool {
+    row.get("files")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|files| !files.is_empty())
+}
+
 /// Check borrowed text first, then bill the exact labeled line and separator.
 /// The destination is discarded on failure; no excerpt can be published.
 fn append_user(
@@ -2024,14 +2076,23 @@ fn append_user(
     row: &serde_json::Value,
     remaining: usize,
     count_tokens: &dyn Fn(&str) -> usize,
+    files: UserFilePolicy,
 ) -> Result<usize, SummaryFailure> {
-    let text =
-        plain_user_text(row).ok_or(SummaryFailure("cannot preserve pending user attachments"))?;
+    let text: Cow<'_, str> = match files {
+        UserFilePolicy::Placeholders if has_user_files(row) => Cow::Owned(
+            attachment_ref::user_row_text_with_placeholders(row)
+                .ok_or(SummaryFailure("cannot preserve pending user attachments"))?,
+        ),
+        UserFilePolicy::Reject | UserFilePolicy::Placeholders => Cow::Borrowed(
+            plain_user_text(row)
+                .ok_or(SummaryFailure("cannot preserve pending user attachments"))?,
+        ),
+    };
     if text.is_empty() {
         return Ok(remaining);
     }
     const TOO_LONG: &str = "pending user input exceeds the verbatim recent budget";
-    if count_tokens(text) >= remaining {
+    if count_tokens(&text) >= remaining {
         return Err(SummaryFailure(TOO_LONG));
     }
     if !recent.is_empty() {
@@ -2039,7 +2100,7 @@ fn append_user(
     }
     let start = recent.len();
     recent.push_str("[User]: ");
-    recent.push_str(text);
+    recent.push_str(&text);
     remaining
         .checked_sub(count_tokens(&recent[start..]).saturating_add(1))
         .ok_or(SummaryFailure(TOO_LONG))
@@ -2203,6 +2264,173 @@ fn only_stable_text_can_ride_a_cut_or_enter_a_template() {
     }
 }
 
+#[test]
+fn fold_representable_accepts_attachment_rows_while_representable_does_not() {
+    use serde_json::json;
+    let user = json!({
+        "id": "msg_user", "type": "user", "time": {"created": 1},
+        "text": "see photo",
+        "files": [{"name": "shot.png", "mime": "image/png", "data": "QUJDREVGRw==", "source": {"type": "inline"}}]
+    });
+    assert!(fold_representable(&user), "user files fold as placeholders");
+    assert!(
+        !representable(&user),
+        "strict cut still rejects attachments"
+    );
+    for (field, attachment) in [
+        ("skills", json!([{"id": "s", "name": "skill"}])),
+        ("agents", json!([{"name": "agent"}])),
+    ] {
+        let mut row = user.clone();
+        row[field] = attachment;
+        assert!(!fold_representable(&row), "user {field} must stay rejected");
+    }
+    let completed = json!({
+        "id": "msg_tool", "type": "assistant", "time": {"created": 2, "completed": 3},
+        "content": [{
+            "type": "tool", "id": "call_1", "name": "read", "time": {"created": 2},
+            "state": {
+                "status": "completed", "input": {"path": "a/b.png"},
+                "content": [
+                    {"type": "text", "text": "read image"},
+                    {"type": "file", "uri": "data:image/png;base64,QUJDREVGRw==", "mime": "image/png", "name": "a/b.png"}
+                ]
+            }
+        }]
+    });
+    assert!(fold_representable(&completed), "completed tool file folds");
+    assert!(
+        !representable(&completed),
+        "strict tool boundary stays text-only"
+    );
+    for state in [
+        json!({"status": "running", "input": {}}),
+        json!({"status": "streaming", "input": "partial"}),
+        json!({"status": "error", "error": {"message": "boom"}, "content": [{"type": "text", "text": "partial"}]}),
+    ] {
+        let mut row = completed.clone();
+        row["content"][0]["state"] = state.clone();
+        assert!(
+            !fold_representable(&row),
+            "unsettled or error-with-content tool row must stay rejected: {state}"
+        );
+    }
+    let mut error_without_content = completed.clone();
+    error_without_content["content"][0]["state"] =
+        json!({"status": "error", "error": {"message": "boom"}});
+    assert!(
+        fold_representable(&error_without_content),
+        "an error result without content remains foldable"
+    );
+}
+
+#[test]
+fn pending_recent_renders_user_files_with_placeholders() {
+    use serde_json::json;
+    let rows = [(
+        1,
+        json!({
+            "id": "msg_user", "type": "user", "time": {"created": 1},
+            "text": "see photo",
+            "files": [{"name": "shot.png", "mime": "image/png", "data": "QUJDREVGRw==", "source": {"type": "inline"}}]
+        }),
+    )];
+    let recent = pending_recent(&rows, &str::len).expect("user files must ride recent");
+    assert_eq!(
+        recent.text, "[User]: see photo\n[attachment ref=msg_user#files[0] shot.png (image/png)]",
+        "pending user files must render as stable placeholders"
+    );
+    assert!(
+        !recent.text.contains("QUJDREVGRw=="),
+        "payload must not enter recent"
+    );
+}
+
+#[test]
+fn summary_prompts_preserve_attachment_placeholders() {
+    for prompt in [SUMMARY_PROMPT, UPDATE_PROMPT] {
+        assert!(
+            prompt.contains("`[attachment ref=...]` placeholder verbatim"),
+            "summary prompt must tell the model to preserve attachment refs"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_prefix_folds_attachment_rows() {
+    use serde_json::json;
+    let db = Db::open_in_memory().await.expect("in-memory database");
+    let conn = db.acquire().await.expect("connection pool");
+    conn.execute(
+        "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('s','p','s','/test','1',1,1)",
+        (),
+    )
+    .await
+    .expect("insert session row");
+    let rows = [
+        (
+            "u",
+            "user",
+            1,
+            json!({
+                "time": {"created": 1}, "text": "see photo",
+                "files": [{"name": "shot.png", "mime": "image/png", "data": "QUJDREVGRw==", "source": {"type": "inline"}}]
+            }),
+        ),
+        (
+            "a",
+            "assistant",
+            2,
+            json!({
+                "time": {"created": 2, "completed": 3}, "agent": "apex",
+                "model": {"id": "m", "providerID": "p"},
+                "content": [{
+                    "type": "tool", "id": "call_1", "name": "read", "time": {"created": 2},
+                    "state": {
+                        "status": "completed", "input": {"path": "a/b.png"},
+                        "content": [{"type": "file", "uri": "data:image/png;base64,QUJDREVGRw==", "mime": "image/png", "name": "a/b.png"}]
+                    }
+                }]
+            }),
+        ),
+        (
+            "s",
+            "user",
+            3,
+            json!({
+                "time": {"created": 4}, "text": "load skill",
+                "skills": [{"id": "skill", "name": "skill"}]
+            }),
+        ),
+    ];
+    for (id, kind, seq, data) in rows {
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?1, 's', ?2, ?3, ?3, ?3, ?4)",
+            (id, kind, seq, data.to_string()),
+        )
+        .await
+        .expect("insert session_message row");
+    }
+    drop(conn);
+    let (window, prefix) = CheckpointWindow::read_prefix(&db, "s", 0, 3, fold_representable)
+        .await
+        .expect("read prefix")
+        .expect("attachment rows must enter the template prefix");
+    assert_eq!(prefix.len(), 2, "the skills row stops the prefix");
+    assert_eq!(
+        window.range(),
+        (0, 2),
+        "the prefix covers both attachment rows"
+    );
+    assert!(
+        CheckpointWindow::read_prefix(&db, "s", 0, 3, representable)
+            .await
+            .expect("read strict prefix")
+            .is_none(),
+        "the strict prefix predicate still rejects attachments"
+    );
+}
+
 /// Carry every visible row or decline: partial tails are never published.
 fn head_recent(
     covered: i64,
@@ -2235,7 +2463,14 @@ fn head_recent(
         }
         if row["type"] == "user" {
             let before = recent.len();
-            remaining = append_user(&mut recent, row, remaining, count_tokens).ok()?;
+            remaining = append_user(
+                &mut recent,
+                row,
+                remaining,
+                count_tokens,
+                UserFilePolicy::Reject,
+            )
+            .ok()?;
             if index >= start && recent.len() > before {
                 let offset = before + usize::from(before != 0);
                 boundary.get_or_insert(PendingBoundary::Known(offset));
@@ -2916,9 +3151,14 @@ async fn template_fold(
     started_at: std::time::Instant,
     count_tokens: &(impl Fn(&str) -> usize + Send + Sync),
 ) -> Result<Option<FoldDraft>> {
-    let Some((mut window, mut rows)) =
-        CheckpointWindow::read_prefix(&ctx.db, &ctx.session_id, floor, snapshot, representable)
-            .await?
+    let Some((mut window, mut rows)) = CheckpointWindow::read_prefix(
+        &ctx.db,
+        &ctx.session_id,
+        floor,
+        snapshot,
+        fold_representable,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -2930,7 +3170,7 @@ async fn template_fold(
         drop(rows);
         let Some(prefix) =
             CheckpointWindow::read_prefix(&ctx.db, &ctx.session_id, floor, snapshot, |row| {
-                row["id"] != stop && representable(row)
+                row["id"] != stop && fold_representable(row)
             })
             .await?
         else {
