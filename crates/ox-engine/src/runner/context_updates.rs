@@ -8,9 +8,9 @@
 //! through a durable `SessionSynthetic` row. The first delivery and every reset
 //! carry the complete snapshot; later deliveries carry only changed lines.
 //!
-//! A baseline is valid only while the synthetic row that carried it is still
-//! visible in the request window. A compaction checkpoint or an advanced mctx
-//! floor hides that row, so the next request automatically re-delivers the full
+//! A baseline is valid only while its full delivery and subsequent deltas are
+//! visible in the request window. If a checkpoint or an advanced mctx floor
+//! hides any link, the next request automatically re-delivers the full
 //! snapshot. The module owns the snapshot diff, the bounded block rendering, the
 //! baseline store and the one-shot commit; request assembly only appends the
 //! text `commit` returns.
@@ -30,6 +30,9 @@ use super::step::compaction_boundary;
 
 /// Metadata `source` of every synthetic context-update row.
 const SOURCE_CONTEXT_UPDATE: &str = "context_update";
+const DESCRIPTION: &str = "Context update";
+const BLOCK_START: &str = "<context_update>\n";
+const BLOCK_END: &str = "\n</context_update>";
 /// Maximum body bytes one `<context_update>` block aims to carry. A single
 /// line longer than this is kept whole in its own block: updates are split at
 /// line boundaries, never truncated mid-line.
@@ -40,8 +43,12 @@ const BLOCK_BODY_BYTES: usize = 8 * 1024;
 struct Baseline {
     /// The full snapshot the delivered updates add up to.
     snapshot: String,
-    /// Marker carried by the synthetic row(s) of the last commit.
+    /// Marker carried by the synthetic row of the last commit.
     marker: String,
+    /// Number of rows since and including the last full delivery. Legacy
+    /// baselines cannot prove the chain is intact; re-anchor them once.
+    #[serde(default)]
+    required_rows: usize,
 }
 
 /// A planned context update ready to commit and append.
@@ -57,7 +64,7 @@ pub(crate) struct ContextUpdatePlan {
 }
 
 /// Read the current snapshot against the delivered baseline and plan the next
-/// append-only update. A missing baseline, or one whose marker is no longer
+/// append-only update. A missing baseline, or one whose chain is no longer
 /// visible in `rows` (hidden by the mctx floor or a completed compaction), forces
 /// a full snapshot delivery. An unavailable snapshot (`None`, when mctx is
 /// disabled or the pass failed) produces no update and leaves the baseline
@@ -77,10 +84,14 @@ pub(crate) async fn preview(
             None
         }
     };
-    let visible = baseline
-        .as_ref()
-        .is_some_and(|baseline| marker_visible(rows, &baseline.marker));
-    let plan = plan_update(baseline.filter(|_| visible), Some(current))?;
+    let mut markers = visible_markers(rows);
+    let tip = markers.next();
+    let intact = baseline.filter(|base| {
+        base.required_rows > 0
+            && tip == Some(base.marker.as_str())
+            && markers.take(base.required_rows - 1).count() == base.required_rows - 1
+    });
+    let plan = plan_update(intact, current, tip.is_some())?;
     Some(ContextUpdatePlan {
         text: plan.text,
         snapshot: plan.snapshot,
@@ -110,6 +121,9 @@ pub(crate) async fn commit(
     let baseline = Baseline {
         snapshot,
         marker: marker.clone(),
+        required_rows: previous
+            .as_ref()
+            .map_or(1, |base| base.required_rows.saturating_add(1)),
     };
     if let Err(error) = save_baseline(db, session_id, &baseline).await {
         tracing::warn!(session = %session_id, error = %error, "context-update baseline write failed; skipping append");
@@ -125,7 +139,7 @@ pub(crate) async fn commit(
         .publish(SessionEventData::SessionSynthetic {
             session_id: session_id.to_owned(),
             text: text.clone(),
-            description: Some("Context update".to_owned()),
+            description: Some(DESCRIPTION.to_owned()),
             metadata: Some(metadata),
         })
         .await;
@@ -147,16 +161,20 @@ struct PurePlan {
     previous: Option<Baseline>,
 }
 
-/// Pure decision half of [`preview`]: `baseline` is `Some` only when its marker
-/// is still visible, and `current` is `None` when no snapshot is available.
-/// No I/O so the diff and reset rules test without a database.
-fn plan_update(baseline: Option<Baseline>, current: Option<&str>) -> Option<PurePlan> {
-    let current = current?;
+/// An orphaned update remains model-visible. Revoke it before restating the
+/// snapshot, even if the new snapshot contains no lines at all.
+fn plan_update(baseline: Option<Baseline>, current: &str, has_updates: bool) -> Option<PurePlan> {
     let Some(baseline) = baseline else {
-        if current.is_empty() {
-            return None;
+        let mut lines = Vec::new();
+        if has_updates {
+            let reset = if current.is_empty() {
+                "Discard all previous context updates. The current snapshot is empty."
+            } else {
+                "Discard all previous context updates. This is the complete current snapshot:"
+            };
+            lines.push(reset.to_owned());
         }
-        let lines: Vec<String> = current.lines().map(str::to_owned).collect();
+        lines.extend(current.lines().map(str::to_owned));
         let text = render_blocks(&lines);
         return (!text.is_empty()).then_some(PurePlan {
             text,
@@ -284,25 +302,162 @@ fn render_blocks(lines: &[String]) -> String {
 }
 
 fn wrap_block(lines: &[&str]) -> String {
-    format!("<context_update>\n{}\n</context_update>", lines.join("\n"))
+    format!("{BLOCK_START}{}{BLOCK_END}", lines.join("\n"))
 }
 
-/// Whether `marker` rides a visible context-update row. Rows before the latest
-/// completed compaction are outside the request window, and rows before the
-/// caller's floor were never loaded, so a hidden marker returns false and the
-/// next preview resets to a full snapshot.
-fn marker_visible(rows: &[Message], marker: &str) -> bool {
+/// Clients can supply synthetic metadata too. Only treat a row as
+/// regenerable when it matches the delivery shape written by `commit`.
+fn delivery_marker<'a>(
+    source: &str,
+    marker: &'a str,
+    description: &str,
+    text: &str,
+) -> Option<&'a str> {
+    if source != SOURCE_CONTEXT_UPDATE || description != DESCRIPTION {
+        return None;
+    }
+    // ox_schema::id encodes time and counter as 12 lowercase hex digits.
+    let body = marker.strip_prefix("ctx_")?;
+    let (time, suffix) = body.as_bytes().split_at_checked(12)?;
+    let valid_id = body.len() == id::BODY_LENGTH
+        && time.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && suffix.iter().all(u8::is_ascii_alphanumeric);
+    let content = text.strip_prefix(BLOCK_START)?.strip_suffix(BLOCK_END)?;
+    (valid_id && !content.is_empty()).then_some(marker)
+}
+
+pub(super) fn message_marker(message: &Message) -> Option<&str> {
+    let Message::Synthetic {
+        metadata: Some(metadata),
+        description: Some(description),
+        text,
+        ..
+    } = message
+    else {
+        return None;
+    };
+    delivery_marker(
+        metadata.get("source")?.as_str()?,
+        metadata.get("marker")?.as_str()?,
+        description,
+        text,
+    )
+}
+
+pub(super) fn row_marker(row: &Value) -> Option<&str> {
+    if row["type"] != "synthetic" {
+        return None;
+    }
+    let metadata = &row["metadata"];
+    delivery_marker(
+        metadata["source"].as_str()?,
+        metadata["marker"].as_str()?,
+        row["description"].as_str()?,
+        row["text"].as_str()?,
+    )
+}
+
+/// Both the floor and the logical checkpoint trim a prefix. The last marker
+/// must still be the tip, with at least the entire delivery chain behind it.
+fn visible_markers(rows: &[Message]) -> impl Iterator<Item = &str> {
     let start = compaction_boundary(rows.iter());
-    rows.iter().skip(start).any(|message| match message {
-        Message::Synthetic {
-            metadata: Some(metadata),
-            ..
-        } => {
-            metadata.get("source").and_then(Value::as_str) == Some(SOURCE_CONTEXT_UPDATE)
-                && metadata.get("marker").and_then(Value::as_str) == Some(marker)
+    rows.iter().skip(start).rev().filter_map(message_marker)
+}
+
+#[test]
+fn client_metadata_cannot_extend_the_delivery_chain_by_source_alone() -> Result<()> {
+    let marker = id::id("ctx");
+    let block = "<context_update>\nclient\n</context_update>";
+    for (candidate, description, text) in [
+        ("ctx_short", "Context update", block),
+        ("ctx_zzzzzzzzzzzzabcdefghijklmn", "Context update", block),
+        (&marker, "Client", block),
+        (&marker, "Context update", "client"),
+    ] {
+        let row = serde_json::json!({
+            "type":"synthetic", "id":"client", "time":{"created":1}, "text":text,
+            "description":description, "metadata":{"source":"context_update", "marker":candidate}
+        });
+        assert_eq!(row_marker(&row), None, "{candidate}");
+        let message = serde_json::from_value(row)?;
+        assert_eq!(visible_markers(&[message]).next(), None, "{candidate}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn folded_base_resends_context_once_per_cut() -> Result<()> {
+    let db = Db::open_in_memory().await?;
+    let bus = EventBus::new(db.clone());
+    db.acquire().await?.execute(
+        "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+         VALUES ('s','p','s','/test','1',1,1)",
+        (),
+    ).await?;
+    assert!(
+        preview(&db, "s", Some(""), &[]).await.is_none(),
+        "nothing to revoke on a fresh session"
+    );
+    let mut floor = -1;
+    for (snapshot, full) in [
+        ("A", true),
+        ("A\nB", false),
+        ("A\nB", true),
+        ("A\nB\nC", false),
+        ("", true),
+        ("D", false),
+        ("E", true),
+    ] {
+        let rows = super::step::load_history_after(&db, "s", floor).await?;
+        if full && floor >= 0 {
+            assert_eq!(
+                rows.len(),
+                1,
+                "only the latest delta should survive the cut"
+            );
         }
-        _ => false,
-    })
+        assert!(
+            preview(&db, "s", None, &rows).await.is_none(),
+            "an unavailable pass must not clear the snapshot"
+        );
+        let plan = preview(&db, "s", Some(snapshot), &rows)
+            .await
+            .expect("deliver even when only the base was folded");
+        assert_eq!(plan.full, full, "snapshot {snapshot}");
+        if full && floor >= 0 {
+            assert!(
+                plan.text.contains("Discard all previous context updates"),
+                "orphan not revoked: {}",
+                plan.text
+            );
+            let body = if snapshot.is_empty() {
+                "snapshot is empty."
+            } else {
+                snapshot
+            };
+            assert!(
+                plan.text.ends_with(&format!("{body}\n</context_update>")),
+                "incomplete replacement: {}",
+                plan.text
+            );
+        } else if full {
+            assert_eq!(
+                plan.text,
+                format!("<context_update>\n{snapshot}\n</context_update>")
+            );
+        }
+        commit(&bus, &db, "s", plan).await.expect("publish update");
+        let rows = super::step::load_history_after(&db, "s", floor).await?;
+        assert!(
+            preview(&db, "s", Some(snapshot), &rows).await.is_none(),
+            "an intact chain must not be resent"
+        );
+        if !full {
+            // Hide the full delivery but keep the delta appended during the fold.
+            floor += i64::try_from(rows.len() - 1)?;
+        }
+    }
+    Ok(())
 }
 
 fn baseline_key(session_id: &str) -> String {

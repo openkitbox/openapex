@@ -49,6 +49,50 @@ pub(crate) fn reported_input(
     Some(input.saturating_add(read).saturating_add(write))
 }
 
+/// Read the same boundary for history replay, pressure and the frozen head.
+/// Physical order identifies the newest checkpoint; only `covered` determines
+/// which messages and reports it replaces. Keep the row for callers rendering
+/// that same snapshot, not a second copy of its summary.
+pub(crate) struct Checkpoint {
+    pub id: String,
+    pub physical: i64,
+    pub covered: i64,
+    pub row: Value,
+}
+
+pub(crate) async fn latest_checkpoint(
+    conn: &ox_db::turso::Connection,
+    session: &str,
+) -> anyhow::Result<Option<Checkpoint>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, seq, data FROM session_message WHERE session_id = ?1 AND type = 'compaction'
+         AND json_extract(data, '$.status') = 'completed' ORDER BY seq DESC, id DESC LIMIT 1"
+    ).await?;
+    let Some(item) = ox_db::optional(&mut stmt, [session]).await? else {
+        return Ok(None);
+    };
+    let physical = item.get(1)?;
+    let row: Value = serde_json::from_str(&item.get::<String>(2)?)?;
+    let covered = ox_core::checkpoint_window::covered_through(physical, &row)?;
+    if covered < physical {
+        let mut target = conn.prepare(
+            "SELECT 1 FROM session_message WHERE session_id = ?1 AND seq = ?2 AND type != 'compaction'"
+        ).await?;
+        anyhow::ensure!(
+            ox_db::optional(&mut target, (session, covered))
+                .await?
+                .is_some(),
+            "checkpoint coverage does not name a message"
+        );
+    }
+    Ok(Some(Checkpoint {
+        id: item.get(0)?,
+        physical,
+        covered,
+        row,
+    }))
+}
+
 /// `step.ended` moves an assistant past a checkpoint even when its input
 /// predates that checkpoint. Keep only the latest admitted request's origin,
 /// never its usage or prompt. The same prepared retry keeps the same id;
@@ -76,21 +120,46 @@ impl InputOrigin<'_> {
         Ok(())
     }
 
-    pub async fn accepts(&self, db: &ox_db::Db, session: &str) -> anyhow::Result<bool> {
-        let conn = db.acquire().await?;
+    /// Only a missing record permits the compatibility path for legacy usage.
+    /// Replay uses the history reader's connection and requires a positive match.
+    pub(crate) async fn recorded_match(
+        &self,
+        conn: &ox_db::turso::Connection,
+        session: &str,
+    ) -> anyhow::Result<Option<bool>> {
         let mut stmt = conn.prepare("SELECT value FROM kv WHERE key = ?1").await?;
         let Some(row) = ox_db::optional(&mut stmt, [format!("fold-input:{session}")]).await? else {
-            // Pre-origin histories retain the existing ordinal boundary.
-            return Ok(true);
+            return Ok(None);
         };
         let data: String = row.get(0)?;
         match serde_json::from_str::<InputOrigin<'_>>(&data) {
-            Ok(previous) => Ok(previous == *self),
+            Ok(previous) => Ok(Some(previous == *self)),
             Err(error) => {
-                tracing::warn!(session, %error, "invalid fold input origin; ignoring usage report");
-                Ok(false)
+                tracing::warn!(session, %error, "invalid fold input origin");
+                Ok(Some(false))
             }
         }
+    }
+
+    pub async fn accepts(&self, db: &ox_db::Db, session: &str) -> anyhow::Result<bool> {
+        let conn = db.acquire().await?;
+        if let Some(matches) = self.recorded_match(&conn, session).await? {
+            return Ok(matches);
+        }
+        // Fork/import copy messages, not origins. StepEnded can move an old
+        // request past publication, even if the floor now hides the prefix.
+        // Only unmarked histories retain the physical-order fallback.
+        let Some(latest) = latest_checkpoint(&conn, session).await? else {
+            return Ok(true);
+        };
+        if latest.covered < latest.physical {
+            return Ok(false);
+        }
+        let mut stmt = conn
+            .prepare("SELECT 1 FROM session_message WHERE session_id = ?1 AND id = ?2 AND seq > ?3")
+            .await?;
+        let params = (session, self.assistant, latest.physical);
+        Ok(ox_db::optional(&mut stmt, params).await?.is_some())
     }
 }
 
@@ -125,8 +194,11 @@ pub(super) async fn live_report_after(
         tokens: Option<Value>,
         model: Option<ox_schema::support::ModelRef>,
     }
-    let checkpoint = checkpoint.filter(|(seq, _)| *seq > floor);
-    let after = coverage.max(checkpoint.map_or(floor, |(seq, _)| seq));
+    // Identity follows the served checkpoint, even if pending compartments
+    // already cover it. Only its logical boundary excludes raw tail reports;
+    // InputOrigin below rejects a report measured against the previous prefix.
+    let checkpoint = checkpoint.filter(|(covered, _)| *covered > floor);
+    let after = coverage.max(checkpoint.map_or(floor, |(covered, _)| covered));
     let candidate = {
         let conn = db.acquire().await?;
         let mut rows = conn.query("SELECT id, data FROM session_message WHERE session_id = ?1 AND type = 'assistant' AND seq > ?2 ORDER BY seq DESC", (session,after)).await?;

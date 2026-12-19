@@ -592,17 +592,12 @@ async fn latest_completed_compaction(
     session_id: &str,
 ) -> Result<Option<CompactionIdentity>> {
     let conn = db.acquire().await?;
-    let mut stmt = conn.prepare(
-        "SELECT id, seq FROM session_message WHERE session_id = ?1 AND type = 'compaction' AND json_extract(data, '$.status') = 'completed' ORDER BY seq DESC, id DESC LIMIT 1"
-    ).await?;
-    let row = optional(&mut stmt, [session_id]).await?;
-    row.map(|row| {
-        Ok(CompactionIdentity {
-            id: row.get(0)?,
-            seq: row.get(1)?,
-        })
-    })
-    .transpose()
+    Ok(super::budget::latest_checkpoint(&conn, session_id)
+        .await?
+        .map(|checkpoint| CompactionIdentity {
+            id: checkpoint.id,
+            seq: checkpoint.covered,
+        }))
 }
 
 /// The head halves as planned for one pass.

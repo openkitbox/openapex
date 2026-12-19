@@ -533,9 +533,9 @@ pub(in crate::runner) fn mctx_historian(
     }
 }
 
-/// The two inputs are mutually exclusive. A known window only archives
-/// backlog strictly before the *previous* checkpoint, never the range just
-/// summarized. A missing window retains the original live-tail policy.
+/// The two inputs are mutually exclusive. The backlog's exclusive fence is
+/// just past the *previous* logical coverage, never its retained tail. The
+/// missing-window path still scans physical history for archive continuity.
 pub(super) enum Archive {
     Live(PrefixContext),
     Backlog { before: i64, pressure: i64 },
@@ -638,24 +638,103 @@ pub(super) async fn archive(
     }
 }
 
-/// Provider measurement for one projected assistant row.
-pub(super) fn prompt_tokens(row: &serde_json::Value) -> Option<i64> {
-    if row.get("type")?.as_str()? != "assistant" {
-        return None;
+/// The live archive must retain physical ordinals for continuity checks.
+/// A marked checkpoint is redundant with its raw rows: keep its ordinal as
+/// noise, never use it to advance the fence over the retained tail.
+fn physical_tail(rows: &mut [(i64, serde_json::Value)], last: i64) -> Result<i64> {
+    let mut fence = last;
+    let mut stable_end = last;
+    for (physical, row) in rows {
+        if !ox_core::checkpoint_window::settled(row) || !super::compaction::representable(row) {
+            stable_end = stable_end.min(*physical);
+        }
+        if row["type"] == "compaction" && row["status"] == "completed" {
+            let covered = ox_core::checkpoint_window::covered_through(*physical, row)?;
+            if covered < *physical {
+                mute_checkpoint(row);
+                fence = covered + 1;
+            } else {
+                fence = last;
+            }
+        }
     }
-    crate::mctx::budget::reported_tokens(row.get("tokens")?)
+    Ok(fence.min(stable_end))
 }
 
-/// A completed checkpoint replaces the earlier history even when the
-/// materialized head floor has not caught up to its ordinal yet.
-pub(super) fn latest_prompt_tokens(rows: &[(i64, serde_json::Value)]) -> Option<i64> {
-    rows.iter()
+/// Use the logical boundary for reports, never the physical archive fence.
+/// The raw rows are already in memory; borrow their identities for the same
+/// origin check used by the live request.
+async fn live_usage(
+    db: &Db,
+    session: &str,
+    floor: i64,
+    rows: &[(i64, serde_json::Value)],
+) -> Result<Option<i64>> {
+    let mut after = floor;
+    let mut checkpoint = None;
+    if let Some((physical, row)) = rows
+        .iter()
         .rev()
-        .take_while(|(_, row)| {
-            row.get("type").and_then(|kind| kind.as_str()) != Some("compaction")
-                || row.get("status").and_then(|status| status.as_str()) != Some("completed")
-        })
-        .find_map(|(_, row)| prompt_tokens(row))
+        .find(|(_, row)| row["type"] == "compaction" && row["status"] == "completed")
+    {
+        let covered = ox_core::checkpoint_window::covered_through(*physical, row)?;
+        if covered > floor {
+            after = covered;
+            checkpoint = row["id"].as_str();
+        }
+    }
+    let mut tail = rows.iter().rev().take_while(|(seq, _)| *seq > after);
+    let Some((assistant, tokens)) = tail.find_map(|(_, row)| {
+        if row["type"] != "assistant" {
+            return None;
+        }
+        Some((
+            row["id"].as_str()?,
+            crate::mctx::budget::reported_tokens(&row["tokens"])?,
+        ))
+    }) else {
+        return Ok(None);
+    };
+    let origin = crate::mctx::budget::InputOrigin {
+        assistant,
+        floor,
+        checkpoint,
+    };
+    Ok(origin.accepts(db, session).await?.then_some(tokens))
+}
+
+#[test]
+fn archive_never_jumps_over_a_retained_turn() -> Result<()> {
+    use serde_json::json;
+    let mut rows = [
+        (3, json!({"type":"user", "text":"covered"})),
+        (5, json!({"type":"user", "text":"retained"})),
+        (
+            7,
+            json!({"type":"compaction", "status":"completed", "reason":"idle",
+            "summary":"summary", "recent":"old", "providerState":{"ox.fold.covered-through.v1":3}}),
+        ),
+        (9, json!({"type":"user", "text":"new"})),
+    ];
+    assert_eq!(
+        physical_tail(&mut rows, 9)?,
+        4,
+        "only through the previous logical boundary"
+    );
+    assert_eq!(rows[2].0, 7);
+    assert_eq!(rows[2].1["summary"], "");
+    rows[0].1 = json!({"type":"shell", "status":"running"});
+    assert_eq!(
+        physical_tail(&mut rows, 9)?,
+        3,
+        "an unsafe row stops even an older archive"
+    );
+    Ok(())
+}
+
+fn mute_checkpoint(row: &mut serde_json::Value) {
+    row["summary"] = serde_json::Value::String(String::new());
+    row["recent"] = serde_json::Value::String(String::new());
 }
 
 /// The tail's total `session_message.data` size in bytes, above `floor`.
@@ -698,9 +777,13 @@ async fn archive_rows(
         let kind: String = row.get(2)?;
         let mut message: serde_json::Value = serde_json::from_str(&row.get::<String>(3)?)?;
         Message::merge_row_columns(&row.get::<String>(1)?, &kind, &mut message);
+        if !ox_core::checkpoint_window::settled(&message)
+            || !super::compaction::representable(&message)
+        {
+            break;
+        }
         if kind == "compaction" && message["status"] == "completed" {
-            message["summary"] = serde_json::Value::String(String::new());
-            message["recent"] = serde_json::Value::String(String::new());
+            mute_checkpoint(&mut message);
         }
         archive.push((row.get(0)?, message));
     }
@@ -863,9 +946,20 @@ fn prefix_region(
 ) -> (Vec<Message>, bool) {
     let start = region_start(&rows, floor);
     let end = *chunk.covered.end();
+    // A marked checkpoint at the first ordinal is a summary, not the raw
+    // row that the physical chunk actually covers. It can prefix a later
+    // chunk, but cannot stand in for that first archived message.
+    let substituted = match rows.first() {
+        Some((ordinal, Message::Compaction(item))) if *ordinal == chunk.start_ordinal => {
+            matches!(&item.compaction, ox_schema::message::Compaction::Completed(done)
+                if done.provider_state.as_ref().is_some_and(|state|
+                    state.contains_key(ox_core::checkpoint_window::COVERED_THROUGH)))
+        }
+        _ => false,
+    };
     (
         region_rows(rows, start, end),
-        start > *chunk.covered.start(),
+        substituted || start > *chunk.covered.start(),
     )
 }
 
@@ -930,27 +1024,25 @@ impl Firing<'_> {
         if historian::has_running_run(db, session_id).await? {
             return Ok(None);
         }
-        let (rows, usage) = if let Some((before, pressure)) = backlog {
-            // The prior checkpoint is the exclusive fence for the chunker.
+        let (rows, usage, eligible_end) = if let Some((before, pressure)) = backlog {
             // Never consult reports from the archived portion of the transcript.
             let rows = archive_rows(db, session_id, event_floor, before).await?;
-            (rows, Some(pressure))
+            (rows, Some(pressure), before)
         } else {
             let bytes = tail_bytes(db, session_id, event_floor).await?;
             if (bytes as f64) / 4.0 * ratio < f64::from(budget.trigger) {
                 return Ok(None);
             }
-            let rows = rows_after_with_seq(db, session_id, event_floor).await?;
-            let usage = latest_prompt_tokens(&rows);
-            (rows, usage)
+            let mut rows = rows_after_with_seq(db, session_id, event_floor).await?;
+            let Some((last, _)) = rows.last() else {
+                return Ok(None);
+            };
+            let last = *last;
+            let end = physical_tail(&mut rows, last)?;
+            let usage = live_usage(db, session_id, event_floor, &rows).await?;
+            (rows, usage, end)
         };
         let usage_pct = usage.and_then(|tokens| budget.usage_percentage(tokens));
-        // For live history exclude the turn in flight. The bounded archive
-        // already excludes its fence, so its last raw row is eligible.
-        let Some((last_ordinal, _)) = rows.last() else {
-            return Ok(None);
-        };
-        let eligible_end = backlog.map_or(*last_ordinal, |(before, _)| before);
         let count = tokens::counter_fn(ratio);
         let target = budget.target;
         // The provider's usage number is stale until the next completion, so

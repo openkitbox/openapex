@@ -15,6 +15,7 @@ use ox_llm::responses::replay::{ResponsesOrigin, ResponsesReplayState};
 use ox_schema::event::SessionEventData;
 use ox_schema::message::Message;
 
+use super::super::compression::{self, Pressure};
 use super::super::context_updates;
 use super::super::drain::DrainCtx;
 use super::super::instructions;
@@ -50,52 +51,129 @@ pub(super) struct PreparedRequest {
     pub request: ChatRequest,
     pub layout: WireLayout,
     layers: Layers,
-    origin: Option<RequestBoundary>,
+    pub origin: RequestBoundary,
+    recorded: bool,
+    foldable: bool,
+    /// A background checkpoint may replace the prefix during backoff.
+    pub refresh_on_retry: bool,
 }
 
 /// The history can move while opening a stream. Keep the served boundary,
 /// not the rows or a fresh lookup at settlement time.
-struct RequestBoundary {
+pub(super) struct RequestBoundary {
     floor: i64,
     checkpoint: Option<String>,
+    reported: Option<i64>,
+}
+
+impl RequestBoundary {
+    /// A no-output attempt records its own origin before consuming the stream.
+    /// Keep the validated reading through retries, but never across a new head.
+    fn prior_input(&self, floor: i64, checkpoint: Option<&str>) -> Option<i64> {
+        self.reported
+            .filter(|_| self.floor == floor && self.checkpoint.as_deref() == checkpoint)
+    }
 }
 
 impl PreparedRequest {
     /// Record once, after opening the stream but before consuming any usage.
     /// A transparent retry uses the same assistant and history boundary.
     pub(super) async fn record_origin(&mut self, ctx: &DrainCtx, assistant: &str) -> Result<()> {
-        if let Some(origin) = self.origin.take() {
+        if !self.recorded {
             crate::mctx::budget::InputOrigin {
                 assistant,
-                floor: origin.floor,
-                checkpoint: origin.checkpoint.as_deref(),
+                floor: self.origin.floor,
+                checkpoint: self.origin.checkpoint.as_deref(),
             }
             .record(&ctx.db, &ctx.session_id)
             .await?;
+            self.recorded = true;
         }
         Ok(())
     }
 
-    /// Backoff can change the limits, and a continuation can grow the body.
-    /// The previous output cap was derived, not requested by the caller.
-    pub(super) fn readmit(mut self, ctx: &DrainCtx, params: &StepParams<'_>) -> Result<Self> {
+    pub(super) fn readmit(
+        self,
+        ctx: &DrainCtx,
+        params: &StepParams<'_>,
+        schedule: &mut bool,
+        prior: &mut Option<RequestBoundary>,
+    ) -> Result<Option<Self>> {
+        let budget = ctx.budget_for(params.model, self.layers.system_static);
+        self.admit(ctx, params, budget, schedule, prior)
+    }
+
+    /// Initial and retry admissions share the same fold trigger. Backoff can
+    /// change limits, and a continuation can grow an otherwise identical body.
+    fn admit(
+        mut self,
+        ctx: &DrainCtx,
+        params: &StepParams<'_>,
+        budget: crate::mctx::budget::Budget,
+        schedule: &mut bool,
+        prior: &mut Option<RequestBoundary>,
+    ) -> Result<Option<Self>> {
         self.request.max_tokens = None;
-        request_budget::apply(
+        let bill = request_budget::apply(
             ctx,
             &mut self.request,
             &params.model.provider_id,
             self.layers,
         )?;
-        Ok(self)
+        let pressure = compression::before_send(
+            &budget,
+            self.origin.reported,
+            bill.estimated_input,
+            self.foldable,
+        );
+        match admitted_pressure(pressure, schedule) {
+            Pressure::Pause => {
+                *prior = Some(self.origin);
+                return Ok(None);
+            }
+            Pressure::Background(input) => {
+                self.refresh_on_retry = true;
+                super::super::compaction::spawn_admitted_fold(
+                    ctx,
+                    params.model,
+                    self.origin.floor,
+                    self.origin.checkpoint.as_deref(),
+                    input,
+                );
+            }
+            Pressure::Send => {}
+        }
+        Ok(Some(self))
     }
 }
 
-/// A fresh assistant (including a published continuation) reads history,
-/// carries its origin and schedules work once, never on a transparent retry.
+/// Sending below threshold leaves a retry free to cross it for the first
+/// time. Neither a retry nor a pressure rebuild can start a second fold.
+#[must_use]
+fn admitted_pressure(pressure: Pressure, schedule: &mut bool) -> Pressure {
+    match pressure {
+        Pressure::Background(_) if !*schedule => Pressure::Send,
+        Pressure::Send => Pressure::Send,
+        action => {
+            *schedule = false;
+            action
+        }
+    }
+}
+
+/// A pause returns no body: all rows, prefix bytes and the prepared request
+/// must be released before waiting on a checkpoint. A retry's in-memory
+/// continuation is part of the new measurement, not the stored transcript.
 pub(super) async fn build_request(
     ctx: &DrainCtx,
     params: &StepParams<'_>,
-) -> Result<PreparedRequest> {
+    continuation: Option<&str>,
+    schedule: &mut bool,
+    retry: &mut Option<RequestBoundary>,
+) -> Result<Option<PreparedRequest>> {
+    let in_flight = ctx
+        .fold_in_flight
+        .load(std::sync::atomic::Ordering::Acquire);
     // The magic-context head replaces everything it covers: the pass mints
     // the frozen bytes and reports the ordinal floor, so the transcript
     // starts after the covered range.
@@ -292,7 +370,9 @@ pub(super) async fn build_request(
         };
         Some((assistant, assistant_tokens(row)?))
     });
-    let reported = if let Some((assistant, input)) = previous
+    let reported = if let Some(prior) = retry.as_ref() {
+        prior.prior_input(floor, checkpoint)
+    } else if let Some((assistant, input)) = previous
         && assistant.model == *params.model
     {
         let prior = crate::mctx::budget::InputOrigin {
@@ -307,20 +387,27 @@ pub(super) async fn build_request(
     } else {
         None
     };
+    if let Some(text) = continuation {
+        request.messages.push(ChatMessage::user(text));
+    }
     // Admit once after the last await, before letting background work claim a slot.
-    let bill = request_budget::apply(ctx, &mut request, &params.model.provider_id, layers)?;
     let budget = ctx.budget_for(params.model, system_static.len());
-    if let Some(pressure) =
-        super::super::compression::fold_pressure(&budget, reported, bill.estimated_input)
-    {
-        super::super::compaction::spawn_admitted_fold(
-            ctx,
-            params.model,
+    let prepared = PreparedRequest {
+        request,
+        layout,
+        layers,
+        recorded: false,
+        foldable: has_foldable_history(live),
+        refresh_on_retry: in_flight,
+        origin: RequestBoundary {
             floor,
-            checkpoint,
-            pressure,
-        );
-    } else if budget.window().is_none() && ctx.config.magic_context.enabled {
+            checkpoint: checkpoint.map(str::to_owned),
+            reported,
+        },
+    }
+    .admit(ctx, params, budget, schedule, retry)?;
+    if *schedule && retry.is_none() && budget.window().is_none() && ctx.config.magic_context.enabled
+    {
         super::super::historian_trigger::mctx_historian(
             ctx,
             budget,
@@ -337,15 +424,194 @@ pub(super) async fn build_request(
             },
         );
     }
-    Ok(PreparedRequest {
-        request,
-        layout,
-        layers,
-        origin: Some(RequestBoundary {
-            floor,
-            checkpoint: checkpoint.map(str::to_owned),
-        }),
-    })
+    Ok(prepared)
+}
+
+/// Pending user text has to survive verbatim. A checkpoint alone, a retry's
+/// empty assistant row and request decorations aren't new work for a fold.
+/// The checkpoint writer has the final say on the safe prefix and its size.
+fn has_foldable_history(live: &[Message]) -> bool {
+    // Synthetic inputs are user turns on the wire. A trailing batch has not
+    // been consumed; decorating it doesn't turn it into compressible history.
+    let consumed = live.iter().rposition(|row| match row {
+        Message::Idle { .. } => true,
+        Message::Assistant(reply) => reply.time.completed.is_some() && !reply.content.is_empty(),
+        _ => false,
+    });
+    for (index, row) in live.iter().enumerate() {
+        match row {
+            Message::Synthetic { .. } if consumed.is_none_or(|end| index > end) => continue,
+            Message::User { prompt, .. }
+                if !prompt.files.as_deref().unwrap_or_default().is_empty()
+                    || !prompt.skills.as_deref().unwrap_or_default().is_empty()
+                    || !prompt.agents.as_deref().unwrap_or_default().is_empty() =>
+            {
+                return false;
+            }
+            Message::Assistant(assistant) => {
+                if assistant.time.completed.is_none()
+                    || !assistant.content.iter().all(foldable_part)
+                {
+                    return false;
+                }
+                if !assistant.content.is_empty() {
+                    return true;
+                }
+            }
+            Message::Synthetic { text, metadata, .. } | Message::System { text, metadata, .. }
+                if !text.is_empty() =>
+            {
+                let decoration = context_updates::message_marker(row).is_some()
+                    || metadata.as_ref().is_some_and(|meta| {
+                        meta.get("source").and_then(serde_json::Value::as_str) == Some("recall")
+                            || meta.contains_key("instructions")
+                            || meta
+                                .get("notice")
+                                .is_some_and(|notice| notice == "instructions")
+                    });
+                if !decoration {
+                    return true;
+                }
+            }
+            Message::Skill { text, .. } if !text.is_empty() => {
+                return true;
+            }
+            Message::Shell {
+                status: ox_schema::support::ShellStatus::Running,
+                ..
+            } => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Mirror compaction's text-only tool boundary on typed rows without
+/// serializing the transcript or copying result payloads.
+fn foldable_part(part: &ox_schema::message::AssistantContent) -> bool {
+    use ox_schema::message::{AssistantContent, ToolState};
+    use ox_schema::support::Content;
+    let AssistantContent::Tool { state, .. } = part else {
+        return true;
+    };
+    match state.as_ref() {
+        ToolState::Completed { content, .. } => content
+            .iter()
+            .all(|item| matches!(item, Content::Text { .. })),
+        ToolState::Error { content, .. } => content.is_none(),
+        ToolState::Streaming { .. } | ToolState::Running { .. } => false,
+    }
+}
+
+#[test]
+fn retry_can_cross_the_background_threshold_once() {
+    use ox_context::budget::{Budget, BudgetConfig};
+    let original = Budget::derive(BudgetConfig::default(), Some(100), None);
+    let smaller = Budget::derive(BudgetConfig::default(), Some(98), None);
+    for (budget, estimate) in [(&original, 80), (&smaller, 79)] {
+        let mut schedule = true;
+        let first = compression::before_send(&original, None, 79, true);
+        assert_eq!(admitted_pressure(first, &mut schedule), Pressure::Send);
+        let retry = || compression::before_send(budget, None, estimate, true);
+        assert_eq!(
+            admitted_pressure(retry(), &mut schedule),
+            Pressure::Background(estimate as i64)
+        );
+        assert_eq!(admitted_pressure(retry(), &mut schedule), Pressure::Send);
+        assert_eq!(
+            admitted_pressure(Pressure::Pause, &mut schedule),
+            Pressure::Pause
+        );
+    }
+}
+
+#[test]
+fn an_attachment_ends_the_prefix_even_when_its_reply_is_complete() {
+    use serde_json::json;
+    let mut rows: [Message; 2] = serde_json::from_value(json!([
+        {"type":"user", "id":"u", "time":{"created":1}, "text":"see file",
+         "files":[{"mime":"image/png", "data":"YQ==", "source":{"type":"inline"}}]},
+        {"type":"assistant", "id":"a", "time":{"created":2,"completed":3}, "agent":"apex",
+         "model":{"id":"m","providerID":"p"}, "content":[{"type":"text","text":"done"}]}
+    ]))
+    .unwrap();
+    assert!(
+        !has_foldable_history(&rows),
+        "reply follows an unrepresentable row"
+    );
+    rows.reverse();
+    assert!(
+        has_foldable_history(&rows),
+        "the stable prefix precedes the file"
+    );
+}
+
+#[test]
+fn retries_only_keep_the_last_report_on_the_same_prefix() {
+    let origin = RequestBoundary {
+        floor: 5,
+        checkpoint: Some("old".into()),
+        reported: Some(90),
+    };
+    assert_eq!(origin.prior_input(5, Some("old")), Some(90));
+    assert_eq!(origin.prior_input(6, Some("old")), None);
+    assert_eq!(origin.prior_input(5, Some("new")), None);
+    assert_eq!(origin.prior_input(5, None), None);
+}
+
+#[test]
+fn pending_prompt_and_request_decorations_are_not_history() {
+    let prompt: Message = serde_json::from_value(serde_json::json!({
+        "type":"user", "id":"user", "time":{"created":1}, "text":"pending"
+    }))
+    .unwrap();
+    let mut rows = vec![prompt];
+    assert!(!has_foldable_history(&rows));
+    rows.push(
+        serde_json::from_value(serde_json::json!({
+            "type":"synthetic", "id":"ctx", "time":{"created":2}, "text":"updates",
+            "metadata":{"source":"context_update"}
+        }))
+        .unwrap(),
+    );
+    assert!(!has_foldable_history(&rows));
+    rows.push(
+        serde_json::from_value(serde_json::json!({
+            "type":"system", "id":"instructions", "time":{"created":3}, "text":"updated",
+            "metadata":{"notice":"instructions", "instructions":{"AGENTS.md":"changed"}}
+        }))
+        .unwrap(),
+    );
+    assert!(
+        !has_foldable_history(&rows),
+        "instruction deltas are decorations too"
+    );
+    rows.insert(
+        0,
+        serde_json::from_value(serde_json::json!({
+            "type":"synthetic", "id":"previous", "time":{"created":0}, "text":"previous context"
+        }))
+        .unwrap(),
+    );
+    assert!(
+        !has_foldable_history(&rows[..1]),
+        "a synthetic prompt alone cannot shrink"
+    );
+    assert!(
+        !has_foldable_history(&rows),
+        "a later steer hasn't consumed the synthetic input"
+    );
+    rows.remove(0);
+    rows.push(
+        serde_json::from_value(serde_json::json!({
+            "type":"idle", "id":"end", "time":{"created":4}, "outcome":"succeeded"
+        }))
+        .unwrap(),
+    );
+    assert!(
+        has_foldable_history(&rows),
+        "the client input is now history"
+    );
 }
 
 /// Replay state is attached only when the current route still points at the

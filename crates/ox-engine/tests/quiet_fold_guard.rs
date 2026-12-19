@@ -1,13 +1,9 @@
 //! The quiet-checkpoint publish guard, driven through the real publish path.
 //!
-//! `publish_quiet_checkpoint` refuses to record a background fold when the rows
-//! it stands in for were rewritten underneath it, or when any row landed past
-//! them, and accepts it when the session merely moved on inside the window the
-//! fold read. These tests publish through [`EventBus`] against a seeded
-//! `session_message` table, so the guard, the projector and the commit are the
-//! production ones.
+//! Strict windows reject any unseen tail. Stable prefixes let that tail grow,
+//! but neither can publish after their inputs change.
 
-use ox_core::checkpoint_window::CheckpointWindow;
+use ox_core::checkpoint_window::{self, CheckpointWindow};
 use ox_core::event_bus::EventBus;
 use ox_db::Db;
 use ox_schema::event::SessionEventData;
@@ -143,6 +139,235 @@ async fn event_watermark(db: &Db) -> Option<i64> {
         .await
         .expect("query event_sequence")
         .map(|row| row.get::<i64>(0).expect("event_sequence.seq column"))
+}
+
+fn marked_fold(seq: i64) -> SessionEventData {
+    let mut event = quiet_fold();
+    if let SessionEventData::CompactionEnded { provider_state, .. } = &mut event {
+        *provider_state = Some([("ox.fold.covered-through.v1".into(), seq.into())].into());
+    }
+    event
+}
+
+async fn assert_refused(db: &Db, event: SessionEventData, window: &CheckpointWindow) {
+    let bus = EventBus::new(db.clone());
+    let watermark = event_watermark(db).await;
+    let count = count_rows(db, "compaction", None).await;
+    let events = bus
+        .event_log(SESSION, -1, 100)
+        .await
+        .expect("before refusal")
+        .len();
+    assert!(
+        !bus.publish_quiet_checkpoint(event, window)
+            .await
+            .expect("publish quiet checkpoint"),
+        "unsafe checkpoint accepted"
+    );
+    assert_eq!(event_watermark(db).await, watermark);
+    assert_eq!(
+        bus.event_log(SESSION, -1, 100)
+            .await
+            .expect("after refusal")
+            .len(),
+        events
+    );
+    assert_eq!(count_rows(db, "compaction", None).await, count);
+}
+
+#[tokio::test]
+async fn a_marker_cannot_turn_a_strict_window_into_a_prefix() {
+    let db = seeded_session().await;
+    let (window, _) = CheckpointWindow::read_to_end(&db, SESSION, 0)
+        .await
+        .unwrap();
+    assert_refused(&db, marked_fold(LAST_ROW), &window).await;
+    let bus = EventBus::new(db.clone());
+    assert!(bus.publish_quiet(marked_fold(LAST_ROW)).await.is_err());
+    assert!(
+        bus.publish_fork_with_notice(marked_fold(5), marked_fold(6))
+            .await
+            .is_err()
+    );
+    assert_eq!(event_watermark(&db).await, Some(EVENT_WATERMARK));
+}
+
+#[test]
+fn only_valid_idle_markers_move_the_checkpoint_boundary() {
+    let mut row = serde_json::json!({"status":"completed","reason":"idle"});
+    assert_eq!(checkpoint_window::covered_through(21, &row).unwrap(), 21);
+    let mut state = ox_schema::message::ProviderState::new();
+    checkpoint_window::set_covered_through(&mut state, 7).unwrap();
+    row["providerState"] = state.into_iter().collect();
+    assert_eq!(row["providerState"]["ox.fold.covered-through.v1"], 7);
+    assert_eq!(checkpoint_window::covered_through(21, &row).unwrap(), 7);
+    assert!(checkpoint_window::covered_through(7, &row).is_err());
+    row["reason"] = "manual".into();
+    assert!(checkpoint_window::covered_through(21, &row).is_err());
+    row["reason"] = "idle".into();
+    for bad in [serde_json::Value::Null, (-1).into(), "7".into(), 22.into()] {
+        row["providerState"][checkpoint_window::COVERED_THROUGH] = bad;
+        assert!(checkpoint_window::covered_through(21, &row).is_err());
+    }
+}
+
+#[tokio::test]
+async fn prefix_survives_append_and_next_fold_starts_at_logical_coverage() {
+    let db = seeded_session().await;
+    let bus = EventBus::new(db.clone());
+    let (first, _) = CheckpointWindow::read_prefix(&db, SESSION, 0, 6, |_| true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.covered_through(), Some(6));
+    insert_row(&db, "user", 10, r#"{"text":"during first fold"}"#).await;
+    assert!(
+        bus.publish_quiet_checkpoint(marked_fold(6), &first)
+            .await
+            .unwrap()
+    );
+    assert_refused(&db, marked_fold(6), &first).await;
+    let (next, rows) =
+        CheckpointWindow::read_prefix(&db, SESSION, 0, 21, |row| row["id"] != "msg_user_10")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(next.range(), (6, 7));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, 6);
+    assert_eq!(rows[0].1["summary"], "summary of turns 5..7");
+    assert_eq!(rows[1].0, 7);
+    db.acquire()
+        .await
+        .unwrap()
+        .execute("UPDATE session_message SET data = '{}' WHERE seq = 10", ())
+        .await
+        .unwrap();
+    assert!(
+        bus.publish_quiet_checkpoint(marked_fold(7), &next)
+            .await
+            .unwrap()
+    );
+    let (last, rows) = CheckpointWindow::read_prefix(&db, SESSION, 7, 22, |_| true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.range(), (7, 10));
+    assert_eq!(rows.len(), 1, "floor already covers both checkpoints");
+    assert!(
+        bus.publish_quiet_checkpoint(marked_fold(10), &last)
+            .await
+            .unwrap()
+    );
+    assert!(
+        CheckpointWindow::read_prefix(&db, SESSION, 0, 23, |_| true)
+            .await
+            .unwrap()
+            .is_none(),
+        "checkpoint rows alone are not progress"
+    );
+}
+
+#[tokio::test]
+async fn legacy_prefix_refuses_a_steer_at_publication() {
+    let db = seeded_session().await;
+    insert_row(&db, "compaction", 8, r#"{"time":{"created":8},"reason":"idle","status":"completed","summary":"old","recent":"pending"}"#).await;
+    insert_row(
+        &db,
+        "assistant",
+        9,
+        r#"{"time":{"completed":9},"content":[]}"#,
+    )
+    .await;
+    let (mut window, _) = CheckpointWindow::read_prefix(&db, SESSION, 0, 9, |_| true)
+        .await
+        .unwrap()
+        .unwrap();
+    window.reject_later_users();
+    // The last read saw no steer. One arrives before the publisher gets the lock.
+    insert_row(&db, "user", 10, r#"{"text":"steer"}"#).await;
+    assert_refused(&db, marked_fold(9), &window).await;
+
+    // A non-user tail is still compatible with the same guarded prefix.
+    db.acquire()
+        .await
+        .unwrap()
+        .execute("DELETE FROM session_message WHERE seq = 10", ())
+        .await
+        .unwrap();
+    insert_row(&db, "assistant", 11, r#"{"time":{"created":11}}"#).await;
+    assert!(
+        EventBus::new(db.clone())
+            .publish_quiet_checkpoint(marked_fold(9), &window)
+            .await
+            .unwrap(),
+        "legacy pending text is safe without a steer"
+    );
+}
+
+#[tokio::test]
+async fn prefix_stops_at_the_first_unsettled_row() {
+    for (kind, data) in [
+        ("assistant", r#"{"time":{"created":9}}"#),
+        (
+            "assistant",
+            r#"{"time":{"completed":9},"content":[{"type":"tool","state":{"status":"running"}}]}"#,
+        ),
+        ("shell", r#"{"status":"running"}"#),
+    ] {
+        let db = seeded_session().await;
+        insert_row(&db, kind, 9, data).await;
+        insert_row(&db, "user", 12, "{}").await;
+        let (window, rows) = CheckpointWindow::read_prefix(&db, SESSION, 0, 12, |_| true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(window.range(), (0, 7));
+        assert_eq!(rows.len(), 3);
+        assert_refused(&db, marked_fold(12), &window).await;
+        assert_refused(&db, quiet_fold(), &window).await;
+    }
+}
+
+#[tokio::test]
+async fn prefix_rejects_changes_to_inputs_or_ownership_without_writes() {
+    for sql in [
+        "UPDATE session_message SET data = '{}' WHERE seq = 7",
+        "UPDATE session_message SET seq = 8 WHERE seq = 7",
+        "DELETE FROM session_message WHERE seq = 7",
+        "UPDATE session_message SET data = json_set(data, '$.summary', 'changed') WHERE seq = 21",
+        "UPDATE session_message SET id = 'different' WHERE seq = 21",
+        "DELETE FROM session_message WHERE seq = 21",
+        "DELETE FROM session_message WHERE seq = 5",
+        "UPDATE event_sequence SET seq = 0",
+        "DELETE FROM session_v2",
+    ] {
+        let db = seeded_session().await;
+        let bus = EventBus::new(db.clone());
+        let (first, _) = CheckpointWindow::read_prefix(&db, SESSION, 0, 5, |_| true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            bus.publish_quiet_checkpoint(marked_fold(5), &first)
+                .await
+                .unwrap()
+        );
+        let (window, _) = CheckpointWindow::read_prefix(&db, SESSION, 0, 21, |_| true)
+            .await
+            .unwrap()
+            .unwrap();
+        db.acquire().await.unwrap().execute(sql, ()).await.unwrap();
+        assert_refused(&db, marked_fold(7), &window).await;
+    }
+    let db = seeded_session().await;
+    let (window, _) = CheckpointWindow::read_prefix(&db, SESSION, 0, 7, |_| true)
+        .await
+        .unwrap()
+        .unwrap();
+    insert_row(&db, "compaction", 8, r#"{"status":"running"}"#).await;
+    assert_refused(&db, marked_fold(7), &window).await;
+    assert_eq!(count_rows(&db, "compaction", Some("running")).await, 1);
 }
 
 #[tokio::test]

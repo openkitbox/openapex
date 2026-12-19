@@ -1136,7 +1136,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2695,7 +2695,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2782,7 +2782,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "opencode-api"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2810,7 +2810,7 @@ dependencies = [
 [[package]]
 name = "opencode-api-types"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "bytes",
  "indexmap 2.15.0",
@@ -2823,7 +2823,7 @@ dependencies = [
 [[package]]
 name = "opencode-drive"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "base64 0.23.1",
  "log",
@@ -2838,7 +2838,7 @@ dependencies = [
 [[package]]
 name = "opencode-latex"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "opencode-plugin-abi",
  "unicode-segmentation",
@@ -2848,7 +2848,7 @@ dependencies = [
 [[package]]
 name = "opencode-local"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "base64 0.23.1",
  "indexmap 2.15.0",
@@ -2867,7 +2867,7 @@ dependencies = [
 [[package]]
 name = "opencode-mermaid"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "indexmap 2.15.0",
  "opencode-plugin-abi",
@@ -2878,7 +2878,7 @@ dependencies = [
 [[package]]
 name = "opencode-plugin"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "libc",
  "log",
@@ -2898,7 +2898,7 @@ dependencies = [
 [[package]]
 name = "opencode-plugin-abi"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "opencode-api-types",
  "serde",
@@ -2908,7 +2908,7 @@ dependencies = [
 [[package]]
 name = "opencode-store"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "futures-util",
  "indexmap 2.15.0",
@@ -2924,7 +2924,7 @@ dependencies = [
 [[package]]
 name = "opencode-tui"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -2953,7 +2953,7 @@ dependencies = [
 [[package]]
 name = "opencode-tui-ui"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "base64 0.23.1",
  "indexmap 2.15.0",
@@ -3006,7 +3006,7 @@ dependencies = [
 [[package]]
 name = "opencode-util"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?branch=dev#8d99f1cfc355d01e5b15824e044536f306d403dd"
+source = "git+https://github.com/anomalyco/opencode?branch=dev#0ec852c77e42c705df4ae8983fbd8b24ada0a040"
 dependencies = [
  "libc",
  "ring",
@@ -3265,6 +3265,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3958,7 +3959,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4347,7 +4348,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4406,7 +4407,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5237,10 +5238,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6133,7 +6134,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.10.5",
+ "rand 0.9.5",
 ]
 
 [[package]]
@@ -6486,7 +6487,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

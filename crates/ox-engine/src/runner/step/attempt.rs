@@ -9,6 +9,8 @@ use ox_schema::event::SessionEventData;
 use ox_schema::id;
 use ox_schema::support::{FinishReason, ModelRef, SessionError, SnapshotId, TokenUsage};
 
+use super::super::compaction;
+use super::super::compression::FoldRecovery;
 use super::super::drain::DrainCtx;
 use super::super::output_budget::ToolView;
 use super::super::request_budget::NeedsCompaction;
@@ -168,21 +170,57 @@ impl AttemptFailure {
     }
 }
 
-/// Whether this no-output failure should append one user turn to the request
-/// before it is reused by the next attempt.
-fn should_perturb_request(
-    failure: &AttemptFailure,
-    published: bool,
-    attempt: usize,
-    perturbed: bool,
-) -> bool {
-    if published || perturbed || attempt < NO_OUTPUT_REBUILD_AFTER {
-        return false;
+/// Only an in-memory nudge needs reattaching after a pressure rebuild.
+/// A published continuation already supplies the same user turn in history.
+#[derive(Default)]
+enum Continuation {
+    #[default]
+    None,
+    InMemory,
+    Published,
+}
+
+impl Continuation {
+    fn suffix(&self) -> Option<&'static str> {
+        matches!(self, Self::InMemory).then_some(CONTINUE_AFTER_INCOMPLETE_STREAM)
     }
-    match failure {
-        AttemptFailure::EmptyStream | AttemptFailure::Transport(ChatError::EarlyClose) => true,
-        AttemptFailure::IncompleteStream | AttemptFailure::Transport(_) => false,
+
+    fn on_empty_retry(&mut self, failure: &AttemptFailure, attempt: usize) -> Option<&'static str> {
+        if matches!(self, Self::None)
+            && attempt >= NO_OUTPUT_REBUILD_AFTER
+            && matches!(
+                failure,
+                AttemptFailure::EmptyStream | AttemptFailure::Transport(ChatError::EarlyClose)
+            )
+        {
+            *self = Self::InMemory;
+            return self.suffix();
+        }
+        None
     }
+}
+
+#[test]
+fn published_continuation_replaces_the_in_memory_suffix() {
+    let empty = AttemptFailure::EmptyStream;
+    let mut continuation = Continuation::default();
+    assert_eq!(continuation.on_empty_retry(&empty, 1), None);
+    assert_eq!(
+        continuation.on_empty_retry(&empty, 2),
+        Some(CONTINUE_AFTER_INCOMPLETE_STREAM)
+    );
+    assert_eq!(continuation.on_empty_retry(&empty, 3), None);
+    assert_eq!(
+        continuation.suffix(),
+        Some(CONTINUE_AFTER_INCOMPLETE_STREAM)
+    );
+    continuation = Continuation::Published;
+    assert_eq!(continuation.suffix(), None);
+    assert_eq!(
+        continuation.on_empty_retry(&empty, 4),
+        None,
+        "already durable"
+    );
 }
 
 /// Run one step end-to-end (context assembly → stream → durable settlement).
@@ -190,6 +228,7 @@ pub(crate) async fn run(
     ctx: &DrainCtx,
     token: &CancellationToken,
     params: &mut StepParams<'_>,
+    folds: &mut FoldRecovery,
 ) -> Result<StepOutcome> {
     // Request dispatch time, published with step.started (before any output).
     let mut dispatch = id::now_millis();
@@ -206,22 +245,55 @@ pub(crate) async fn run(
     let mut attempt: usize = 0;
     // Retry delay and caps; `attempt` stays monotonic for the events.
     let mut backoff = retry::Backoff::default();
-    // The request of the previous attempt, kept when that attempt produced no
-    // output so the retry does not re-read the transcript. Its layout travels
-    // with it so the retry diagnostic reads the same boundaries.
+    // Keep the exact body and layout on no-output retries unless a fold
+    // could have changed the prefix. The request-only suffix survives either way.
     let mut prepared: Option<request::PreparedRequest> = None;
-    let mut perturbed = false;
+    let mut continuation = Continuation::default();
+    let mut prior = None;
+    let mut schedule = matches!(folds, FoldRecovery::Fresh);
     loop {
-        attempt += 1;
-        // A no-output retry normally reuses the request; from the second such
-        // failure one in-memory user turn is appended so a deterministic
-        // empty stream is not replayed verbatim. Published failures continue.
+        if token.is_cancelled() {
+            return settle_interrupted(ctx, params, started, None).await;
+        }
+        // Do not retry a body that could predate a background checkpoint.
+        // A rebuild is not a provider attempt: preserve the row, backoff,
+        // snapshot and any in-memory no-output continuation.
         let admitted = match prepared.take() {
-            Some(retry) => retry.readmit(ctx, params),
-            None => request::build_request(ctx, params).await,
+            Some(retry) if !retry.refresh_on_retry => {
+                retry.readmit(ctx, params, &mut schedule, &mut prior)
+            }
+            stale => {
+                if let Some(request) = stale {
+                    prior = Some(request.origin);
+                }
+                request::build_request(
+                    ctx,
+                    params,
+                    continuation.suffix(),
+                    &mut schedule,
+                    &mut prior,
+                )
+                .await
+            }
         };
+        if token.is_cancelled() {
+            return settle_interrupted(ctx, params, started, None).await;
+        }
         let mut current = match admitted {
-            Ok(current) => current,
+            Ok(Some(current)) => {
+                prior = None;
+                current
+            }
+            Ok(None) => {
+                if let Some(outcome) = folds.spent() {
+                    return fail_step(ctx, params, pressure_error(outcome), None, started).await;
+                }
+                let outcome = compaction::fold_for_budget(ctx, params.model, token).await;
+                if !folds.rebuild(outcome) {
+                    return settle_interrupted(ctx, params, started, None).await;
+                }
+                continue;
+            }
             Err(error) if error.is::<NeedsCompaction>() => {
                 let error = SessionError {
                     kind: "context-overflow".to_owned(),
@@ -233,6 +305,7 @@ pub(crate) async fn run(
             }
             Err(error) => return internal_failure(ctx, params, started, error).await,
         };
+        attempt += 1;
         let request = &current.request;
         let diagnostic = ctx.cache_ledger.observe_wire(
             &ctx.session_id,
@@ -247,10 +320,11 @@ pub(crate) async fn run(
         // the turn past an interrupt. Dropping the open future abandons the
         // queue slot or half-open connection.
         let opened = tokio::select! {
-            opened = ctx.chat.stream_chat_for(request, Some(&params.model.provider_id)) => opened,
+            biased;
             () = token.cancelled() => {
                 return settle_interrupted(ctx, params, started, None).await;
             }
+            opened = ctx.chat.stream_chat_for(request, Some(&params.model.provider_id)) => opened,
         };
         let stream = match opened {
             Ok(stream) => stream,
@@ -390,13 +464,11 @@ pub(crate) async fn run(
                         params.assistant_message_id = id::id("msg");
                         started = false;
                         dispatch = id::now_millis();
+                        continuation = Continuation::Published;
+                        prior = None;
                     } else {
-                        if should_perturb_request(&failure, published, attempt, perturbed) {
-                            current
-                                .request
-                                .messages
-                                .push(ChatMessage::user(CONTINUE_AFTER_INCOMPLETE_STREAM));
-                            perturbed = true;
+                        if let Some(text) = continuation.on_empty_retry(&failure, attempt) {
+                            current.request.messages.push(ChatMessage::user(text));
                         }
                         // The perturbation appends after `prefix_end`, so the
                         // cached prefix bounds stay valid.
@@ -407,6 +479,28 @@ pub(crate) async fn run(
                 return fail_step(ctx, params, error, tokens, started).await;
             }
         }
+    }
+}
+
+/// High water is not a local or provider rejection. Keep the failure actionable
+/// without claiming a successful checkpoint or starting Relief.
+fn pressure_error(outcome: compaction::BudgetFold) -> SessionError {
+    let reason = match outcome {
+        compaction::BudgetFold::Published => "checkpoint did not free enough space",
+        compaction::BudgetFold::Waited => "in-flight fold finished",
+        compaction::BudgetFold::WaitTimedOut => "timed out waiting for the in-flight fold",
+        compaction::BudgetFold::Skipped => "quiet fold skipped",
+        compaction::BudgetFold::Failed => "quiet fold failed",
+        compaction::BudgetFold::SummaryFailed(reason) => reason,
+        compaction::BudgetFold::Cancelled => "quiet fold cancelled",
+    };
+    SessionError {
+        kind: "context-pressure".to_owned(),
+        message: format!(
+            "Context input is still at or above 90% ({reason}). Run /compact or start a new session before retrying."
+        ),
+        status: None,
+        response: None,
     }
 }
 

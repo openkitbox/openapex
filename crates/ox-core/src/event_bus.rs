@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::checkpoint_window::CheckpointWindow;
+use crate::checkpoint_window::{self, CheckpointWindow};
 use crate::projector::{PostCommit, project};
 use ox_db::Db;
 use ox_schema::event::{DurableEnvelope, EventEnvelope, SessionEventData};
@@ -252,6 +252,9 @@ impl EventBus {
         fork: SessionEventData,
         notice: SessionEventData,
     ) -> Result<()> {
+        if coverage_marker(&fork).is_some() || coverage_marker(&notice).is_some() {
+            bail!("a marked checkpoint requires a verified prefix");
+        }
         let aggregate_id = session_id_of(&fork)
             .ok_or_else(|| anyhow!("fork event has no sessionID field"))?
             .to_owned();
@@ -395,19 +398,10 @@ impl EventBus {
             .map(|_| ())
     }
 
-    /// Publish an idle checkpoint only if the rows it stands in for are still
-    /// the rows it read. `window` names them — up to two adjacent intervals,
-    /// each fingerprinted by the read that produced it — and its end is the
-    /// last row the fold read (summarized, or carried verbatim in `recent`).
-    ///
-    /// Three conditions fail closed. A rewrite or deletion inside the window:
-    /// the checkpoint would summarize history that no longer exists. A row
-    /// past the window's end: it would be in neither the summary nor `recent`,
-    /// and requests render from the checkpoint row onward, so it would vanish
-    /// from the conversation. Intervals that are not adjacent: a gap would hide
-    /// rows nothing verified. A missing session or a running compaction row
-    /// discards as well. The guard, projection and event append share the
-    /// existing write transaction.
+    /// Publish an idle checkpoint only while its inputs remain unchanged and
+    /// no foreground compaction owns the session. Strict windows require no
+    /// subsequent rows. Only a verified prefix and matching coverage marker
+    /// may leave a raw tail. Guard, projection and append share one transaction.
     pub async fn publish_quiet_checkpoint(
         &self,
         data: SessionEventData,
@@ -441,6 +435,10 @@ impl EventBus {
         event_id: Option<String>,
         checkpoint_window: Option<&CheckpointWindow>,
     ) -> Result<bool> {
+        let coverage = coverage_marker(&data);
+        if coverage.is_some() && checkpoint_window.is_none() {
+            bail!("a marked checkpoint requires a verified prefix");
+        }
         let kind = data.kind().to_string();
         let created = now_millis();
 
@@ -498,7 +496,7 @@ impl EventBus {
                     != 0
             };
             let summarized_rows_unchanged =
-                session_offers_publish && window.matches(&tx, &aggregate_id).await?;
+                session_offers_publish && window.matches(&tx, &aggregate_id, coverage).await?;
             if !summarized_rows_unchanged {
                 tx.rollback()
                     .await
@@ -717,6 +715,15 @@ impl EventBus {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         format!("{}_{n}", id::id("evt"))
     }
+}
+
+fn coverage_marker(data: &SessionEventData) -> Option<&Value> {
+    let SessionEventData::CompactionEnded { provider_state, .. } = data else {
+        return None;
+    };
+    provider_state
+        .as_ref()?
+        .get(checkpoint_window::COVERED_THROUGH)
 }
 
 /// Split `"{kind}@v{N}"` into `(kind, N)`. Absent suffix ⇒ v1.

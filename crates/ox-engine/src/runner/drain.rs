@@ -21,8 +21,9 @@
 //!   steps until a step finishes without tool calls (`needsContinuation`).
 //!   Between steps, steer items that arrived mid-turn are delivered (a
 //!   compaction control at the steer head owns that boundary and runs
-//!   first). A pre-output overflow rebuilds the step with a relief tool-output
-//!   view. Waiting for an in-flight fold leaves one chance for a quiet fold
+//!   first). High water pauses an admitted request for a fold; only a real
+//!   pre-output overflow enables the relief tool-output view. Both share a
+//!   budget. Waiting for an in-flight fold leaves one chance for a quiet fold
 //!   if the rebuilt request still won't fit. Two provider rejections end the
 //!   step. Manual `/compact` still runs its visible compaction.
 //!   A mid-stream interrupted stream settles its partial row and continues
@@ -156,9 +157,8 @@ pub(crate) struct DrainCtx {
     /// drain entry knows a running compaction row is alive, and so a manual
     /// compaction never runs beside a fold.
     pub fold_in_flight: Arc<std::sync::atomic::AtomicBool>,
-    /// Woken when the fold holding [`Self::fold_in_flight`] ends: an overflow
-    /// waits on it instead of failing closed while the checkpoint it needs is
-    /// still being written.
+    /// High-water and overflow recovery wait for the in-flight checkpoint
+    /// here before rebuilding from fresh history.
     pub fold_done: Arc<tokio::sync::Notify>,
     /// Per-session Relief activation cache, shared with the session handle so
     /// every turn and overflow in this session uses one state.
@@ -490,23 +490,20 @@ enum TurnOutcome {
 #[derive(Default)]
 struct StepProgress {
     completed: u32,
-    recovery: OverflowRecovery,
+    folds: super::compression::FoldRecovery,
+    overflow: Option<Overflow>,
 }
 
-#[derive(Default)]
-enum OverflowRecovery {
-    #[default]
-    Fresh,
-    Waited {
-        provider_rejected: bool,
-    },
-    Spent(compaction::BudgetFold),
+enum Overflow {
+    Local,
+    Provider,
 }
 
 impl StepProgress {
     fn complete(&mut self) {
         self.completed = self.completed.saturating_add(1);
-        self.recovery = OverflowRecovery::Fresh;
+        self.folds = Default::default();
+        self.overflow = None;
     }
 
     /// Only local admission uses this kind (step::attempt::run); HTTP and
@@ -516,27 +513,43 @@ impl StepProgress {
     /// A second actual provider rejection must never cause a third send.
     #[must_use]
     fn exhausted(&self, kind: &str) -> Option<compaction::BudgetFold> {
-        match self.recovery {
-            OverflowRecovery::Waited {
-                provider_rejected: true,
-            } if kind != Self::LOCAL_OVERFLOW => Some(compaction::BudgetFold::Waited),
-            OverflowRecovery::Spent(outcome) => Some(outcome),
-            _ => None,
+        match self.overflow {
+            None => None, // Even after a pressure fold, overflow still gets Relief.
+            Some(Overflow::Provider) if kind != Self::LOCAL_OVERFLOW => {
+                Some(self.folds.spent().unwrap_or(compaction::BudgetFold::Waited))
+            }
+            Some(_) => self.folds.spent(),
         }
     }
 
-    /// Rebuild even after a skipped/failed fold: Relief may suffice. A second
-    /// lost race gets one last recheck, never another slot acquisition.
-    #[must_use]
-    fn rebuild(&mut self, outcome: compaction::BudgetFold, kind: &str) -> bool {
-        self.recovery = match (&self.recovery, outcome) {
-            (OverflowRecovery::Fresh, compaction::BudgetFold::Waited) => OverflowRecovery::Waited {
-                provider_rejected: kind != Self::LOCAL_OVERFLOW,
-            },
-            _ => OverflowRecovery::Spent(outcome),
-        };
-        outcome != compaction::BudgetFold::Cancelled
+    fn note_overflow(&mut self, kind: &str) {
+        self.overflow = Some(if kind == Self::LOCAL_OVERFLOW {
+            Overflow::Local
+        } else {
+            Overflow::Provider
+        });
     }
+}
+
+#[test]
+fn pressure_does_not_spend_or_extend_provider_rejection_limits() {
+    use compaction::BudgetFold;
+    let mut step = StepProgress::default();
+    assert!(step.folds.rebuild(BudgetFold::Published));
+    assert_eq!(step.exhausted("http"), None, "still allow Relief");
+    step.note_overflow("http");
+    assert_eq!(
+        step.folds.spent(),
+        Some(BudgetFold::Published),
+        "no extra fold"
+    );
+    assert_eq!(step.exhausted("http"), Some(BudgetFold::Published));
+    step.complete();
+    assert_eq!(step.folds.spent(), None);
+    step.note_overflow("http");
+    assert!(step.folds.rebuild(BudgetFold::Waited));
+    assert_eq!(step.exhausted("http"), Some(BudgetFold::Waited));
+    assert_eq!(step.exhausted(StepProgress::LOCAL_OVERFLOW), None);
 }
 
 /// One turn: consecutive steps sharing one model snapshot (upstream `drain`
@@ -618,7 +631,7 @@ async fn run_turn(
             tool_view,
             snapshot_start: None,
         };
-        match super::step::run(ctx, token, &mut params).await? {
+        match super::step::run(ctx, token, &mut params, &mut progress.folds).await? {
             super::step::StepOutcome::Completed {
                 finish,
                 needs_continuation,
@@ -735,9 +748,12 @@ async fn run_turn(
                 }
                 // Only pre-output overflows reach here. Re-enter step::run
                 // with fresh history, never the settled tool/steer boundary.
-                let outcome = compaction::fold_for_budget(ctx, &model, token).await;
-                if !progress.rebuild(outcome, &error.kind) {
-                    return Ok(TurnOutcome::Interrupted);
+                progress.note_overflow(&error.kind);
+                if progress.folds.spent().is_none() {
+                    let outcome = compaction::fold_for_budget(ctx, &model, token).await;
+                    if !progress.folds.rebuild(outcome) {
+                        return Ok(TurnOutcome::Interrupted);
+                    }
                 }
             }
             super::step::StepOutcome::Interrupted => return Ok(TurnOutcome::Interrupted),

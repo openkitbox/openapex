@@ -5,7 +5,6 @@
 //! folded from system-row metadata each step (a compacted-away delta
 //! re-delivers).
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -45,6 +44,10 @@ pub(crate) struct SourceState {
     /// What the latest emitted delta asserts (starts equal to the initial state).
     pub delivered_hash: String,
     pub delivered_value: Option<SourceValue>,
+    /// Same-key rows required to reconstruct this delivery on top of the
+    /// frozen render. Zero means no proven chain (including legacy state).
+    #[serde(default)]
+    required_rows: usize,
 }
 
 /// Per-session frozen initial render + per-source state, persisted in `kv`
@@ -68,6 +71,7 @@ pub(crate) fn baseline(observed: &[Observed]) -> Baseline {
                 initial_value: value.cloned(),
                 delivered_hash: hash,
                 delivered_value: value.cloned(),
+                required_rows: 0,
             },
         );
     }
@@ -311,10 +315,23 @@ fn observed_value_to_option(value: &ObservedValue) -> Option<&SourceValue> {
     }
 }
 
-/// Fold the visible window's system-row metadata into key → delivered hash
-/// (`None` = removed). `boundary` is the compaction boundary index shared
-/// with `build_chat_messages`; later rows win.
-pub(crate) fn fold(messages: &[Message], boundary: usize) -> BTreeMap<String, Option<String>> {
+/// A checkpoint or floor can only trim a prefix. Counting the visible suffix
+/// separately for each source tells us whether all its dependencies survived.
+#[derive(Default)]
+struct Delivery<'a> {
+    hash: Option<&'a str>,
+    rows: usize,
+}
+
+impl Delivery<'_> {
+    fn matches(&self, state: &SourceState) -> bool {
+        self.hash == Some(state.delivered_hash.as_str())
+            && state.required_rows > 0
+            && self.rows >= state.required_rows
+    }
+}
+
+fn fold(messages: &[Message], boundary: usize) -> BTreeMap<&str, Delivery<'_>> {
     let mut folded = BTreeMap::new();
     for message in messages.iter().skip(boundary) {
         if let Message::System {
@@ -324,14 +341,14 @@ pub(crate) fn fold(messages: &[Message], boundary: usize) -> BTreeMap<String, Op
             && let Some(Value::Object(delta)) = metadata.get("instructions")
         {
             for (key, value) in delta {
-                // `"removed"` is upstream's sentinel; a legacy `null` decodes
-                // the same way. Anything that is not a string is a malformed
-                // row, treated as removed.
-                let decoded = match value.as_str() {
-                    Some(REMOVED_SENTINEL) | None => None,
-                    Some(hash) => Some(hash.to_owned()),
+                let delivery = folded.entry(key.as_str()).or_insert_with(Delivery::default);
+                // A removal (including legacy null) breaks all previous dependencies.
+                delivery.hash = value.as_str().filter(|hash| *hash != REMOVED_SENTINEL);
+                delivery.rows = if delivery.hash.is_some() {
+                    delivery.rows + 1
+                } else {
+                    0
                 };
-                folded.insert(key.clone(), decoded);
             }
         }
     }
@@ -345,11 +362,12 @@ pub(crate) struct Delta {
     pub hash: Option<String>,
     pub value: Option<SourceValue>,
     pub text: String,
+    required_rows: usize,
 }
 
-pub(crate) fn diff(
+fn diff(
     observed: &[Observed],
-    wire: &BTreeMap<String, Option<String>>,
+    wire: &BTreeMap<&str, Delivery<'_>>,
     baseline: &Baseline,
 ) -> Vec<Delta> {
     let mut deltas = Vec::new();
@@ -362,19 +380,22 @@ pub(crate) fn diff(
         let current = observed_value_to_option(&source.value);
         let current_hash = hash(current);
         let state = baseline.sources.get(source.key);
-        // What the model is believed to hold: the visible wire delta when one
-        // survives in the window, else the frozen initial render.
-        let believed_hash = match wire.get(source.key) {
-            Some(Some(wire_hash)) => Cow::Borrowed(wire_hash.as_str()),
-            Some(None) => Cow::Owned(hash(None)),
-            None => match state {
-                Some(state) => Cow::Borrowed(state.initial_hash.as_str()),
-                None => Cow::Owned(hash(None)),
-            },
+        // No wire update leaves the frozen prefix intact. A surviving diff,
+        // however, may depend on earlier rows trimmed by the same cut. Never
+        // trust its hash (even if unchanged) or diff against an orphan.
+        let (previous, dependencies) = match (wire.get(source.key), state) {
+            (None, Some(s)) if s.initial_hash == current_hash => continue,
+            (None, None) if current.is_none() => continue,
+            (None, _) => (state.and_then(|s| s.initial_value.as_ref()), 0),
+            (Some(delivery), _) if delivery.hash.is_none() && current.is_none() => continue,
+            (Some(delivery), Some(s)) if delivery.matches(s) => {
+                if s.delivered_hash == current_hash {
+                    continue;
+                }
+                (s.delivered_value.as_ref(), s.required_rows)
+            }
+            _ => (None, 0),
         };
-        if current_hash.as_str() == believed_hash.as_ref() {
-            continue;
-        }
         let (text, hash) = match &current {
             None => match prompt::removed_text(source.key) {
                 // Removal text depends only on the source kind — deliverable even when
@@ -383,27 +404,32 @@ pub(crate) fn diff(
                 None => continue, // date/env cannot be removed
             },
             Some(value) => {
-                // Best-known previous content for the diff form: only a
-                // surviving row that matches what we delivered tells us what
-                // the model actually saw. Anything else (the delta was
-                // compacted away, or a stale row survived a restart) falls
-                // back to the frozen initial value / a full restatement, so
-                // the model never gets a diff against content it may not hold.
-                let previous = match wire.get(source.key) {
-                    // The surviving row is exactly what we delivered: we know its content.
-                    Some(w) if w.as_deref() == state.map(|s| s.delivered_hash.as_str()) => {
-                        state.and_then(|s| s.delivered_value.as_ref())
+                let mut text = prompt::changed_text(value, previous);
+                // A lost removal can leave stale entries in the frozen prefix.
+                // A bare list on its own would look like another addition.
+                if previous.is_none() && wire.contains_key(source.key) {
+                    match value {
+                        SourceValue::Files { .. } => text.insert_str(
+                            0,
+                            "This list supersedes all previous file instructions.\n",
+                        ),
+                        SourceValue::Skills { .. } => text
+                            .insert_str(0, "This list supersedes all previous skill listings.\n"),
+                        _ => {}
                     }
-                    // A stale row (e.g. after a restart): we cannot reconstruct what the
-                    // model saw, so restate the current content in full.
-                    Some(_) => None,
-                    None => state.and_then(|s| s.initial_value.as_ref()),
-                };
-                (prompt::changed_text(value, previous), Some(current_hash))
+                }
+                (text, Some(current_hash))
             }
+        };
+        // Only files and skills can render a partial update. All other sources
+        // are self-contained even if an earlier delivery exists.
+        let required_rows = match current {
+            Some(SourceValue::Files { .. } | SourceValue::Skills { .. }) => dependencies + 1,
+            _ => 1,
         };
         deltas.push(Delta {
             key: source.key,
+            required_rows,
             hash,
             value: current.cloned(),
             text,
@@ -529,8 +555,79 @@ pub(crate) fn apply(deltas: Vec<Delta>, baseline: &mut Baseline) {
                 initial_value: None,
                 delivered_hash: hash(None),
                 delivered_value: None,
+                required_rows: 0,
             });
+        state.required_rows = delta.required_rows;
         state.delivered_hash = delta.hash.unwrap_or_else(|| hash(None));
         state.delivered_value = delta.value;
     }
+}
+
+#[test]
+fn folded_base_resends_instruction_files_once_per_cut() -> anyhow::Result<()> {
+    let observe = |paths: &str| {
+        let files: Vec<_> = paths
+            .chars()
+            .map(|path| prompt::InstructionFile {
+                path: path.to_string(),
+                content: format!("rule {path}"),
+                kind: ox_schema::event::InstructionSourceKind::Project,
+            })
+            .collect();
+        [Observed {
+            key: prompt::KEY_INSTRUCTIONS,
+            value: ObservedValue::Present(SourceValue::Files { files }),
+        }]
+    };
+    let mut state = baseline(&observe("AB"));
+    let mut rows = Vec::new();
+    for (paths, sent) in [
+        ("B", ""),
+        ("BC", "C"),
+        ("BC", "BC"),
+        ("BCD", "D"),
+        ("BCD", "BCD"),
+    ] {
+        let full = paths == sent;
+        let observed = observe(paths);
+        let update = preview(&observed, &rows, Some(&state))?;
+        let text = render_updates(&update.deltas);
+        if paths == "B" {
+            assert!(
+                text.contains("from A no longer apply"),
+                "expected removal: {text}"
+            );
+        }
+        if full {
+            assert!(
+                update.initial.contains("rule A"),
+                "frozen prefix must stay unchanged"
+            );
+            assert!(
+                text.contains("supersedes all previous file instructions"),
+                "must revoke A: {text}"
+            );
+        }
+        for path in "ABCD".chars() {
+            assert_eq!(
+                text.contains(&format!("rule {path}")),
+                sent.contains(path),
+                "update for {paths}: {text}"
+            );
+        }
+        rows.push(serde_json::from_value(serde_json::json!({
+            "type":"system", "id":format!("m{}", rows.len()), "time":{"created":1}, "text":text,
+            "metadata":{"instructions":delta_record(&update.deltas)}
+        }))?);
+        apply(update.deltas, &mut state);
+        state = decode(&encode(&state)?)?;
+        assert!(
+            preview(&observed, &rows, Some(&state))?.deltas.is_empty(),
+            "an intact chain must not be resent"
+        );
+        if !full {
+            rows.drain(..rows.len() - 1);
+        }
+    }
+    Ok(())
 }

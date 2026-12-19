@@ -46,6 +46,7 @@ use ox_schema::inbox::Delivery;
 use ox_schema::inbox::Item;
 use ox_schema::inbox::UserPayload;
 use ox_schema::support::Prompt;
+use ox_schema::support::Record;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -55,6 +56,7 @@ use tokio::task::JoinHandle;
 
 /// The one session every fixture projects.
 const SESSION: &str = "ses_mctx_parity";
+const HISTORY_END: &str = "evt_history_end";
 
 /// The window the catalogue reports for the mock model. Large enough that the
 /// fixed request layers stay well below it (the usage reading then measures the
@@ -279,6 +281,16 @@ impl Mock {
         if turn == 79 && body.contains("generate-long-reply") && !body.contains(LATEST) {
             return sse_stream(&long_reply(), 158_000);
         }
+        if turn == 40 && !body.contains("<conversation-checkpoint>") {
+            if body.contains("steer-me") {
+                return read_reply("one", WINDOW * 90 / 100);
+            }
+            return sse_reply(
+                json!({"content":"partial export"}),
+                "length",
+                WINDOW * 90 / 100,
+            );
+        }
         if turn == 41 {
             let usage = tokens::heuristic(body) as i64;
             if body.contains("read-one-done") {
@@ -287,6 +299,12 @@ impl Mock {
             return read_reply("one", usage);
         }
         if turn == 42 && self.high_turns.contains(&turn) {
+            if body.contains("high-water") && body.contains("read-one-done") {
+                if body.contains("read-two-done") {
+                    return sse_stream("finished", LOW_PROMPT_TOKENS);
+                }
+                return read_reply("two", WINDOW * 90 / 100);
+            }
             if body.contains("read-two-done") {
                 // Reject just the first continuation so it waits for the in-flight
                 // fold before rebuilding. A retry still on the old checkpoint is valid.
@@ -473,7 +491,12 @@ impl Fixture {
         .await
     }
 
-    async fn enqueue_context(&self, text: String) -> String {
+    async fn enqueue_context(
+        &self,
+        text: String,
+        delivery: Delivery,
+        metadata: Option<Record>,
+    ) -> String {
         let inbox_id = "history".to_owned();
         self.bus
             .publish(SessionEventData::InboxEnqueued {
@@ -483,9 +506,9 @@ impl Fixture {
                     payload: ox_schema::inbox::SyntheticPayload {
                         text,
                         description: None,
-                        metadata: None,
+                        metadata,
                     },
-                    delivery: Delivery::Queue,
+                    delivery,
                 },
             })
             .await
@@ -494,7 +517,7 @@ impl Fixture {
     }
 
     async fn add_context(&self, text: String) {
-        let inbox_id = self.enqueue_context(text).await;
+        let inbox_id = self.enqueue_context(text, Delivery::Queue, None).await;
         self.bus
             .publish(SessionEventData::InboxDelivered {
                 session_id: SESSION.into(),
@@ -502,6 +525,16 @@ impl Fixture {
             })
             .await
             .expect("project additional context");
+        // These fixtures need consumed history, not a pending client steer.
+        self.bus
+            .publish_as(
+                SessionEventData::ExecutionSucceeded {
+                    session_id: SESSION.into(),
+                },
+                HISTORY_END.into(),
+            )
+            .await
+            .expect("finish the historical turn");
     }
 
     async fn narrow_with_history() -> Self {
@@ -804,7 +837,30 @@ impl Fixture {
     // The full chronological POST trace is also a count assertion. In
     // particular an unexpected historian or duplicate main cannot hide here.
     fn trace(&self, expected: &[&str]) -> Vec<String> {
-        let requests = std::mem::take(&mut *self.mock.requests.lock().expect("mock request log"));
+        self.segment_trace(expected, 0..0, "")
+    }
+
+    // Compare independent segments in transcript order. Stable sorting
+    // preserves the wire order of a split row's pieces and its local merge.
+    // Never reorder across the global merge or any live request.
+    fn segment_trace(
+        &self,
+        expected: &[&str],
+        segments: std::ops::Range<usize>,
+        last: &str,
+    ) -> Vec<String> {
+        let mut requests =
+            std::mem::take(&mut *self.mock.requests.lock().expect("mock request log"));
+        assert_eq!(requests.len(), expected.len(), "unexpected POST count");
+        if !segments.is_empty() {
+            assert!(
+                requests[segments.end].contains("[seq "),
+                "expected global consolidation"
+            );
+            let batch = &mut requests[segments];
+            assert!(batch.iter().all(|s| is_summary_request(s)));
+            batch.sort_by_key(|s| (!s.contains("generate-long-reply"), s.contains(last)));
+        }
         let actual: Vec<_> = requests
             .iter()
             .map(|body| {
@@ -851,6 +907,16 @@ impl Fixture {
     }
 
     async fn terminal(&self, expected: &str) -> Vec<ox_schema::event::EventEnvelope> {
+        self.check_terminal(expected, "context-overflow", "refusing another fold")
+            .await
+    }
+
+    async fn check_terminal(
+        &self,
+        expected: &str,
+        error_type: &str,
+        reason: &str,
+    ) -> Vec<ox_schema::event::EventEnvelope> {
         let events = self
             .bus
             .event_log(SESSION, -1, 512)
@@ -859,7 +925,8 @@ impl Fixture {
         let terminals: Vec<_> = events
             .iter()
             .filter(|event| {
-                event.kind.starts_with("session.execution.")
+                event.id != HISTORY_END
+                    && event.kind.starts_with("session.execution.")
                     && event.kind != "session.execution.started"
             })
             .collect();
@@ -868,13 +935,9 @@ impl Fixture {
         assert_eq!(terminal.kind, expected, "{}", terminal.data);
         if expected == "session.execution.failed" {
             let error = &terminal.data["error"];
-            assert_eq!(error["type"], "context-overflow");
-            assert!(
-                error["message"]
-                    .as_str()
-                    .expect("failure reason")
-                    .contains("refusing another fold")
-            );
+            assert_eq!(error["type"], error_type);
+            let message = error["message"].as_str().expect("failure reason");
+            assert!(message.contains(reason), "{message}");
         }
         events
     }
@@ -919,9 +982,13 @@ async fn burst_valid_summary_omits_the_pending_constraint() {
     ))
     .await;
     bounded(fixture.turn_with_text(80, pending.into())).await;
-    let requests = fixture.trace(&[
-        "main", "summary", "summary", "summary", "summary", "summary", "summary", "main",
-    ]);
+    let requests = fixture.segment_trace(
+        &[
+            "main", "summary", "summary", "summary", "summary", "summary", "summary", "main",
+        ],
+        1..6,
+        pending,
+    );
     assert!(requests[5].contains(pending));
     assert!(requests[6].contains("Continue export."));
     let main = &requests[7];
@@ -947,10 +1014,14 @@ async fn burst_incremental_summary_does_not_restore_superseded_permission() {
     bounded(fixture.turn_with_text(81, format!("user-marker-81 {old}"))).await;
     bounded(fixture.turn_with_text(79, "user-marker-79 generate-long-reply".into())).await;
     bounded(fixture.turn_with_text(80, pending.into())).await;
-    let requests = fixture.trace(&[
-        "main", "summary", "main", "update", "summary", "summary", "summary", "summary", "summary",
-        "main",
-    ]);
+    let requests = fixture.segment_trace(
+        &[
+            "main", "summary", "main", "update", "summary", "summary", "summary", "summary",
+            "summary", "main",
+        ],
+        3..8,
+        pending,
+    );
     let checkpoints = fixture.checkpoints().await;
     assert_eq!(checkpoints.len(), 2);
     assert_eq!(checkpoints[0].1.trim(), format!("## Requirements\n- {old}"));
@@ -975,9 +1046,13 @@ async fn burst_79_then_long_assistant_reply_recovers_before_next_main() {
         "local admission must have rejected the full history"
     );
     // Prompt, two halves of the reply, their merge, new prompt, global merge.
-    let requests = fixture.trace(&[
-        "main", "summary", "summary", "summary", "summary", "summary", "summary", "main",
-    ]);
+    let requests = fixture.segment_trace(
+        &[
+            "main", "summary", "summary", "summary", "summary", "summary", "summary", "main",
+        ],
+        1..6,
+        LATEST,
+    );
     assert!(requests[1].contains("generate-long-reply"));
     assert!(requests[2].contains("long-reply-start"));
     assert!(requests[3].contains("long-reply-end"));
@@ -988,6 +1063,27 @@ async fn burst_79_then_long_assistant_reply_recovers_before_next_main() {
     assert!(requests[7].contains("long-reply-end") && !requests[7].contains("long-reply-start"));
     assert_eq!(fixture.checkpoints().await.len(), 1);
     fixture.assert_stored("assistant", &long_reply()).await;
+}
+
+// Only observe this test's current-thread runtime. The actor must have
+// found an occupied slot, not merely loaded history before admission.
+fn observe_fold_wait() -> (tracing::subscriber::DefaultGuard, Arc<tokio::sync::Notify>) {
+    use tracing_subscriber::Registry;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    struct FoldWait(Arc<tokio::sync::Notify>);
+
+    impl tracing_subscriber::Layer<Registry> for FoldWait {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, Registry>) {
+            if event.metadata().name() == "ox.fold.wait" {
+                self.0.notify_one();
+            }
+        }
+    }
+
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let subscriber = tracing_subscriber::registry().with(FoldWait(Arc::clone(&waiting)));
+    (tracing::subscriber::set_default(subscriber), waiting)
 }
 
 #[tokio::test]
@@ -1012,34 +1108,40 @@ async fn burst_during_an_in_flight_fold_rechecks_then_recovers() {
         runner.wait_idle(SESSION).await;
         fixture.assert_stored("assistant", &long_reply()).await;
         let text = format!("user-marker-82 {LATEST}");
+        let (_guard, waiting) = observe_fold_wait();
         fixture.dispatch(&runner, 82, text, None).await;
-        // Activation is committed only on overflow and has no bus event.
-        // Don't release the stale snapshot on inbox delivery alone.
-        while !fixture.relief_active().await {
-            tokio::task::yield_now().await;
-        }
+        waiting.notified().await;
+        assert!(
+            fixture.relief_active().await,
+            "overflow must activate Relief"
+        );
         assert_eq!(fixture.mock.requests.lock().unwrap().len(), 3);
         fixture.mock.summary.release.notify_one();
         runner.wait_idle(SESSION).await;
         runner.join().await.unwrap();
     })
     .await;
-    // Hold the old fold through a real long reply. The new fold processes
-    // both prompts, four pieces of the reply, their merge, the latest prompt
-    // and global consolidation before the blocked main can run.
-    let requests = fixture.trace(&[
-        "main", "summary", "main", "summary", "summary", "summary", "summary", "summary",
-        "summary", "summary", "summary", "main",
-    ]);
+    // The first fold can publish: only the uncovered prompts, four pieces
+    // of the reply and their merge need processing alongside the checkpoint.
+    let requests = fixture.segment_trace(
+        &[
+            "main", "summary", "main", "update", "summary", "summary", "summary", "summary",
+            "summary", "summary", "summary", "main",
+        ],
+        3..10,
+        LATEST,
+    );
     assert!(
         !requests[1].contains(LATEST) && !requests[1].contains("generate-long-reply"),
         "stale snapshot saw new input"
     );
     assert!(requests[2].contains("generate-long-reply"));
+    assert_eq!(requests[3].matches("Summarized the fixture").count(), 1);
     assert!(
-        requests[3].contains("user-marker-81") && requests[3].contains("generate-long-reply"),
-        "stale fold published"
+        !requests[3].contains("user-marker-81"),
+        "covered prompt replayed"
     );
+    assert_eq!(requests[3].matches("generate-long-reply").count(), 1);
     assert!(requests[4].contains("long-reply-start"));
     assert!(requests[7].contains("long-reply-end"));
     assert!(requests[8].contains("long-reply-end"));
@@ -1048,15 +1150,47 @@ async fn burst_during_an_in_flight_fold_rechecks_then_recovers() {
     assert!(requests[10].contains(LATEST) && requests[10].contains("long-reply-end"));
     assert_recovered(&requests[11]);
     let checkpoints = fixture.checkpoints().await;
-    assert_eq!(checkpoints.len(), 1);
-    let recent = &checkpoints[0].2;
+    assert_eq!(checkpoints.len(), 2);
+    assert!(checkpoints[0].2.is_empty());
+    let recent = &checkpoints[1].2;
     assert!(recent.starts_with("[User]: user-marker-82 "));
     assert!(recent.ends_with(LATEST));
     assert!(recent.len() < 60_000, "oversized prompt copied in full");
-    assert_no_fold_notice(&fixture.bus.event_log(SESSION, -1, 512).await.unwrap());
+    let events = fixture.bus.event_log(SESSION, -1, 512).await.unwrap();
+    assert_no_fold_notice(&events);
+    let coverage = fold_coverage(&events);
+    assert_eq!(coverage.len(), 2);
+    assert!(coverage[0] < fixture.user_row(79).await);
+    assert!(coverage[1] >= fixture.user_row(82).await && coverage[1] < checkpoints[0].0);
+    bounded(fixture.turn(83)).await;
+    let reload = fixture.trace(&["main"]);
+    assert_recovered(&reload[0]);
+    assert_eq!(reload[0].matches("<conversation-checkpoint>").count(), 1);
+    assert_eq!(reload[0].matches("user-marker-82").count(), 1);
+    assert!(reload[0].contains("long-reply-end") && !reload[0].contains("long-reply-start"));
+}
+
+fn fold_coverage(events: &[ox_schema::event::EventEnvelope]) -> Vec<i64> {
+    events
+        .iter()
+        .filter(|event| event.kind == "session.compaction.ended")
+        .map(|event| {
+            event.data["providerState"]["ox.fold.covered-through.v1"]
+                .as_i64()
+                .expect("quiet fold must record its logical boundary")
+        })
+        .collect()
 }
 
 fn assert_read_steps(events: &[ox_schema::event::EventEnvelope]) {
+    let steps = assert_read_calls(events);
+    assert_eq!(steps, 3, "two tool steps and a final answer");
+    for event in events {
+        assert_ne!(event.kind, "session.step.failed", "{}", event.data);
+    }
+}
+
+fn assert_read_calls(events: &[ox_schema::event::EventEnvelope]) -> usize {
     let mut reads = Vec::new();
     let mut steps = 0;
     for event in events {
@@ -1065,11 +1199,10 @@ fn assert_read_steps(events: &[ox_schema::event::EventEnvelope]) {
             "session.tool.success" => {
                 reads.push((steps, event.data["id"].as_str().expect("read call id")))
             }
-            "session.tool.failed" | "session.step.failed" => panic!("{}", event.data),
+            "session.tool.failed" => panic!("{}", event.data),
             _ => {}
         }
     }
-    assert_eq!(steps, 3, "two tool steps and a final answer");
     reads.sort_unstable();
     assert_eq!(
         reads,
@@ -1083,6 +1216,59 @@ fn assert_read_steps(events: &[ox_schema::event::EventEnvelope]) {
         ],
         "each tool must run exactly once on its own step"
     );
+    steps
+}
+
+#[tokio::test]
+async fn high_water_keeps_the_unconsumed_length_continuation() {
+    let fixture = Fixture::new(false, &[]).await;
+    bounded(fixture.turn(40)).await;
+    fixture.terminal("session.execution.succeeded").await;
+    assert!(!fixture.relief_active().await);
+    let requests = fixture.trace(&["main", "summary", "main"]);
+    let continuation = "Do not apologize, recap, or repeat yourself.";
+    assert!(
+        !requests[1].contains(continuation),
+        "keep the nudge outside the summary"
+    );
+    assert_eq!(requests[2].matches(continuation).count(), 1);
+    assert!(requests[2].contains("user-marker-40"));
+    bounded(fixture.turn(81)).await;
+    bounded(fixture.turn(82)).await;
+    let requests = fixture.trace(&["main", "update", "main"]);
+    assert!(!requests[2].contains(continuation), "stale continuation");
+}
+
+#[tokio::test]
+async fn high_water_keeps_the_client_synthetic_request() {
+    let fixture = Fixture::new(false, &[]).await;
+    let text = "不要删除旧版";
+    let runner = read_runner_with_padding(&fixture, "");
+    fixture.mock.main.arm();
+    bounded(async {
+        fixture
+            .dispatch(&runner, 40, "user-marker-40 steer-me".into(), None)
+            .await;
+        fixture.mock.main.arrived.notified().await;
+        let metadata: Record = [("source".into(), json!("context_update"))].into();
+        let inbox = fixture
+            .enqueue_context(text.into(), Delivery::Steer, Some(metadata))
+            .await;
+        runner.dispatch(SESSION, &inbox).await.unwrap();
+        fixture
+            .deliver(&runner, 43, "按日期排序".into(), None, Delivery::Steer)
+            .await;
+        fixture.mock.main.release.notify_one();
+        runner.wait_idle(SESSION).await;
+        runner.join().await.unwrap();
+    })
+    .await;
+    fixture.terminal("session.execution.succeeded").await;
+    let requests = fixture.trace(&["main", "summary", "main"]);
+    assert!(!requests[1].contains(text));
+    let rebuilt = &requests[2];
+    assert_eq!(rebuilt.matches(text).count(), 1);
+    assert!(rebuilt.find(text).unwrap() < rebuilt.find("按日期排序").unwrap());
 }
 
 #[tokio::test]
@@ -1143,6 +1329,161 @@ async fn burst_final_length_retires_the_prompt_before_a_queued_turn() {
     let checkpoints = fixture.checkpoints().await;
     assert_eq!(checkpoints.len(), 1);
     assert_eq!(checkpoints[0].2, format!("[User]: user-marker-43 {LATEST}"));
+}
+
+// Step one reports 80%, so step two and the summary run together. Hold
+// that summary until the 90% continuation joins the in-flight fold.
+async fn high_water_reads(fixture: &Fixture, prompt: &str) -> Runner {
+    let padding = format!("{}\n", "z".repeat(1000)).repeat(11);
+    let runner = read_runner_with_padding(fixture, &padding);
+    let mock = &fixture.mock;
+    mock.summary.arm();
+    mock.main.arm();
+    let text = format!("user-marker-42 high-water {prompt}");
+    fixture.dispatch(&runner, 42, text, None).await;
+    mock.main.arrived.notified().await;
+    mock.main.arm();
+    mock.main.release.notify_one();
+    mock.main.arrived.notified().await;
+    mock.summary.arrived.notified().await;
+    let (_guard, waiting) = observe_fold_wait();
+    std::fs::write(fixture.directory.join("AGENTS.md"), "new-guidance")
+        .expect("change instructions during the second read");
+    fixture
+        .deliver(&runner, 43, LATEST.into(), None, Delivery::Steer)
+        .await;
+    mock.main.release.notify_one();
+    waiting.notified().await;
+    assert!(fixture.checkpoints().await.is_empty());
+    let requests = std::mem::take(&mut *mock.requests.lock().expect("mock request log"));
+    assert_eq!(requests.len(), 3, "only two steps and a background fold");
+    assert_eq!(requests.iter().filter(|s| is_summary_request(s)).count(), 1);
+    for request in &requests[1..] {
+        assert!(request.contains("read-one-done"));
+        assert!(!request.contains("read-two-done") && !request.contains(LATEST));
+    }
+    runner
+}
+
+#[tokio::test]
+async fn burst_high_water_rebuilds_with_the_raw_tool_tail_and_steer() {
+    let fixture = Fixture::new(true, &[42]).await;
+    bounded(async {
+        let runner = high_water_reads(&fixture, "export").await;
+        fixture.mock.summary.release.notify_one();
+        runner.wait_idle(SESSION).await;
+        runner.join().await.unwrap();
+    })
+    .await;
+    let events = fixture.terminal("session.execution.succeeded").await;
+    assert_read_steps(&events);
+    assert_no_fold_notice(&events);
+    assert!(!fixture.relief_active().await);
+    let checkpoints = fixture.checkpoints().await;
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0].2, "[User]: user-marker-42 high-water export");
+    assert!(checkpoints[0].1.contains("read-one-done"));
+    assert!(!checkpoints[0].1.contains("read-two-done"));
+    let steps: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "session.step.ended")
+        .map(|event| event.durable.as_ref().unwrap().seq)
+        .collect();
+    assert_eq!(
+        fold_coverage(&events),
+        [steps[0]],
+        "only the first read was in the snapshot"
+    );
+    assert!(steps[1] < checkpoints[0].0 && checkpoints[0].0 < steps[2]);
+    // A fresh runner must load the same tail from DB, not actor state.
+    bounded(fixture.turn(44)).await;
+    let requests = fixture.trace(&["main", "main"]);
+    for request in &requests {
+        assert_recovered(request);
+        assert_eq!(
+            request.matches("user-marker-42 high-water export").count(),
+            1
+        );
+        assert_eq!(request.matches(LATEST).count(), 1);
+        assert_eq!(request.matches("new-guidance").count(), 1);
+        assert_eq!(request.matches("read-one-done").count(), 1);
+        assert_eq!(request.matches("read-two-done").count(), 3);
+        assert_raw_reads(request);
+    }
+    assert!(requests[1].contains("finished") && turn_of(&requests[1]) == 44);
+}
+
+#[tokio::test]
+async fn burst_high_water_failure_or_interrupt_stops_after_one_owned_fold() {
+    for interrupt in [false, true] {
+        let fixture = Fixture::new(true, &[42]).await;
+        let summary = &fixture.mock.summary;
+        bounded(async {
+            let runner = high_water_reads(&fixture, "provider-fault").await;
+            // A failed in-flight summary leaves the same 90% report. The
+            // only permitted follow-up must include the newly settled rows.
+            summary.arm();
+            summary.release.notify_one();
+            summary.arrived.notified().await;
+            if interrupt {
+                assert!(runner.interrupt(SESSION));
+            } else {
+                summary.release.notify_one();
+            }
+            runner.wait_idle(SESSION).await;
+            runner.join().await.unwrap();
+        })
+        .await;
+        let events = if interrupt {
+            summary.release.notify_one();
+            fixture.terminal("session.execution.interrupted").await
+        } else {
+            fixture
+                .check_terminal(
+                    "session.execution.failed",
+                    "context-pressure",
+                    "summary provider failed",
+                )
+                .await
+        };
+        assert!(!fixture.relief_active().await);
+        assert!(fixture.checkpoints().await.is_empty());
+        assert_no_fold_notice(&events);
+        assert_read_calls(&events);
+        for event in events {
+            assert!(!event.kind.starts_with("session.compaction."));
+            assert!(!event.data.to_string().contains("private-provider-body"));
+        }
+        let requests = fixture.trace(&["summary"]);
+        assert!(requests[0].contains("read-two-done") && requests[0].contains(LATEST));
+    }
+}
+
+fn assert_raw_reads(body: &str) {
+    let request: serde_json::Value = serde_json::from_str(body).expect("live request JSON");
+    let messages = request["messages"].as_array().expect("live messages");
+    let (start, calls) = messages
+        .iter()
+        .enumerate()
+        .find_map(|(i, msg)| Some((i, msg["tool_calls"].as_array()?)))
+        .expect("second read calls in raw tail");
+    assert_eq!(calls.len(), 3);
+    let mut tokens = 0;
+    for (index, call) in calls.iter().enumerate() {
+        let id = format!("read-two-{index}");
+        assert_eq!(body.matches(&id).count(), 2);
+        assert_eq!(call["id"], id);
+        let result = &messages[start + index + 1];
+        assert_eq!(result["role"], "tool");
+        assert_eq!(result["tool_call_id"], id);
+        let output = result["content"].as_str().expect("read result text");
+        assert!(output.chars().count() > 1250);
+        assert!(
+            output.contains(&format!("original-two-{index}")) && output.contains("read-two-done")
+        );
+        tokens += tokens::heuristic(output);
+    }
+    assert!(tokens > 15_000, "raw tail was only {tokens} tokens");
 }
 
 #[tokio::test]
@@ -1225,10 +1566,14 @@ async fn burst_legacy_without_steer_publishes_both_pending_text_and_short_tail()
     let fixture = legacy_during_summary(None).await;
     let checkpoints = fixture.checkpoints().await;
     assert_eq!(checkpoints.len(), 2, "safe continuation should publish");
-    let recent = &checkpoints[1].2;
-    assert!(recent.starts_with("[User]: 禁止覆盖源文件\n"));
-    assert!(recent.contains("read-two-done"));
+    assert_eq!(checkpoints[1].2, "[User]: 禁止覆盖源文件");
     let events = fixture.terminal("session.execution.succeeded").await;
+    assert_read_steps(&events);
+    let requests = fixture.mock.requests.lock().expect("mock request log");
+    let retry = requests.last().expect("retry after overflow");
+    assert_eq!(retry.matches("禁止覆盖源文件").count(), 1);
+    assert_eq!(retry.matches("read-two-done").count(), 3);
+    assert!(retry.contains("read-one-done"));
     let state = &events
         .iter()
         .rev()
@@ -1241,7 +1586,9 @@ async fn burst_legacy_without_steer_publishes_both_pending_text_and_short_tail()
 
 async fn legacy_during_summary(steer: Option<&str>) -> Fixture {
     let fixture = Fixture::new(false, &[42]).await;
-    let inbox = fixture.enqueue_context("resume".into()).await;
+    let inbox = fixture
+        .enqueue_context("resume".into(), Delivery::Queue, None)
+        .await;
     legacy_checkpoint(&fixture).await;
     let runner = read_runner_with_padding(&fixture, "");
     fixture.mock.main.arm();
@@ -1580,6 +1927,25 @@ async fn fold_rechecks_the_checkpoint_before_template_fallback() {
     assert_eq!(after.first(), settled.first(), "the cut is immutable");
     assert!(after[1].1.contains("Objective"));
     assert_eq!(fixture.mock.fold_calls(), 1);
+    fixture.turn(5).await;
+    let requests = fixture.mock.requests.lock().unwrap();
+    for turn in [3, 5] {
+        let body = requests
+            .iter()
+            .find(|body| !is_summary_request(body) && turn_of(body) == turn)
+            .unwrap();
+        assert_eq!(
+            body.matches("session history: 1 folded compartments")
+                .count(),
+            1,
+            "turn {turn} must replay the memory index once"
+        );
+    }
+    assert!(
+        after
+            .iter()
+            .all(|(_, _, recent)| !recent.contains("<context_update>"))
+    );
 }
 
 /// Three consecutive cuts do not grow the checkpoint: the digest is re-derived
@@ -1843,9 +2209,13 @@ async fn burst_admitted_oversize_prompt_folds_only_after_the_answer() {
     bounded(fixture.turn_with_text(1, text)).await;
     let events = fixture.terminal("session.execution.succeeded").await;
     assert_no_fold_notice(&events);
-    let requests = fixture.trace(&[
-        "main", "summary", "summary", "summary", "summary", "summary",
-    ]);
+    let requests = fixture.segment_trace(
+        &[
+            "main", "summary", "summary", "summary", "summary", "summary",
+        ],
+        1..5,
+        "assistant-marker-1",
+    );
     assert!(requests[0].contains("禁止覆盖源文件") && requests[0].contains("end-of-prompt"));
     assert!(requests[1].contains("禁止覆盖源文件"));
     assert!(requests[2].contains("end-of-prompt"));

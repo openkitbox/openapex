@@ -16,6 +16,71 @@ fn checkpoint(status: &str, summary: &str, recent: &str) -> Value {
     row
 }
 
+#[tokio::test]
+async fn pass_tracks_logical_checkpoint_across_folds_and_rejects_missing_coverage()
+-> anyhow::Result<()> {
+    use ox_context::budget::{Budget, BudgetConfig};
+    use ox_core::checkpoint_window::{COVERED_THROUGH, CheckpointWindow};
+    use ox_engine::mctx::cache::McCache;
+    use ox_engine::mctx::pass::{self, PassRequest};
+
+    let db = ox_db::Db::open_in_memory().await?;
+    let cache = McCache::new(db.clone(), "s");
+    let tools = std::sync::Arc::default();
+    let request = |last_seq| PassRequest {
+        db: &db,
+        session_id: "s",
+        project: "/test",
+        last_seq,
+        budget: Budget::derive(BudgetConfig {}, Some(100_000), None),
+        forced: false,
+        run_started: false,
+        calibration: 1.0,
+        provider_id: "provider",
+        model_id: "model",
+        tools: &tools,
+    };
+    let conn = db.acquire().await?;
+    conn.execute("INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('s','p','s','/test','1',1,1)", ()).await?;
+    // The last raw row is still changing at the second marked checkpoint.
+    conn.execute("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('active','s','assistant',11,1,1,?1)", [json!({"time":{"created":1},"content":[]}).to_string()]).await?;
+    for seq in [2, 6, 8, 9] {
+        conn.execute("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?1,'s','skill',?2,1,1,?3)", (format!("raw{seq}"),seq,skill().to_string())).await?;
+    }
+    for (physical, covered) in [(4, 4), (10, 6), (12, 8), (14, 7)] {
+        let mut row = checkpoint("completed", "summary", "");
+        if physical != covered {
+            row["reason"] = json!("idle");
+            row["providerState"] = json!({(COVERED_THROUGH):covered});
+        }
+        let id = format!("summary{physical}");
+        conn.execute("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?1,'s','compaction',?2,1,1,?3)", (id.as_str(), physical,row.to_string())).await?;
+        let pass = pass::run(request(physical.max(9))).await;
+        if covered == 7 {
+            assert!(
+                pass.is_err(),
+                "missing target must not silently hide history"
+            );
+            continue;
+        }
+        pass?;
+        let current = cache.load().await?.unwrap().completed_compaction.unwrap();
+        assert_eq!((current.id, current.seq), (id, covered));
+        let (_, input) = CheckpointWindow::read_prefix(&db, "s", 0, physical.max(9), |_| true)
+            .await?
+            .unwrap();
+        let ordinals: Vec<_> = input.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(
+            ordinals,
+            [4, 6, 8, 9]
+                .into_iter()
+                .filter(|seq| *seq >= covered)
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
 fn skill() -> Value {
     json!({"type": "skill", "id": "after", "time": {"created": 2}, "skill": "s", "name": "n", "text": "after"})
 }

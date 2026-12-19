@@ -3,7 +3,8 @@ use salvo::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use ox_db::Db;
+use ox_core::checkpoint_window::{self, COVERED_THROUGH};
+use ox_db::{Db, WriteTx};
 use ox_schema::event::SessionEventData;
 use ox_schema::id;
 use ox_schema::message::Message;
@@ -50,7 +51,6 @@ pub(crate) async fn export(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
     };
-    messages.retain(settled);
     let mut info = row.info();
     let sanitize = matches!(
         req.query::<String>("sanitize").as_deref(),
@@ -59,21 +59,23 @@ pub(crate) async fn export(req: &mut Request, depot: &mut Depot, res: &mut Respo
     if sanitize {
         sanitize_transfer(&mut info, &mut messages);
     }
-    res.render(Json(
-        json!({ "data": { "info": info, "messages": messages } }),
-    ));
+    let mut response = json!({ "data": {} });
+    response["data"]["info"] = info;
+    response["data"]["messages"] = Value::Array(messages);
+    res.render(Json(response));
 }
 
-/// Every message row of a session, ascending, in the wire shape.
+/// Settled messages in wire order, with coverage expressed in import ordinals.
 async fn export_messages(db: &Db, session_id: &str) -> Result<Vec<Value>> {
     let conn = db.acquire().await?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, type, data FROM session_message WHERE session_id = ?1 ORDER BY seq ASC",
+            "SELECT id, type, data, seq FROM session_message WHERE session_id = ?1 ORDER BY seq ASC",
         )
         .await?;
     let mut rows = stmt.query((session_id,)).await?;
     let mut values = Vec::new();
+    let mut prefix = TransferPrefix::default();
     while let Some(row) = rows.next().await? {
         let message_id = row.get::<String>(0)?;
         let kind = row.get::<String>(1)?;
@@ -81,9 +83,58 @@ async fn export_messages(db: &Db, session_id: &str) -> Result<Vec<Value>> {
         let mut value: Value =
             serde_json::from_str(&data).context("decode session_message.data")?;
         Message::merge_row_columns(&message_id, &kind, &mut value);
-        values.push(value);
+        if prefix.include(row.get(3)?, values.len() as i64 + 1, &mut value)? {
+            values.push(value);
+        }
     }
     Ok(values)
+}
+
+/// Track stable ordinary rows since the last full checkpoint. A checkpoint
+/// itself occupies an ordinal but is never a target, and may follow rows
+/// that the *next* checkpoint will cover.
+#[derive(Default)]
+struct TransferPrefix {
+    targets: Vec<(i64, i64)>,
+    blocked: bool,
+    previous: Option<i64>,
+}
+
+impl TransferPrefix {
+    /// Export maps sparse source sequences to settled ordinals. Import runs
+    /// the same checks with source == ordinal, before creating the session.
+    fn include(&mut self, source: i64, ordinal: i64, message: &mut Value) -> Result<bool> {
+        let keep = settled(message);
+        self.blocked |= !keep;
+        if message["type"] == "compaction" {
+            let covered = checkpoint_window::covered_through(source, message)?;
+            if covered != source {
+                anyhow::ensure!(
+                    self.previous.is_none_or(|prev| covered > prev),
+                    "checkpoint coverage does not advance"
+                );
+                let index = self
+                    .targets
+                    .binary_search_by_key(&covered, |&(seq, _)| seq)
+                    .map_err(|_| anyhow!("checkpoint coverage does not name a stable message"))?;
+                message["providerState"][COVERED_THROUGH] = self.targets[index].1.into();
+            }
+            if message["status"] == "completed" {
+                // Only a full cut covers every earlier row, including blockers.
+                if covered == source {
+                    self.targets.clear();
+                    self.blocked = false;
+                }
+                self.previous = Some(covered);
+            }
+        } else if !self.blocked {
+            self.blocked = !checkpoint_window::settled(message);
+            if !self.blocked {
+                self.targets.push((source, ordinal));
+            }
+        }
+        Ok(keep)
+    }
 }
 
 /// Upstream `isSettled`: a transcript carries only finished work.
@@ -109,12 +160,16 @@ struct ImportBody {
 
 type ImportedRow = (String, String, i64, i64, String);
 
-fn imported_rows(messages: &[Value]) -> Result<Vec<ImportedRow>> {
+fn imported_rows(messages: impl IntoIterator<Item = Value>) -> Result<Vec<ImportedRow>> {
     let mut rows = Vec::new();
-    for value in messages.iter().filter(|message| settled(message)) {
-        let message = Message::from_merged_row(value.clone())
-            .map_err(|_| anyhow!("Invalid message in transcript"))?;
+    let mut prefix = TransferPrefix::default();
+    for mut value in messages {
         let seq = rows.len() as i64 + 1;
+        if !prefix.include(seq, seq, &mut value)? {
+            continue;
+        }
+        let message = Message::from_merged_row(value)
+            .map_err(|_| anyhow!("Invalid message in transcript"))?;
         rows.push((
             message.id().to_owned(),
             message.kind().to_owned(),
@@ -124,6 +179,36 @@ fn imported_rows(messages: &[Value]) -> Result<Vec<ImportedRow>> {
         ));
     }
     Ok(rows)
+}
+
+async fn insert_rows(tx: &WriteTx<'_>, session_id: &str, rows: &[ImportedRow]) -> Result<()> {
+    for (message_id, kind, seq, created, data) in rows {
+        tx.execute(
+            "INSERT INTO session_message
+             (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES (?1,?2,?3,?4,?5,?5,?6)",
+            (
+                message_id.as_str(),
+                session_id,
+                kind.as_str(),
+                *seq,
+                *created,
+                data.as_str(),
+            ),
+        )
+        .await?;
+    }
+    // Direct projection bypasses event allocation. As for a fork, reserve the
+    // copied range atomically without moving an existing watermark backwards.
+    if let Some((_, _, last, _, _)) = rows.last() {
+        tx.execute(
+            "INSERT INTO event_sequence (aggregate_id, seq) VALUES (?1, ?2)
+             ON CONFLICT(aggregate_id) DO UPDATE SET seq = max(seq, excluded.seq)",
+            (session_id, *last),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn cleanup_import(app: &crate::api::AppState, session_id: &str) -> Result<()> {
@@ -191,7 +276,7 @@ pub(crate) async fn import(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }
     }
 
-    let rows = match imported_rows(&body.messages) {
+    let rows = match imported_rows(body.messages) {
         Ok(rows) => rows,
         Err(error) => {
             invalid_request(res, &error.to_string());
@@ -263,33 +348,15 @@ pub(crate) async fn import(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
     };
-    for (message_id, kind, seq, created, data) in &rows {
-        if let Err(error) = tx
-            .execute(
-                "INSERT INTO session_message
-                 (id, session_id, type, seq, time_created, time_updated, data)
-                 VALUES (?1,?2,?3,?4,?5,?5,?6)",
-                (
-                    message_id.as_str(),
-                    session_id.as_str(),
-                    kind.as_str(),
-                    *seq,
-                    *created,
-                    data.as_str(),
-                ),
-            )
-            .await
-        {
-            if let Err(rollback_error) = tx.rollback().await {
-                tracing::error!(error = %rollback_error, session = %session_id, "unable to roll back failed session import");
-            }
-            let cleanup_error = cleanup_import(app, &session_id).await.err();
-            if let Some(cleanup_error) = cleanup_error {
-                tracing::error!(error = %cleanup_error, session = %session_id, "unable to clean up failed session import");
-            }
-            unknown_error(res, &anyhow!("{error}"));
-            return;
+    if let Err(error) = insert_rows(&tx, &session_id, &rows).await {
+        if let Err(rollback_error) = tx.rollback().await {
+            tracing::error!(error = %rollback_error, session = %session_id, "unable to roll back failed session import");
         }
+        if let Err(cleanup_error) = cleanup_import(app, &session_id).await {
+            tracing::error!(error = %cleanup_error, session = %session_id, "unable to clean up failed session import");
+        }
+        unknown_error(res, &error);
+        return;
     }
     let imported_at = id::now_millis();
     let number = |path: &str| body.info.pointer(path).and_then(Value::as_i64);
@@ -599,4 +666,178 @@ fn sanitize_tool_content(content: &mut Value, id: &str) {
     }
     redact_key(map, "uri", "tool-file-uri", id);
     redact_key(map, "name", "tool-file-name", id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ox_core::checkpoint_window::CheckpointWindow;
+    use ox_core::event_bus::EventBus;
+    use ox_schema::support::ForkBoundary;
+
+    fn checkpoint(seq: i64) -> Value {
+        json!({"type":"compaction", "id":format!("fold_{seq}"), "time":{"created":1},
+            "status":"completed", "reason":"idle", "summary":"summary", "recent":"",
+            "providerState":{(COVERED_THROUGH):seq, "other":42}})
+    }
+
+    fn text(id: &str) -> Value {
+        json!({"type":"system", "id":id, "time":{"created":1}, "text":id})
+    }
+
+    async fn seed(messages: impl IntoIterator<Item = (i64, Value)>) -> Result<Db> {
+        let db = Db::open_in_memory().await?;
+        let conn = db.acquire().await?;
+        conn.execute(
+            "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+             VALUES ('parent','project','test','/','1',1,1)", ()
+        ).await?;
+        for (seq, value) in messages {
+            let id = value["id"].as_str().context("missing fixture id")?;
+            let kind = value["type"].as_str().context("missing fixture type")?;
+            conn.execute(
+                "INSERT INTO session_message (id,session_id,type,seq,time_created,time_updated,data)
+                 VALUES (?1,'parent',?2,?3,1,1,json_remove(?4, '$.id', '$.type'))",
+                (id, kind, seq, value.to_string()),
+            )
+            .await?;
+        }
+        drop(conn);
+        Ok(db)
+    }
+
+    #[tokio::test]
+    async fn fork_preserves_sparse_sequences_and_transfer_remaps_coverage() -> Result<()> {
+        let mut legacy = checkpoint(0);
+        legacy["providerState"] = json!({"other":42});
+        let db = seed([
+            (1, json!({"type":"assistant", "id":"unfinished"})),
+            (3, legacy),
+            (7, text("first")),
+            (11, checkpoint(7)),
+            (19, text("second")),
+            (25, json!({"type":"assistant", "id":"active"})),
+            (30, text("tail")),
+            (40, checkpoint(19)),
+        ])
+        .await?;
+        EventBus::new(db.clone())
+            .publish(SessionEventData::SessionForked {
+                session_id: "child".into(),
+                parent_id: "parent".into(),
+                boundary: ForkBoundary::Through {
+                    message_id: "fold_19".into(),
+                },
+                instructions: None,
+                instruction_entries: None,
+            })
+            .await?;
+        let (_, fork) = CheckpointWindow::read_to_end(&db, "child", 0).await?;
+        assert_eq!(
+            fork.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [3, 7, 11, 19, 30, 40]
+        );
+        assert_eq!(fork[5].1["providerState"][COVERED_THROUGH], 19);
+
+        let messages = export_messages(&db, "parent").await?;
+        let rows = imported_rows(messages)?;
+        let copy = seed([]).await?;
+        let tx = copy.begin().await?;
+        insert_rows(&tx, "parent", &rows).await?;
+        tx.commit().await?;
+        let (_, imported) = CheckpointWindow::read_to_end(&copy, "parent", 0).await?;
+        assert_eq!(imported.len(), 6);
+        assert_eq!(imported[4].1["id"], "tail");
+        for (index, expected) in [(0, 1), (2, 2), (5, 4)] {
+            let (seq, data) = &imported[index];
+            assert_eq!(checkpoint_window::covered_through(*seq, data)?, expected);
+            assert_eq!(data["providerState"]["other"], 42);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_full_checkpoints_reset_unsettled_import_tails() -> Result<()> {
+        let messages = |cut| {
+            [
+                text("head"),
+                json!({"type":"assistant", "id":"active"}),
+                cut,
+                text("later"),
+                checkpoint(3),
+            ]
+        };
+        assert!(
+            imported_rows(messages(checkpoint(1))).is_err(),
+            "prefix checkpoint leaves the active row uncovered"
+        );
+        let mut legacy = checkpoint(0);
+        legacy["providerState"] = Value::Null;
+        let rows = imported_rows(messages(legacy))?;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[2].0, "later");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn next_event_follows_directly_imported_rows() -> Result<()> {
+        let db = seed([]).await?;
+        let tx = db.begin().await?;
+        tx.execute(
+            "INSERT INTO event_sequence (aggregate_id,seq) VALUES ('parent',0)",
+            (),
+        )
+        .await?;
+        let rows = imported_rows([text("head"), checkpoint(1)])?;
+        insert_rows(&tx, "parent", &rows).await?;
+        tx.commit().await?;
+        EventBus::new(db.clone())
+            .publish(SessionEventData::SessionSynthetic {
+                session_id: "parent".into(),
+                text: "next".into(),
+                description: None,
+                metadata: None,
+            })
+            .await?;
+        let (_, tail) = CheckpointWindow::read_to_end(&db, "parent", 2).await?;
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].0, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn export_rejects_missing_or_unstable_coverage() -> Result<()> {
+        let shell = || json!({"type":"shell", "id":"running", "status":"running"});
+        let open_tool = json!({"type":"assistant", "id":"tool", "time":{"completed":1},
+            "content":[{"type":"tool", "state":{"status":"running"}}]});
+        for (target, active) in [(6, shell()), (7, shell()), (9, shell()), (9, open_tool)] {
+            let db = seed([
+                (4, text("head")),
+                (7, active),
+                (9, text("later")),
+                (12, checkpoint(target)),
+            ])
+            .await?;
+            assert!(
+                export_messages(&db, "parent").await.is_err(),
+                "target {target}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn import_rejects_invalid_or_unstable_coverage() {
+        for target in [0, 1, 2, 3] {
+            assert!(
+                imported_rows([text("head"), checkpoint(1), checkpoint(target)]).is_err(),
+                "target {target}"
+            );
+        }
+        let running = json!({"type":"assistant", "id":"active"});
+        assert!(
+            imported_rows([running, text("later"), checkpoint(1)]).is_err(),
+            "crosses active row"
+        );
+    }
 }

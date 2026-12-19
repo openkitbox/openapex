@@ -658,19 +658,24 @@ impl ModelCatalog {
         if let Some(key) = &endpoint.api_key {
             request = request.bearer_auth(key);
         }
-        let response = request
-            .send()
-            .await
-            .with_context(|| format!("call GET {url}"))?;
+        // These errors are logged for both shared probes and direct refreshes.
+        // Never retain the URL, response body, or an untrusted source chain.
+        let response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                anyhow::anyhow!("model list request timed out")
+            } else {
+                anyhow::anyhow!("model list transport failed")
+            }
+        })?;
         let status = response.status();
-        let body = response.text().await.context("read the model list")?;
         if !status.is_success() {
-            anyhow::bail!(
-                "GET {url} returned HTTP {status}: {}",
-                body.chars().take(200).collect::<String>()
-            );
+            anyhow::bail!("model list HTTP {}", status.as_u16());
         }
-        parse_list(&body)
+        let body = response
+            .text()
+            .await
+            .map_err(|_| anyhow::anyhow!("model list read failed"))?;
+        parse_list(&body).map_err(|_| anyhow::anyhow!("invalid model list"))
     }
 
     fn merge_entries(
@@ -1132,4 +1137,56 @@ impl ModelRow {
             supported_reasoning_levels,
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn model_catalog_failures_never_include_urls_bodies_or_error_sources() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mut config = LlmConfig::default();
+    config.providers.insert(
+        "mock".into(),
+        crate::config::ProviderConfig {
+            base_url: format!("http://{}/private-url", listener.local_addr().unwrap()),
+            api_key: None,
+            protocol: None,
+            limits: Default::default(),
+        },
+    );
+    let catalog = ModelCatalog::new(&config);
+    let endpoint = &catalog.endpoints[0];
+    for (response, expected) in [
+        (
+            "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nprivate-body",
+            "model list HTTP 403",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nprivate-body",
+            "invalid model list",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\nprivate-body",
+            "model list read failed",
+        ),
+    ] {
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            socket.write_all(response.as_bytes()).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(catalog.fetch_endpoint(endpoint), serve);
+        let error = result.err().expect("mock returns an invalid model list");
+        assert_eq!(format!("{error:#}"), expected);
+    }
+    drop(listener);
+    let error = catalog
+        .fetch_endpoint(endpoint)
+        .await
+        .err()
+        .expect("closed listener");
+    assert_eq!(format!("{error:#}"), "model list transport failed");
 }

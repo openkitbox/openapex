@@ -309,9 +309,10 @@ async fn latest_seq(db: &ox_db::Db, session_id: &str) -> Result<i64> {
     Ok(seq)
 }
 
-/// Upstream `messageEntries`: history starts at the latest completed
-/// compaction row, so the checkpoint replaces everything before it. Shared
-/// by `build_chat_messages` and the instruction wire fold.
+/// Index into *logical* history, never physical event order. The loaders
+/// place the latest checkpoint at its coverage point before discarding seq;
+/// older checkpoints do not participate. Rendering, context updates and
+/// instruction replay all use this same boundary.
 ///
 /// The answer is an *index into the rows it was given*, and 0 reads as "no
 /// completed checkpoint here" (the render starts at the first row either way).
@@ -393,7 +394,7 @@ fn effective_end_ms(message: &Message) -> i64 {
 }
 
 /// Build the OpenAI message list: the static system layer, the frozen
-/// instruction layer, then the session transcript in `seq` order. An empty
+/// instruction layer, then the logical checkpoint and raw tail. An empty
 /// instruction layer is filtered (upstream `baseTranscript`).
 ///
 /// Mapping (upstream `to-llm-message.ts`):

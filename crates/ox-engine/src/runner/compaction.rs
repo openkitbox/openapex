@@ -30,9 +30,11 @@
 //! user message instead of the compacted transcript.
 //!
 //! As in OpenCode's `buildPrompt(true)`, the previous checkpoint is input,
-//! not a list of bullets to restore after the update. Unlike its `keepID`,
-//! ox serializes unseen visible rows into `recent`; a quiet template fold also
-//! protects the live prompt from the summarized snapshot until its turn ends.
+//! not a list of bullets to restore after the update. A quiet template fold
+//! replaces only its stable prefix: `recent` protects pending prompts, while
+//! everything newer stays raw. Only the strict cut serializes its entire tail.
+
+mod segments;
 
 use anyhow::Result;
 use ox_context::budget::Budget;
@@ -46,6 +48,7 @@ use ox_schema::support::{ModelRef, Record, SessionError};
 use tokio_util::sync::CancellationToken;
 
 use super::compression::{failure_description, fold_pressure};
+use super::context_updates;
 use super::drain::DrainCtx;
 use super::fold_input;
 use super::historian_trigger;
@@ -358,22 +361,44 @@ impl SummaryBudget<'_> {
 #[error("media input cannot be estimated")]
 struct UnsupportedMedia;
 
+/// Summary admission errors never carry provider bodies, endpoint URLs or
+/// request text into session errors or the quiet fold's diagnostics.
+#[derive(Debug, thiserror::Error)]
+enum AdmissionFailure {
+    #[error("model catalog refresh failed")]
+    Refresh,
+    #[error("model catalog refresh timed out")]
+    Timeout,
+    #[error("shared context capacity is unknown")]
+    UnknownCapacity,
+}
+
+const CATALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `refresh_if_stale` is a no-op on a fresh snapshot. Otherwise join the
+/// catalog's discovery slot; the limit includes both queue and network time.
+async fn refresh_for_summary(
+    catalog: &ox_llm::model_catalog::ModelCatalog,
+    budget: std::time::Duration,
+) -> Result<()> {
+    tokio::time::timeout(budget, catalog.refresh_if_stale())
+        .await
+        .map_err(|_| AdmissionFailure::Timeout)?
+        .map_err(|_| AdmissionFailure::Refresh)?;
+    Ok(())
+}
+
 /// Apply admission and output reservation to the actual compaction request.
-fn apply_compaction_budget(
-    ctx: &DrainCtx,
+async fn apply_compaction_budget(
+    catalog: &ox_llm::model_catalog::ModelCatalog,
     request: &mut ChatRequest,
     provider: &str,
     ladder: &mut OverflowLadder,
+    ratio: f64,
+    refresh_budget: std::time::Duration,
 ) -> anyhow::Result<()> {
-    let limits = ctx
-        .model_catalog
-        .runtime_limits_for(Some(provider), &request.model)?;
-    let ratio = crate::mctx::calibration::ratio_for(
-        &ctx.calibrations,
-        &ctx.session_id,
-        provider,
-        &request.model,
-    );
+    refresh_for_summary(catalog, refresh_budget).await?;
+    let limits = catalog.runtime_limits_for(Some(provider), &request.model)?;
     admit(request, limits, ratio)?;
     if ladder.base_max_tokens.is_none() && ladder.shrink_step == 0 {
         ladder.base_max_tokens = request.max_tokens;
@@ -387,11 +412,11 @@ fn admit(
     ratio: f64,
 ) -> Result<()> {
     if limits.stale {
-        anyhow::bail!("catalog limits are stale");
+        return Err(AdmissionFailure::Refresh.into());
     }
     let window = limits.shared_context.tokens();
     if window.is_none() {
-        anyhow::bail!("shared context capacity is unknown");
+        return Err(AdmissionFailure::UnknownCapacity.into());
     }
     // Reserve the summary's reply before admission so the guarded input fits
     // *with* that reply. An existing cap from a previous rung is a requested
@@ -750,14 +775,13 @@ pub(crate) async fn summarize(
     model: &ModelRef,
     session_model: &ModelRef,
 ) -> std::result::Result<String, SessionError> {
-    let mut run = SummaryRun::new(SummarySender {
+    let run = SummaryRun::new(SummarySender {
         ctx,
         provider: &model.provider_id,
         quiet: false,
     });
-    // Explicit compaction may wait for discovery, but never a quiet fold.
-    ctx.model_catalog
-        .refresh_if_stale()
+    // Preview the head using the same fresh limits as the send path.
+    refresh_for_summary(&ctx.model_catalog, CATALOG_WAIT)
         .await
         .map_err(admission_error)?;
     let same_model = same_session_model(model, session_model);
@@ -814,7 +838,7 @@ pub(crate) async fn summarize(
         } else {
             None
         };
-        let context_update = crate::runner::context_updates::preview(
+        let context_update = context_updates::preview(
             &ctx.db,
             &ctx.session_id,
             head.context_snapshot.as_deref(),
@@ -855,7 +879,7 @@ pub(crate) async fn summarize(
                 layout,
             },
             true,
-            &mut run,
+            &run,
         )
         .await
     } else {
@@ -875,7 +899,7 @@ pub(crate) async fn summarize(
                 layout,
             },
             true,
-            &mut run,
+            &run,
         )
         .await
     }
@@ -944,19 +968,19 @@ impl SummaryWire {
 /// One allowance covers every chunk, merge, admission probe and re-ask.
 struct SummaryRun<A> {
     sender: A,
-    remaining: usize,
+    remaining: std::sync::atomic::AtomicUsize,
 }
 
 impl<A: AskSummary> SummaryRun<A> {
     fn new(sender: A) -> Self {
         Self {
             sender,
-            remaining: MAX_SUMMARY_ATTEMPTS,
+            remaining: MAX_SUMMARY_ATTEMPTS.into(),
         }
     }
 
     async fn ask(
-        &mut self,
+        &self,
         request: &mut ChatRequest,
         wire: SummaryWire,
         emit: bool,
@@ -970,10 +994,12 @@ impl<A: AskSummary> SummaryRun<A> {
         prepare_first_attempt(request, shape);
         let mut nudged = false;
         loop {
-            self.remaining = self
-                .remaining
-                .checked_sub(1)
-                .ok_or_else(|| unknown_error("Compaction exceeded its request limit"))?;
+            // Both lanes borrow the same run. This ticket only counts attempts;
+            // no other data is published by the counter.
+            use std::sync::atomic::Ordering::Relaxed;
+            self.remaining
+                .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .map_err(|_| request_limit())?;
             match self.sender.ask(request, wire, emit, &mut ladder).await {
                 Err(error) if error.kind == "compaction.overflow" && ladder.descend(request) => {
                     continue;
@@ -1002,9 +1028,9 @@ impl<A: AskSummary> SummaryRun<A> {
     }
 }
 
-trait AskSummary {
+trait AskSummary: Sync {
     fn ask(
-        &mut self,
+        &self,
         request: &mut ChatRequest,
         wire: SummaryWire,
         emit: bool,
@@ -1021,7 +1047,7 @@ struct SummarySender<'a> {
 
 impl AskSummary for SummarySender<'_> {
     async fn ask(
-        &mut self,
+        &self,
         request: &mut ChatRequest,
         wire: SummaryWire,
         emit: bool,
@@ -1035,18 +1061,45 @@ const TOO_LARGE: &str = "compaction.capacity";
 const MAX_SUMMARY_ATTEMPTS: usize = 512;
 const MAX_REDUCTIONS: usize = 8;
 
-fn admission_error(error: anyhow::Error) -> SessionError {
+fn request_limit() -> SessionError {
+    summary_error(
+        "compaction.request-limit",
+        "Compaction exceeded its request limit",
+    )
+}
+
+fn summary_error(kind: &str, message: &'static str) -> SessionError {
     SessionError {
-        kind: if recoverable_admission(&error) {
-            TOO_LARGE
-        } else {
-            "compaction.admission"
-        }
-        .to_owned(),
-        message: format!("compaction request was not admitted: {error:#}"),
+        kind: kind.into(),
+        message: message.into(),
         status: None,
         response: None,
     }
+}
+
+fn admission_error(error: anyhow::Error) -> SessionError {
+    let (kind, message) = match error.downcast_ref::<AdmissionFailure>() {
+        Some(AdmissionFailure::Refresh) => {
+            ("compaction.catalog-refresh", "Model catalog refresh failed")
+        }
+        Some(AdmissionFailure::Timeout) => (
+            "compaction.catalog-timeout",
+            "Model catalog refresh timed out",
+        ),
+        Some(AdmissionFailure::UnknownCapacity) => (
+            "compaction.unknown-capacity",
+            "Shared context capacity is unknown",
+        ),
+        None if error.is::<UnsupportedMedia>() => {
+            ("compaction.media", "Media input cannot be estimated")
+        }
+        None if recoverable_admission(&error) => (TOO_LARGE, "Compaction exceeds route capacity"),
+        None => (
+            "compaction.admission",
+            "Compaction request was not admitted",
+        ),
+    };
+    summary_error(kind, message)
 }
 
 /// Every candidate, including the original prefix and every merge, goes
@@ -1056,7 +1109,7 @@ async fn bounded_reply(
     mut request: ChatRequest,
     wire: SummaryWire,
     emit: bool,
-    ask: &mut SummaryRun<impl AskSummary>,
+    ask: &SummaryRun<impl AskSummary>,
 ) -> Result<String, SessionError> {
     match ask.ask(&mut request, wire, emit).await {
         Err(error) if error.kind == TOO_LARGE => {}
@@ -1118,7 +1171,7 @@ fn set_body(request: &mut ChatRequest, mut body: Vec<ChatMessage>) {
 async fn reduce_body(
     request: &mut ChatRequest,
     mut body: Vec<ChatMessage>,
-    ask: &mut SummaryRun<impl AskSummary>,
+    ask: &SummaryRun<impl AskSummary>,
 ) -> Result<String, SessionError> {
     let mut pending = Vec::new();
     let mut summaries = String::new();
@@ -1159,7 +1212,7 @@ async fn reduce_text(
     mut text: &str,
     assistant: bool,
     summaries: &mut String,
-    ask: &mut SummaryRun<impl AskSummary>,
+    ask: &SummaryRun<impl AskSummary>,
 ) -> Result<(), SessionError> {
     if text.chars().nth(1).is_none() {
         return Err(unknown_error("Compaction cannot split a single character"));
@@ -1197,7 +1250,7 @@ async fn try_segment(
     request: &mut ChatRequest,
     wire: SummaryWire,
     summaries: &mut String,
-    ask: &mut SummaryRun<impl AskSummary>,
+    ask: &SummaryRun<impl AskSummary>,
 ) -> Result<bool, SessionError> {
     match ask.ask(request, wire, false).await {
         Ok(summary) => {
@@ -1294,10 +1347,22 @@ async fn stream_admitted(
     let ctx = sender.ctx;
     let mut media_fallback = false;
     loop {
-        // Never hold the quiet fold slot waiting for network discovery.
-        // `admit` still refuses stale or missing limits on every actual send.
-        ctx.refresh_catalog();
-        if let Err(error) = apply_compaction_budget(ctx, request, sender.provider, ladder) {
+        let ratio = crate::mctx::calibration::ratio_for(
+            &ctx.calibrations,
+            &ctx.session_id,
+            sender.provider,
+            &request.model,
+        );
+        if let Err(error) = apply_compaction_budget(
+            &ctx.model_catalog,
+            request,
+            sender.provider,
+            ladder,
+            ratio,
+            CATALOG_WAIT,
+        )
+        .await
+        {
             match admission_recovery(
                 ladder.shape,
                 &error,
@@ -1472,7 +1537,7 @@ async fn summarize_transcript(
     ctx: &DrainCtx,
     model: &ModelRef,
     rows: &[Message],
-    run: &mut SummaryRun<SummarySender<'_>>,
+    run: &SummaryRun<SummarySender<'_>>,
 ) -> std::result::Result<String, SessionError> {
     let system_static = ctx.system_static();
     let instructions = summary_instructions(ctx)
@@ -1509,23 +1574,6 @@ async fn summarize_transcript(
     .await
 }
 
-/// The flat summarization of one off-boundary chunk: the transcript is
-/// rendered under the compaction system prompt alone, with no tools. A segment
-/// starts at an arbitrary row, not at the live head boundary, so its bytes
-/// cannot match the live prefix — pretending otherwise would only produce a
-/// full miss. The global consolidation uses [`summarize_transcript`] instead.
-async fn summarize_flat(
-    ctx: &DrainCtx,
-    model: &ModelRef,
-    messages: Vec<ChatMessage>,
-    run: &mut SummaryRun<SummarySender<'_>>,
-) -> std::result::Result<String, SessionError> {
-    let mut request = summarization_request(model, messages);
-    request.set_routing_session_id(&ctx.session_id);
-    let wire = SummaryWire::flat(&request);
-    bounded_reply(request, wire, false, run).await
-}
-
 /// Render one off-boundary chunk the flat way: summary system prompt, no
 /// working layers, tiered tool outputs.
 fn flat_summary_input(rows: &[Message]) -> Vec<ChatMessage> {
@@ -1548,11 +1596,16 @@ fn flat_summary_input(rows: &[Message]) -> Vec<ChatMessage> {
 /// and, for the newest rows, the verbatim `recent` tail; anything older is
 /// consolidated, not replayed.
 fn segment_details(segments: &[(i64, i64, String)]) -> String {
-    segments
-        .iter()
-        .map(|(start, end, summary)| format!("[seq {start}..{end}]\n{summary}"))
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    use std::fmt::Write as _;
+    let mut input = String::new();
+    for (start, end, summary) in segments {
+        if !input.is_empty() {
+            input.push_str("\n\n");
+        }
+        writeln!(input, "[seq {start}..{end}]").expect("writing to a String cannot fail");
+        input.push_str(summary);
+    }
+    input
 }
 
 /// The template fallback's summarization, hierarchical when the snapshot
@@ -1573,46 +1626,16 @@ async fn summarize_hierarchical(
     rows: Vec<(i64, serde_json::Value)>,
     count_tokens: &(impl Fn(&str) -> usize + Sync),
 ) -> std::result::Result<String, SessionError> {
-    let mut run = SummaryRun::new(SummarySender {
+    let run = SummaryRun::new(SummarySender {
         ctx,
         provider: &model.provider_id,
         quiet: true,
     });
-    // Keep only boundaries after sizing: the fingerprint is independent of the owned rows.
-    let chunks: Vec<_> = chunk_rows(&rows, count_tokens)
-        .into_iter()
-        .map(<[_]>::len)
-        .collect();
-    let single = chunks.len() == 1;
-    if chunks.len() + usize::from(!single) > run.remaining {
-        return Err(unknown_error(
-            "Compaction exceeds its request limit before consolidation",
-        ));
-    }
-    let mut rows = rows.into_iter();
-    let mut segments = Vec::with_capacity(chunks.len());
-    for len in chunks {
-        let chunk = rows
-            .as_slice()
-            .get(..len)
-            .ok_or_else(|| unknown_error("Invalid compaction chunk length"))?;
-        let start = chunk.first().map_or(0, |(seq, _)| *seq);
-        let end = chunk.last().map_or(0, |(seq, _)| *seq);
-        let messages: Vec<_> = rows
-            .by_ref()
-            .take(len)
-            .map(|(_, value)| super::step::decode_row_owned(value))
-            .collect::<Result<_>>()
-            .map_err(|error| unknown_error(error.to_string()))?;
-        let input = flat_summary_input(&messages);
-        drop(messages);
-        let summary = summarize_flat(ctx, model, input, &mut run).await?;
-        if single {
-            return Ok(summary);
-        }
-        segments.push((start, end, summary));
-    }
-    let input = segment_details(&segments);
+    let (input, segment_count) =
+        match segments::summarize(&run, model, &ctx.session_id, rows, count_tokens).await? {
+            segments::Output::Single(summary) => return Ok(summary),
+            segments::Output::Consolidate { input, count } => (input, count),
+        };
     let segment_tokens = count_tokens(&input);
     // The global pass: the segment summaries are the transcript. The blocking
     // path picks UPDATE_PROMPT when its rows carry a completed checkpoint;
@@ -1632,14 +1655,14 @@ async fn summarize_hierarchical(
         text: input,
         description: None,
     }];
-    let global = summarize_transcript(ctx, model, &region, &mut run).await?;
+    let global = summarize_transcript(ctx, model, &region, &run).await?;
     // The consolidation is the checkpoint. The segment count is the one number
     // that says whether the fold's input range was right: an incremental fold
     // sees one or two segments, and a rising count means it is re-reading rows
     // an earlier fold already folded.
     tracing::debug!(
         session = %ctx.session_id,
-        segments = segments.len(),
+        segments = segment_count,
         segment_tokens,
         summary_tokens = count_tokens(&global),
         "hierarchical fold consolidated"
@@ -1806,21 +1829,18 @@ async fn latest_seq(db: &Db, session_id: &str) -> Result<i64> {
     Ok(row.get::<i64>(0)?)
 }
 
-/// Read the boundary and its identity from the same snapshot.
-async fn last_checkpoint(db: &Db, session_id: &str) -> Result<(i64, Option<String>)> {
-    let conn = db.acquire().await?;
-    let mut rows = conn
-        .query(
-            "SELECT seq, id FROM session_message
-             WHERE session_id = ?1 AND type = 'compaction'
-               AND json_extract(data, '$.status') = 'completed'
-             ORDER BY seq DESC, id DESC LIMIT 1",
-            [session_id],
-        )
-        .await?;
-    match rows.next().await? {
-        Some(row) => Ok((row.get(0)?, Some(row.get(1)?))),
-        None => Ok((-1, None)),
+/// The summary request has no lossless representation of attachments. Stop
+/// at the first such row even if its turn has already ended. Tool size alone
+/// is not a barrier: the summary input has its own bounded tool renderer.
+pub(super) fn representable(row: &serde_json::Value) -> bool {
+    match row["type"].as_str() {
+        Some("user") => plain_user_text(row).is_some(),
+        Some("assistant") => row["content"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .all(|part| part["type"] != "tool" || text_only_tool(part))
+        }),
+        _ => true,
     }
 }
 
@@ -1871,8 +1891,7 @@ enum PendingBoundary {
 }
 
 impl PendingBoundary {
-    /// Apply the same rule to snapshot rows and unseen rows of the active
-    /// turn. A direct user retires legacy text. After an unfinished step it
+    /// A direct user retires legacy text. After an unfinished step it
     /// may be a steer: neither reviving old grants nor dropping limits is safe.
     fn carry(
         mut self,
@@ -1915,6 +1934,30 @@ impl Recent {
         }
         marker
     }
+}
+
+/// A synthetic prompt is consumed by a reply, not by another steer in
+/// the same drain. Keep the batch raw rather than turning a one-step
+/// continuation into a standing instruction in pending user text.
+fn pending_synthetic(rows: &[(i64, serde_json::Value)]) -> Option<usize> {
+    let mut pending = None;
+    for (index, (_, row)) in rows.iter().enumerate().rev() {
+        if row["type"] == "idle"
+            || (row["type"] == "assistant"
+                && row["content"]
+                    .as_array()
+                    .is_some_and(|parts| !parts.is_empty()))
+        {
+            break;
+        }
+        if row["type"] == "synthetic"
+            && context_updates::row_marker(row).is_none()
+            && row["text"] != ""
+        {
+            pending = Some(index);
+        }
+    }
+    pending
 }
 
 /// Unlike magic-context's last-prompt floor, a drain can deliver several
@@ -2027,7 +2070,7 @@ fn recent_row_text(row: &serde_json::Value) -> Option<String> {
                         interrupted |=
                             !part["time"].is_null() && part["time"]["completed"].is_null();
                     }
-                    "tool" if recent_tool_fits(part) => visible = true,
+                    "tool" if text_only_tool(part) => visible = true,
                     _ => return None,
                 }
             }
@@ -2048,7 +2091,7 @@ fn recent_row_text(row: &serde_json::Value) -> Option<String> {
     })
 }
 
-fn recent_tool_fits(part: &serde_json::Value) -> bool {
+fn text_only_tool(part: &serde_json::Value) -> bool {
     let state = &part["state"];
     match state["status"].as_str() {
         Some("completed") => state["content"].as_array().is_some_and(|items| {
@@ -2140,52 +2183,56 @@ fn recent_row_text_with(
     })
 }
 
+#[test]
+fn only_stable_text_can_ride_a_cut_or_enter_a_template() {
+    use serde_json::json;
+    for row in [
+        json!({"type":"assistant","content":[{"type":"text","text":"partial"}],"time":{"created":1}}),
+        json!({"type":"shell","status":"running"}),
+        json!({"type":"user","text":"see photo","files":[{"url":"image"}]}),
+        json!({"type":"assistant","time":{"completed":2},"content":[{"type":"tool","state":{"status":"completed","content":[{"type":"file"}]}}]}),
+    ] {
+        assert!(
+            !ox_core::checkpoint_window::settled(&row) || !representable(&row),
+            "unsafe prefix row: {row}"
+        );
+        assert!(
+            head_recent(0, &[(1, row)], &str::len).is_none(),
+            "strict cut cannot skip or replace a live row"
+        );
+    }
+}
+
 /// Carry every visible row or decline: partial tails are never published.
 fn head_recent(
+    covered: i64,
     tail: &[(i64, serde_json::Value)],
     count_tokens: &dyn Fn(&str) -> usize,
 ) -> Option<Recent> {
-    render_tail(String::new(), None, tail, active_start(tail), count_tokens)
-}
-
-/// A turn boundary retires only the prompts already seen by the summarizer.
-/// All unseen rows must fit, but only the active suffix will be protected
-/// when this checkpoint itself becomes summary input.
-fn append_recent(
-    mut pending: Recent,
-    tail: &[(i64, serde_json::Value)],
-    count_tokens: &dyn Fn(&str) -> usize,
-) -> Result<Option<Recent>, SummaryFailure> {
     let start = active_start(tail);
-    let carried = if start == 0 && !pending.text.is_empty() {
-        pending.boundary.carry(tail)?
-    } else {
-        None
-    };
-    if carried.is_none() {
-        pending.text.clear();
+    if pending_synthetic(tail).is_some() {
+        return None; // Only a prefix checkpoint can retain a raw tail.
     }
-    Ok(render_tail(
-        pending.text,
-        carried,
-        tail,
-        start,
-        count_tokens,
-    ))
-}
-
-fn render_tail(
-    mut recent: String,
-    mut boundary: Option<PendingBoundary>,
-    tail: &[(i64, serde_json::Value)],
-    start: usize,
-    count_tokens: &dyn Fn(&str) -> usize,
-) -> Option<Recent> {
+    let mut recent = String::new();
+    let mut boundary = None;
     let mut remaining = RECENT_KEEP_TOKENS;
-    if !recent.is_empty() {
-        remaining = remaining.checked_sub(count_tokens(&recent).saturating_add(1))?;
-    }
-    for (index, (_, row)) in tail.iter().enumerate() {
+    for (index, (physical, row)) in tail.iter().enumerate() {
+        if !ox_core::checkpoint_window::settled(row) {
+            return None;
+        }
+        // A previous prefix may physically trail the head that already
+        // represents it. Keep its bytes in the strict fingerprint, not recent.
+        if row["type"] == "compaction"
+            && row["status"] == "completed"
+            && ox_core::checkpoint_window::covered_through(*physical, row).ok()? <= covered
+        {
+            continue;
+        }
+        // Flattening an update loses its marker. Let the baseline owner
+        // deliver the snapshot once when it sees the cut on reload.
+        if context_updates::row_marker(row).is_some() {
+            continue;
+        }
         if row["type"] == "user" {
             let before = recent.len();
             remaining = append_user(&mut recent, row, remaining, count_tokens).ok()?;
@@ -2458,6 +2505,7 @@ pub(crate) async fn fold_for_budget(
         return BudgetFold::Cancelled;
     }
     if !claim_fold_slot(&ctx.fold_in_flight) {
+        tracing::debug!(name: "ox.fold.wait", session = %ctx.session_id, "waiting for in-flight fold before rebuilding request");
         // MC's completion_wait_budget gives the owner a minute to settle.
         // Here one deadline covers the whole model chain, not one per try.
         return wait_for_fold_slot(
@@ -2502,18 +2550,17 @@ async fn log_background_fold(ctx: &DrainCtx, result: Result<Option<FoldStats>>) 
                 tracing::warn!(session = %ctx.session_id, error = %failure, "background fold failed");
                 return BudgetFold::SummaryFailed(failure.0);
             }
-            let message = error.to_string();
-            tracing::warn!(session = %ctx.session_id, error = %message, "background fold failed");
+            let message = "checkpoint preparation or publication failed";
+            tracing::warn!(session = %ctx.session_id, error = message, "background fold failed");
             let notice = SessionEventData::SessionSynthetic {
                 session_id: ctx.session_id.clone(),
                 text: String::new(),
-                description: Some(failure_description("fold", &message)),
+                description: Some(failure_description("fold", message)),
                 metadata: None,
             };
-            if let Err(publish) = ctx.bus.publish(notice).await {
+            if ctx.bus.publish(notice).await.is_err() {
                 tracing::warn!(
                     session = %ctx.session_id,
-                    error = %publish,
                     "publish the fold failure notice failed"
                 );
             }
@@ -2620,13 +2667,36 @@ async fn run_background_fold(
 #[error("fold cancelled")]
 struct FoldCancelled;
 
+/// Pressure folds need a known session denominator. Recovery has no pressure
+/// gate and still admits the actual summary route separately.
+fn pressure_allows_fold(budget: &Budget, pressure: Option<i64>) -> Result<bool, SummaryFailure> {
+    if pressure.is_none() {
+        return Ok(true);
+    }
+    if budget.fold_threshold.is_none() {
+        return Err(SummaryFailure("session input capacity is unknown"));
+    }
+    Ok(fold_pressure(budget, pressure, 0).is_some())
+}
+
 /// One checkpoint writer. Prefer a completion-free cut. With no usable cut,
 /// summarize only the uncovered range, without waiting for the historian.
 async fn prepare_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Option<FoldDraft>> {
     let started_at = std::time::Instant::now();
 
     let latest = latest_seq(&ctx.db, &ctx.session_id).await?;
-    let (checkpoint, id) = last_checkpoint(&ctx.db, &ctx.session_id).await?;
+    let (checkpoint, id, archive_before) = {
+        let conn = ctx.db.acquire().await?;
+        match crate::mctx::budget::latest_checkpoint(&conn, &ctx.session_id).await? {
+            Some(item) => {
+                // The legacy fence excludes the checkpoint row itself. A
+                // marked boundary names the final eligible raw row instead.
+                let before = item.physical.min(item.covered.saturating_add(1));
+                (item.covered, Some(item.id), before)
+            }
+            None => (-1, None, -1),
+        }
+    };
     if latest <= checkpoint
         || (!matches!(trigger, FoldTrigger::Recovery)
             && has_running_compaction(&ctx.db, &ctx.session_id).await?)
@@ -2677,8 +2747,14 @@ async fn prepare_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Option<Fol
             None,
         ),
     };
+    // A stale window would erase the pressure threshold and silently skip
+    // the fold before it reaches request admission. Resolve the model and
+    // size the checkpoint against the refreshed snapshot as well.
+    refresh_for_summary(&ctx.model_catalog, CATALOG_WAIT)
+        .await
+        .map_err(|error| summary_failure(admission_error(error)))?;
     let budget = ctx.budget_for(&session_model, ctx.system_static().len());
-    if pressure.is_some() && fold_pressure(&budget, pressure, 0).is_none() {
+    if !pressure_allows_fold(&budget, pressure)? {
         return Ok(None);
     }
     let model =
@@ -2692,7 +2768,6 @@ async fn prepare_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Option<Fol
     );
     let count_tokens = crate::mctx::tokens::counter_fn(ratio);
     let mut covered = floor;
-    let mut start = checkpoint;
     if ctx.config.magic_context.enabled {
         let compartments = crate::mctx::compartments::load(&ctx.db, &ctx.session_id).await?;
         covered = compartments
@@ -2720,18 +2795,25 @@ async fn prepare_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Option<Fol
                     },
                 }));
             }
-            start = covered.saturating_add(1);
         }
     }
-    let mut result =
-        template_fold(ctx, model, budget, latest, start, started_at, &count_tokens).await?;
+    let mut result = template_fold(
+        ctx,
+        model,
+        budget,
+        latest,
+        covered,
+        started_at,
+        &count_tokens,
+    )
+    .await?;
     if ctx.config.magic_context.enabled
         && checkpoint > covered
         && let (Some(draft), Some(pressure)) = (&mut result, pressure)
     {
         draft.stats.backlog = Some(Box::new(ArchiveBacklog {
             floor: covered,
-            before: checkpoint,
+            before: archive_before,
             pressure,
             budget,
             session_model,
@@ -2777,7 +2859,7 @@ async fn cut_tail(
     // with no carrier — `recent` is empty only when no row exists past
     // `covered`.
     let (window, tail) = CheckpointWindow::read_to_end(&ctx.db, &ctx.session_id, covered).await?;
-    let Some(recent) = head_recent(&tail, count_tokens) else {
+    let Some(recent) = head_recent(covered, &tail, count_tokens) else {
         tracing::info!(session = %ctx.session_id, "background fold cut declined: unseen tail cannot be carried verbatim");
         return Ok(None);
     };
@@ -2795,57 +2877,73 @@ async fn generate_summary(
     generate: impl Future<Output = Result<String, SessionError>>,
 ) -> Result<String, SummaryFailure> {
     let deadline = tokio::time::Instant::now() + budget;
+    if budget.is_zero() {
+        return Err(SummaryFailure("summary generation timed out"));
+    }
     match tokio::time::timeout_at(deadline, generate).await {
-        Ok(result) if tokio::time::Instant::now() < deadline => result.map_err(|error| {
-            SummaryFailure(match error.kind.as_str() {
-                "compaction.provider" => "summary provider failed",
-                "compaction.overflow" => "summary provider rejected the input size",
-                "compaction.output-limit" => "summary exceeded its output byte budget",
-                "compaction.failed" => "invalid summary completion or template",
-                "compaction.admission" | TOO_LARGE => "summary request not admitted",
-                _ => "summary preparation or reduction failed",
-            })
-        }),
+        Ok(result) if tokio::time::Instant::now() < deadline => result.map_err(summary_failure),
         _ => Err(SummaryFailure("summary generation timed out")),
     }
 }
 
-/// The fold's template path (plan D6 item 4): summarize the snapshot from the
-/// previous checkpoint onward, carry the mid-fold tail in `recent`, settle the
-/// row quietly. Every fallback lands here, including a stalled head.
-///
-/// The input is incremental: the read starts at the newest completed
-/// checkpoint row (`start - 1`, so the row itself is included) and stops at
-/// the snapshot. That row renders as the `<conversation-checkpoint>` user
-/// message — the previous summary plus its verbatim tail — exactly the
-/// transcript the *next* step would send, and exactly upstream's `[S1 + tail]`
-/// shape (its `previous` argument is the same thing). Loading from the
-/// beginning of the session instead re-summarized content that was already
-/// folded: one hidden completion per re-covered segment, and a checkpoint that
-/// published every segment's summary for ever (see [`segment_details`]).
-///
-/// `start` is the real checkpoint on the headless path; an over-budget cut
-/// passes the first row after the head's coverage (`covered + 1`) instead so
-/// rows already represented by m0 are not summarized or appended again.
+fn summary_failure(error: SessionError) -> SummaryFailure {
+    SummaryFailure(match error.kind.as_str() {
+        "compaction.provider" => "summary provider failed",
+        "compaction.overflow" => "summary provider rejected the input size",
+        "compaction.output-limit" => "summary exceeded its output byte budget",
+        "compaction.failed" => "invalid summary completion or template",
+        "compaction.catalog-refresh" => "summary catalog refresh failed",
+        "compaction.catalog-timeout" => "summary catalog refresh timed out",
+        "compaction.unknown-capacity" => "summary shared context capacity is unknown",
+        "compaction.media" => "summary media cannot be estimated",
+        "compaction.request-limit" => "summary request limit exhausted",
+        TOO_LARGE => "summary exceeds route capacity",
+        "compaction.admission" => "summary request not admitted",
+        _ => "summary preparation or reduction failed",
+    })
+}
+
+/// Replace only the stable prefix visible at startup. The read supplies the
+/// previous checkpoint at its logical boundary unless the head represents
+/// it already. Only protected prompts from this input ride `recent`; active
+/// and mid-fold rows stay raw even when the new event lands after them.
 async fn template_fold(
     ctx: &DrainCtx,
     model: ModelRef,
     budget: Budget,
     snapshot: i64,
-    start: i64,
+    floor: i64,
     started_at: std::time::Instant,
     count_tokens: &(impl Fn(&str) -> usize + Send + Sync),
 ) -> Result<Option<FoldDraft>> {
-    // `start - 1` keeps the start row itself in the input (`start` is the
-    // negative sentinel when the session has none, and the subtraction stays
-    // exact for any real ordinal); `snapshot` ends it, because D4 says the
-    // summary describes only rows that existed now — rows that land while it
-    // streams are carried verbatim in `recent` (I5).
-    let (summarized, rows) =
-        CheckpointWindow::read(&ctx.db, &ctx.session_id, start - 1, snapshot).await?;
-    let pending = pending_recent(&rows, count_tokens)?;
+    let Some((mut window, mut rows)) =
+        CheckpointWindow::read_prefix(&ctx.db, &ctx.session_id, floor, snapshot, representable)
+            .await?
+    else {
+        return Ok(None);
+    };
+    // Re-read only when a synthetic would be swallowed: truncating `rows`
+    // alone would leave the checkpoint covering the omitted raw tail. Keep
+    // the original snapshot since a predecessor can physically trail it.
+    if let Some(index) = pending_synthetic(&rows) {
+        let stop = rows[index].1["id"].take();
+        drop(rows);
+        let Some(prefix) =
+            CheckpointWindow::read_prefix(&ctx.db, &ctx.session_id, floor, snapshot, |row| {
+                row["id"] != stop && representable(row)
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        (window, rows) = prefix;
+        if pending_synthetic(&rows).is_some() {
+            return Ok(None);
+        }
+    }
+    let recent = pending_recent(&rows, count_tokens)?;
     let summary = generate_summary(
-        HISTORIAN_COMPLETION_TIMEOUT,
+        HISTORIAN_COMPLETION_TIMEOUT.saturating_sub(started_at.elapsed()),
         summarize_hierarchical(ctx, &model, rows, count_tokens),
     )
     .await?;
@@ -2853,22 +2951,16 @@ async fn template_fold(
     if !filled(&summary) {
         return Err(SummaryFailure("no summary content fits the fold budget").into());
     }
-    // The tail read fingerprints its own rows, so joining it to the summary
-    // input's interval gives one window ending at the last row this fold read:
-    // `recent` carries the tail verbatim, and the guard refuses a publish if
-    // anything lands past that end — such a row would be in neither the summary
-    // nor `recent`.
-    let (carried, tail) = CheckpointWindow::read_to_end(&ctx.db, &ctx.session_id, snapshot).await?;
-    let Some(recent) = append_recent(pending, &tail, count_tokens)? else {
-        tracing::info!(session = %ctx.session_id, "background fold discarded: unseen tail cannot be carried verbatim");
-        return Ok(None);
-    };
-    drop(tail);
-    let window = summarized.followed_by(carried);
+    // A late user may steer or supersede legacy pending text. Only the
+    // publication transaction can rule that out, including while queued.
+    if !matches!(recent.boundary, PendingBoundary::Known(_)) {
+        window.reject_later_users();
+    }
+    let (start, end) = window.range();
     let stats = FoldStats {
         backlog: None,
         source: FoldSource::Template,
-        rows_before: snapshot.saturating_sub(start),
+        rows_before: end.saturating_sub(start),
         duration_ms: started_at.elapsed().as_millis(),
     };
     Ok(Some(FoldDraft {
@@ -2888,7 +2980,8 @@ async fn template_fold(
 /// compaction owns the session's compaction state, so the result is dropped
 /// wholesale. The event bus re-checks both ownership and `window` — the rows
 /// this checkpoint stands in for — inside the event/projection transaction; a
-/// rewrite inside that window, or any row past its end, discards the result.
+/// rewrite or a changed predecessor discards the result. Strict cuts reject
+/// all appends; a prefix carrying legacy pending text rejects later users.
 /// Returns whether a checkpoint row landed.
 async fn settle_quiet_summary(
     ctx: &DrainCtx,
@@ -2897,7 +2990,10 @@ async fn settle_quiet_summary(
     recent: Recent,
     window: &CheckpointWindow,
 ) -> Result<bool> {
-    let marker = recent.marker();
+    let mut marker = recent.marker();
+    if let Some(covered) = window.covered_through() {
+        ox_core::checkpoint_window::set_covered_through(&mut marker, covered)?;
+    }
     let settled = ctx
         .bus
         .publish_quiet_checkpoint(
@@ -2918,8 +3014,8 @@ async fn settle_quiet_summary(
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     if !settled {
         // The publish's bool cannot say why it refused: a compaction owning the
-        // session, an interval rewritten underneath the fold, a row landing
-        // past the window, or a session row that is gone. Pay one query to
+        // session, a changed predecessor or interval, a strict cut's tail
+        // growing, or a session row that is gone. Pay one query to
         // separate the ownership case — the common one — and let the rest share
         // one line, because the guard reports them alike on purpose. The
         // re-query can race a compaction that ended in between, so treat the
@@ -2938,7 +3034,8 @@ async fn settle_quiet_summary(
                 session = %ctx.session_id,
                 from = window.range().0,
                 to = window.range().1,
-                "background fold discarded: its window was rewritten, a row landed past it, or the session is gone"
+                prefix = window.covered_through().is_some(),
+                "background fold discarded: window, predecessor or session changed"
             );
         }
     }
