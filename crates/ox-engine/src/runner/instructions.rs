@@ -152,7 +152,7 @@ async fn write_persisted(db: &Db, session_id: &str, encoded: &str) -> anyhow::Re
     let key = baseline_key(session_id);
     let now = now_millis();
     let conn = db
-        .acquire()
+        .acquire_write()
         .await
         .context("acquire db for instruction baseline")?;
     conn.execute(

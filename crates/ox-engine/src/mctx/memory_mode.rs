@@ -84,8 +84,8 @@ impl Withheld {
 /// Set the session's switch. `On` deletes the row (the default is implicit),
 /// `Off` writes it; both are idempotent.
 pub async fn set(db: &Db, session_id: &str, mode: MemoryMode) -> Result<()> {
-    let conn = db.acquire().await?;
     let key = ox_schema::support::memory_mode_key(session_id);
+    let conn = db.acquire_write().await?;
     match mode {
         MemoryMode::On => {
             conn.execute("DELETE FROM kv WHERE key = ?1", [key.as_str()])

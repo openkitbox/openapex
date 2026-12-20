@@ -2,8 +2,8 @@
 //!
 //! [`Db`] owns the connection, its pragmas and the versioned schema; every
 //! domain module owns the SQL for its own tables (see the crate's mctx/api
-//! modules) and reaches the driver through [`Db::conn`]. There is no query
-//! wrapper layer: the driver's async API is the API.
+//! modules). Read with [`Db::acquire`], write with [`Db::acquire_write`] or
+//! [`Db::begin`]. There is no query wrapper layer.
 //!
 //! The upstream-compatible table/column names are kept verbatim so the schema
 //! stays recognisable against opencode v2's, but ox runs its own database file
@@ -13,12 +13,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use tokio::sync::{Mutex, MutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use turso::{Builder, Connection};
 
 /// The SQL driver, re-exported so domain crates can name its types
 /// (`ox_db::turso::Row`, …) without declaring a dependency on it.
 pub use turso;
+
+#[cfg(test)]
+mod tests;
 
 /// Embedded upstream-compatible schema (opencode v2), migration version 1.
 /// Idempotent within itself: every statement uses `IF NOT EXISTS` (so it is
@@ -681,8 +684,7 @@ pub struct Db {
     /// The ephemeral database file behind [`Db::open_in_memory`], deleted when
     /// the handle goes away.
     ephemeral: Option<Arc<EphemeralFile>>,
-    /// One writer at a time. ox's transactions are short, and serializing them
-    /// here keeps `BEGIN IMMEDIATE` from ever meeting a busy database.
+    /// Serialize autocommit writes and explicit transactions before checkout.
     write_gate: Arc<Mutex<()>>,
     cleanup: Arc<std::sync::Mutex<Cleanup>>,
 }
@@ -863,12 +865,24 @@ impl Db {
         Ok(db)
     }
 
-    /// Borrow a connection for the duration of one operation.
+    /// Borrow a connection for a read, without waiting for the write gate.
     ///
     /// The guard derefs to [`Connection`] and returns the connection to the
     /// pool on drop; holding it longer than a single operation is what makes
     /// concurrent use impossible.
     pub async fn acquire(&self) -> Result<Conn<'_>> {
+        self.checkout(None).await
+    }
+
+    /// Borrow a connection for an autocommit write. Drop it before requesting
+    /// another write or transaction: both wait for the same non-reentrant gate.
+    pub async fn acquire_write(&self) -> Result<Conn<'_>> {
+        // Queued writers must not consume the pool's read capacity.
+        let gate = Arc::clone(&self.write_gate).lock_owned().await;
+        self.checkout(Some(gate)).await
+    }
+
+    async fn checkout(&self, gate: Option<OwnedMutexGuard<()>>) -> Result<Conn<'_>> {
         let permit = Arc::clone(&self.permits)
             .acquire_owned()
             .await
@@ -891,8 +905,11 @@ impl Db {
         }
         Ok(Conn {
             db: self,
-            conn: Some(conn),
-            _permit: permit,
+            lease: Some(Lease {
+                conn,
+                _permit: permit,
+                gate,
+            }),
         })
     }
 
@@ -922,10 +939,9 @@ impl Db {
 
     /// Begin a write transaction, waiting for any other writer.
     pub async fn begin(&self) -> Result<WriteTx<'_>> {
-        let gate = self.write_gate.lock().await;
-        let conn = self.acquire().await?;
+        let conn = self.acquire_write().await?;
         conn.execute("BEGIN IMMEDIATE", ()).await?;
-        Ok(WriteTx { conn, _gate: gate })
+        Ok(WriteTx { conn })
     }
 
     /// Apply pending migrations in version order. Each migration runs in a
@@ -1014,41 +1030,66 @@ impl Drop for EphemeralFile {
 /// A pooled connection, borrowed for one operation.
 pub struct Conn<'a> {
     db: &'a Db,
-    conn: Option<Connection>,
+    lease: Option<Lease>,
+}
+
+// Move these together into cleanup. Field order closes the connection before
+// releasing the permit and gate even if the task is cancelled before polling.
+struct Lease {
+    conn: Connection,
     _permit: OwnedSemaphorePermit,
+    gate: Option<OwnedMutexGuard<()>>,
+}
+
+impl Lease {
+    async fn rollback(
+        self,
+        idle: Arc<Mutex<Vec<Connection>>>,
+        _ephemeral: Option<Arc<EphemeralFile>>,
+    ) -> Result<()> {
+        self.conn.execute("ROLLBACK", ()).await?;
+        drop(self.gate);
+        let mut idle = idle.lock().await;
+        Self::recycle(self.conn, &mut idle);
+        Ok(())
+    }
+
+    fn recycle(conn: Connection, idle: &mut Vec<Connection>) {
+        if idle.len() < MAX_IDLE {
+            idle.push(conn);
+        }
+    }
 }
 
 impl std::ops::Deref for Conn<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Connection {
-        self.conn.as_ref().expect("connection present until drop")
+        &self
+            .lease
+            .as_ref()
+            .expect("connection present until drop")
+            .conn
     }
 }
 
 impl Drop for Conn<'_> {
     fn drop(&mut self) {
-        let Some(conn) = self.conn.take() else {
+        let Some(lease) = self.lease.take() else {
             return;
         };
-        // A writer that failed mid-transaction leaves it open. Settle it before
-        // the connection is reused or released: an open write transaction holds
-        // the database's write lock, and the next writer would wait out its
-        // busy timeout. Rollback is async, so it runs on a task; without a
-        // runtime the connection is simply dropped, and closing it rolls back.
-        let open_transaction = matches!(conn.is_autocommit(), Ok(false));
-        if open_transaction && let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let idle = Arc::clone(&self.db.idle);
-            let ephemeral = self.db.ephemeral.clone();
-            let task = handle.spawn(async move {
-                let _ephemeral = ephemeral;
-                conn.execute("ROLLBACK", ()).await?;
-                let mut idle = idle.lock().await;
-                if idle.len() < MAX_IDLE {
-                    idle.push(conn);
-                }
-                Ok(())
-            });
+        let Ok(autocommit) = lease.conn.is_autocommit() else {
+            // Never pool a connection whose transaction state is unknown.
+            return;
+        };
+        if !autocommit {
+            // The database lock outlives the caller on an error or cancellation.
+            // Without a runtime, close the connection rather than pooling it.
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let task =
+                handle.spawn(lease.rollback(Arc::clone(&self.db.idle), self.db.ephemeral.clone()));
             self.db
                 .cleanup
                 .lock()
@@ -1058,23 +1099,15 @@ impl Drop for Conn<'_> {
             return;
         }
         // `try_lock` is enough: an idle slot is an optimisation.
-        if let Ok(mut idle) = self.db.idle.try_lock()
-            && idle.len() < MAX_IDLE
-        {
-            idle.push(conn);
+        if let Ok(mut idle) = self.db.idle.try_lock() {
+            Lease::recycle(lease.conn, &mut idle);
         }
     }
 }
 
-/// A write transaction: a pooled connection plus the write gate.
-///
-/// Held by one task for the transaction's whole life, so prepared statements
-/// inside it are the only place prepared *writes* may live — outside a
-/// transaction they would be sharing a connection that another task may borrow
-/// at any moment.
+/// A write transaction. Its connection holds the gate through commit or rollback.
 pub struct WriteTx<'a> {
     conn: Conn<'a>,
-    _gate: MutexGuard<'a, ()>,
 }
 
 impl WriteTx<'_> {

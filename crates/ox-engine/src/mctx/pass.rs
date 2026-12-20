@@ -943,7 +943,7 @@ async fn live_boundary_id(db: &Db, session_id: &str, coverage: i64) -> Result<St
 async fn write_kv_int(db: &Db, key: &str, value: i64, what: &str) -> Result<()> {
     let value = value.to_string();
     let now = now_millis();
-    let conn = db.acquire().await?;
+    let conn = db.acquire_write().await?;
     conn.execute(
         "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = ?3",

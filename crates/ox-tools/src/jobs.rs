@@ -849,7 +849,6 @@ fn filter_snapshots(state: &State, filter: JobFilter<'_>) -> Vec<JobSnapshot> {
 }
 
 async fn persist_snapshot(db: &Db, snapshot: &JobSnapshot) -> anyhow::Result<()> {
-    let conn = db.acquire().await?;
     let metadata = snapshot.metadata.to_string();
     let params = (
         snapshot.id.as_str(),
@@ -862,6 +861,7 @@ async fn persist_snapshot(db: &Db, snapshot: &JobSnapshot) -> anyhow::Result<()>
         metadata.as_str(),
         snapshot.generation,
     );
+    let conn = db.acquire_write().await?;
     conn.execute("INSERT INTO job (id, session_id, kind, title, status, started, completed, metadata, generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, kind=excluded.kind, title=excluded.title, status=excluded.status, started=excluded.started, completed=excluded.completed, metadata=excluded.metadata, generation=excluded.generation WHERE excluded.generation > job.generation OR (excluded.generation = job.generation AND job.status = 'running' AND excluded.status <> 'running')", params).await?;
     conn.execute(
         "DELETE FROM job WHERE status <> 'running' AND id NOT IN (SELECT id FROM job WHERE status <> 'running' ORDER BY started DESC LIMIT ?1)",

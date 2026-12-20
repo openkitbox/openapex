@@ -209,7 +209,7 @@ fn normalize_remote(input: &str) -> Option<String> {
 
 /// Record project activity without changing the project's identity metadata.
 pub async fn activate_project(db: &Db, project_id: &str, timestamp: i64) -> Result<()> {
-    let conn = db.acquire().await?;
+    let conn = db.acquire_write().await?;
     conn.execute(
         "UPDATE project SET time_active = ?2, time_updated = time_updated
          WHERE id = ?1 AND time_active <= ?2 - 60000",

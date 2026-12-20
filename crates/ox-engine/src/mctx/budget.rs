@@ -106,15 +106,14 @@ pub(crate) struct InputOrigin<'a> {
 
 impl InputOrigin<'_> {
     pub async fn record(&self, db: &ox_db::Db, session: &str) -> anyhow::Result<()> {
-        let conn = db.acquire().await?;
+        let key = format!("fold-input:{session}");
+        let value = serde_json::to_string(self)?;
+        let now = ox_schema::id::now_millis();
+        let conn = db.acquire_write().await?;
         conn.execute(
             "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = ?3",
-            (
-                format!("fold-input:{session}"),
-                serde_json::to_string(self)?,
-                ox_schema::id::now_millis(),
-            ),
+            (key, value, now),
         )
         .await?;
         Ok(())

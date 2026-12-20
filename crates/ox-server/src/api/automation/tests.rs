@@ -105,6 +105,47 @@ async fn status_changes_report_persisted_snapshots_and_reject_done() -> Result<(
 }
 
 #[tokio::test]
+async fn delete_is_project_scoped_and_waits_for_the_writer() -> Result<()> {
+    use std::time::Duration;
+
+    let (db, host) = host().await?;
+    db.acquire_write().await?.execute(
+        "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+         VALUES ('other','foreign','test','/','1',1,1)",
+        (),
+    ).await?;
+    let store = AutomationStore::new(&db);
+    let created = host.create("owner", &request()).await?;
+    let id = created["id"].as_str().context("missing id")?;
+    let denied = host.delete("other", id).await.expect_err("wrong project");
+    assert_eq!(
+        denied.to_string(),
+        format!("automation {id} does not exist in this project")
+    );
+    assert!(
+        store.get(id).await?.is_some(),
+        "foreign delete removed the row"
+    );
+
+    let tx = db.begin().await?;
+    // Shorten the driver's lock window only on the spare test connection.
+    db.acquire()
+        .await?
+        .busy_timeout(Duration::from_millis(10))?;
+    let mut removal = host.delete("owner", id);
+    if let Ok(result) = tokio::time::timeout(Duration::from_millis(200), &mut removal).await {
+        panic!("delete should have queued behind the writer: {result:?}");
+    }
+    tx.rollback().await?;
+    let result = tokio::time::timeout(Duration::from_secs(2), removal).await??;
+    assert_eq!(result, json!({"id": id, "removed": true}));
+    assert!(store.get(id).await?.is_none(), "delete left the row behind");
+    assert!(!store.delete(id).await?, "a repeated delete must miss");
+    assert!(host.delete("owner", id).await.is_err(), "removed twice");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_requested_action_is_not_an_approval() -> Result<()> {
     use ox_automation::action::{Authorizer, Grant, RunTicket};
 

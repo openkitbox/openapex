@@ -169,7 +169,7 @@ impl ReliefActive {
         let value = serde_json::to_string(&ReliefState::default())?;
         let now = now_millis();
         let conn = db
-            .acquire()
+            .acquire_write()
             .await
             .context("acquire db for relief activation")?;
         conn.execute(
@@ -246,7 +246,7 @@ async fn save_relief(db: &Db, session_id: &str, state: &ReliefState) -> anyhow::
     let encoded = serde_json::to_string(state)?;
     let now = now_millis();
     let conn = db
-        .acquire()
+        .acquire_write()
         .await
         .context("acquire db for relief projection write")?;
     conn.execute(

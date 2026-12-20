@@ -395,7 +395,7 @@ impl McCache {
         state: &CoreState,
     ) -> Result<(), McCacheError> {
         let json = serde_json::to_string(state).context("serialize mc_frozen_state")?;
-        let conn = self.db.acquire().await?;
+        let conn = self.db.acquire_write().await?;
         let affected = if let Some(previous) = snapshot.json.as_deref() {
             conn.execute(
                 "UPDATE mc_frozen_state SET state = ?1, version = ?2 WHERE session_id = ?3 AND state = ?4 AND version = ?5",
@@ -434,7 +434,7 @@ impl McCache {
         // the SQLite column type.
         let new_version = state.version as i64;
         let expected = expected_version as i64;
-        let conn = self.db.acquire().await?;
+        let conn = self.db.acquire_write().await?;
         let affected = conn
             .execute(
                 "INSERT INTO mc_frozen_state (session_id, state, version) VALUES (?1, ?2, ?3)

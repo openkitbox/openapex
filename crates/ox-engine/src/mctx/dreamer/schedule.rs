@@ -6,6 +6,9 @@ use ox_db::Db;
 
 use super::task::{DreamTask, TaskFailure};
 
+#[cfg(test)]
+mod tests;
+
 /// Consecutive failures of one `(project, task)` after which the task stops
 /// being retried on every tick and waits for its next interval slot instead
 /// (the reference's `MAX_TASK_RETRIES` in `dreamer/task-scheduler.ts`).
@@ -150,7 +153,7 @@ pub(super) async fn settle_success(
     let fingerprints = fingerprint
         .map(|(state, fingerprint)| merged_fingerprints(state, fingerprint))
         .transpose()?;
-    let conn = db.acquire().await?;
+    let conn = db.acquire_write().await?;
     conn.execute(
         "INSERT INTO mc_dream_state
                  (project, task, last_run_at, last_attempt_at, last_status, last_error,
@@ -204,7 +207,7 @@ pub(super) async fn settle_skip(
 ) -> Result<()> {
     let context = format!("record dream skip for {project}");
     let cursor = cursor.map(i64::from);
-    let conn = db.acquire().await?;
+    let conn = db.acquire_write().await?;
     conn.execute(
         "INSERT INTO mc_dream_state
                  (project, task, last_attempt_at, last_status, last_error,
@@ -234,7 +237,7 @@ pub(super) async fn settle_failure(
 ) -> Result<()> {
     let context = format!("record dream failure for {project}");
     let error = failure.recorded();
-    let conn = db.acquire().await?;
+    let conn = db.acquire_write().await?;
     conn.execute(
         "INSERT INTO mc_dream_state
                  (project, task, last_attempt_at, last_status, last_error,

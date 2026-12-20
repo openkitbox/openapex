@@ -245,7 +245,7 @@ pub(crate) async fn update_note(
     let (title, body) = split_note(content);
     let now = now_millis();
     let result: Result<bool> = async {
-        let conn = db.acquire().await?;
+        let conn = db.acquire_write().await?;
         let changed = conn
             .execute(
                 "UPDATE mc_note SET title = ?3, body = ?4, updated_at = ?5

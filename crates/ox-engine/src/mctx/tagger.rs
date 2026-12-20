@@ -751,13 +751,22 @@ pub async fn queue_drop_outcome(
                 return Ok(QueueOutcome::SelfStamp);
             }
         }
+        drop(conn);
+        let conn = db.acquire_write().await?;
         let state: Option<String> = {
+            // The validated mapping may have disappeared or changed while we waited.
             let mut stmt = conn
-                .prepare("SELECT state FROM mc_drop WHERE session_id = ?1 AND tag = ?2")
+                .prepare(
+                    "SELECT d.state FROM mc_tag t
+                     LEFT JOIN mc_drop d ON d.session_id = t.session_id AND d.tag = t.tag
+                     WHERE t.session_id = ?1 AND t.tag = ?2
+                       AND t.message_id = ?3 AND t.part_path = ?4",
+                )
                 .await?;
-            match optional(&mut stmt, (session_id, tag_id)).await? {
+            let mapping = (session_id, tag_id, message_id, part_path);
+            match optional(&mut stmt, mapping).await? {
                 Some(row) => row.get(0)?,
-                None => None,
+                None => return Ok(QueueOutcome::UnknownTag),
             }
         };
         match state.as_deref() {
@@ -826,16 +835,14 @@ pub async fn mark_drops_applied(db: &Db, session_id: &str, tags: &[u64]) -> Resu
         tags.iter()
             .map(|tag| ox_db::turso::Value::Integer(*tag as i64)),
     );
-    let conn = db.acquire().await?;
-    conn.execute(
-        &format!(
-            "UPDATE mc_drop SET state = 'applied'
-                 WHERE session_id = ? AND tag IN ({placeholders}) AND state = 'queued'"
-        ),
-        params,
-    )
-    .await
-    .with_context(|| format!("mark mc_drop rows applied for session {session_id}"))?;
+    let sql = format!(
+        "UPDATE mc_drop SET state = 'applied'
+         WHERE session_id = ? AND tag IN ({placeholders}) AND state = 'queued'"
+    );
+    let conn = db.acquire_write().await?;
+    conn.execute(&sql, params)
+        .await
+        .with_context(|| format!("mark mc_drop rows applied for session {session_id}"))?;
     Ok(())
 }
 

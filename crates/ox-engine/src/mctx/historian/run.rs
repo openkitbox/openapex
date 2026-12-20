@@ -1217,7 +1217,7 @@ async fn settle_failed_detail(db: &ox_db::Db, run_id: &str, detail: &str) {
 /// always names the try that produced its terminal state.
 async fn update_run_attempt(db: &ox_db::Db, run_id: &str, attempt: i64) -> Result<()> {
     let now = now_millis();
-    let conn = db.acquire().await?;
+    let conn = db.acquire_write().await?;
     let changed = conn.execute(
         "UPDATE mc_historian_run SET attempt = ?2, updated_at = ?3 WHERE id = ?1 AND state = 'running'",
         (run_id, attempt, now),
@@ -1241,36 +1241,39 @@ pub async fn settle_running_runs(db: &ox_db::Db) -> Result<usize> {
     // The age is reported per run so an operator can see how long the
     // killed process had a run in flight (`updated_at` is the terminal
     // transition's stamp; nothing else records a run's duration).
-    let conn = db.acquire().await?;
-    let settled = async {
-        let mut stmt = conn
-            .prepare("SELECT created_at FROM mc_historian_run WHERE state = 'running'")
-            .await?;
-        let mut rows = stmt.query(()).await?;
-        let mut ages = Vec::new();
-        while let Some(row) = rows.next().await? {
-            ages.push(row.get::<i64>(0)?);
-        }
-        drop(rows);
-        drop(stmt);
-        for created_at in &ages {
+    let settled: Result<usize> = async {
+        let ages = {
+            let conn = db.acquire().await?;
+            let mut stmt = conn
+                .prepare("SELECT created_at FROM mc_historian_run WHERE state = 'running'")
+                .await?;
+            let mut rows = stmt.query(()).await?;
+            let mut ages = Vec::new();
+            while let Some(row) = rows.next().await? {
+                ages.push(row.get::<i64>(0)?);
+            }
+            ages
+        };
+        for created_at in ages {
             tracing::warn!(
                 age_ms = now - created_at,
                 "settled a stale running historian run as aborted: its process exited"
             );
         }
-        conn.execute(
-            "UPDATE mc_historian_run
+        let conn = db.acquire_write().await?;
+        let changed = conn
+            .execute(
+                "UPDATE mc_historian_run
                  SET state = 'aborted', updated_at = ?1,
                      error = COALESCE(error, 'aborted at startup: the owning process exited')
                  WHERE state = 'running'",
-            [now],
-        )
-        .await
+                [now],
+            )
+            .await?;
+        Ok(changed as usize)
     }
-    .await
-    .context("settle stale running historian runs")?;
-    Ok(settled as usize)
+    .await;
+    settled.context("settle stale running historian runs")
 }
 
 /// The one predicate saying a session's run slot is taken: a `running` row

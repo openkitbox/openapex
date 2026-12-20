@@ -487,7 +487,7 @@ async fn save_baseline(db: &Db, session_id: &str, baseline: &Baseline) -> Result
     let key = baseline_key(session_id);
     let value = serde_json::to_string(baseline).context("encode context-update baseline")?;
     let now = id::now_millis();
-    let conn = db.acquire().await?;
+    let conn = db.acquire_write().await?;
     conn.execute(
         "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = ?3",
@@ -503,7 +503,7 @@ async fn restore_baseline(db: &Db, session_id: &str, previous: Option<&Baseline>
         Some(previous) => save_baseline(db, session_id, previous).await,
         None => {
             let key = baseline_key(session_id);
-            let conn = db.acquire().await?;
+            let conn = db.acquire_write().await?;
             conn.execute("DELETE FROM kv WHERE key = ?1", [key])
                 .await
                 .context("remove context-update baseline")?;

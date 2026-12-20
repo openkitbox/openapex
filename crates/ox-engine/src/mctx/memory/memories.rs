@@ -300,7 +300,7 @@ pub(crate) async fn update_memory(
     let now = now_millis();
     let (own, user) = owner_match(project);
     let result: Result<bool> = async {
-        let conn = db.acquire().await?;
+        let conn = db.acquire_write().await?;
         let changed = match category {
             Some(category) => {
                 conn.execute(
@@ -388,7 +388,7 @@ pub(crate) async fn archive_memories(
 /// mistake is recoverable. Returns how many rows changed.
 pub async fn clear_owner(db: &Db, owner: &str, reason: &str) -> Result<usize> {
     let now = now_millis();
-    let conn = db.acquire().await?;
+    let conn = db.acquire_write().await?;
     let changed = conn
         .execute(
             "UPDATE mc_memory SET status = 'archived', archive_reason = ?2, updated_at = ?3
@@ -705,7 +705,7 @@ pub(super) async fn store_embedding(
     let context = format!("store the embedding of memory #{id}");
     let blob = crate::mctx::embed::to_blob(vector);
     let result: Result<bool> = async {
-        let conn = db.acquire().await?;
+        let conn = db.acquire_write().await?;
         let affected = conn
             .execute(
                 "UPDATE mc_memory SET embedding = ?3, embedding_model = ?4
@@ -1195,7 +1195,7 @@ pub(crate) async fn expire_memories(
 ) -> Result<usize> {
     let context = format!("expire memories for {owner}");
     let result: Result<usize> = async {
-        let conn = db.acquire().await?;
+        let conn = db.acquire_write().await?;
         let affected = conn
             .execute(
                 "UPDATE mc_memory

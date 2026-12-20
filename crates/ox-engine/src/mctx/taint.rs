@@ -29,16 +29,13 @@ use ox_schema::id::now_millis;
 /// Mark `session_id` as carrying external content, naming the tool that
 /// brought it. Idempotent: a second mark only refreshes the timestamp.
 pub async fn mark(db: &Db, session_id: &str, tool: &str) -> Result<()> {
+    let key = ox_schema::support::session_taint_key(session_id);
     let now = now_millis();
-    let conn = db.acquire().await?;
+    let conn = db.acquire_write().await?;
     conn.execute(
         "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = ?3",
-        (
-            ox_schema::support::session_taint_key(session_id).as_str(),
-            tool,
-            now,
-        ),
+        (key, tool, now),
     )
     .await
     .with_context(|| format!("mark session {session_id} as tainted by {tool}"))?;

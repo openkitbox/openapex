@@ -530,12 +530,10 @@ impl AutomationService for AutomationHost {
                 self.scoped_info(session_id, id).await?.is_some(),
                 "automation {id} does not exist in this project"
             );
-            let conn = self.db.acquire().await?;
-            let changed = conn
-                .execute("DELETE FROM automation WHERE id = ?1", (id,))
-                .await?;
-            drop(conn);
-            ensure!(changed > 0, "automation {id} could not be removed");
+            ensure!(
+                AutomationStore::new(&self.db).delete(id).await?,
+                "automation {id} could not be removed"
+            );
             self.grants.forget(id);
             Ok(serde_json::json!({ "id": id, "removed": true }))
         })

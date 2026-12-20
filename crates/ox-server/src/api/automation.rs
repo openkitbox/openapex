@@ -511,26 +511,11 @@ pub(crate) async fn delete(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
     }
-    let connection = match app.db.acquire().await {
-        Ok(connection) => connection,
-        Err(error) => {
-            api_error(
-                res,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                &error.to_string(),
-            );
-            return;
-        }
-    };
-    match connection
-        .execute("DELETE FROM automation WHERE id = ?1", (id.as_str(),))
-        .await
-    {
-        Ok(changed) if changed > 0 => {
+    match AutomationStore::new(&app.db).delete(&id).await {
+        Ok(true) => {
             res.status_code(StatusCode::NO_CONTENT);
         }
-        Ok(_) => not_found(res, &id),
+        Ok(false) => not_found(res, &id),
         Err(error) => api_error(
             res,
             StatusCode::INTERNAL_SERVER_ERROR,

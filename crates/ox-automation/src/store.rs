@@ -83,6 +83,15 @@ impl<'a> AutomationStore<'a> {
         Ok(())
     }
 
+    /// Delete a project-checked automation, returning false if it was already gone.
+    pub async fn delete(&self, id: &str) -> Result<bool> {
+        let conn = self.db.acquire_write().await?;
+        let changed = conn
+            .execute("DELETE FROM automation WHERE id = ?1", (id,))
+            .await?;
+        Ok(changed > 0)
+    }
+
     /// Read one snapshot by id.
     pub async fn get(&self, id: &str) -> Result<Option<Info>> {
         let conn = self.db.acquire().await?;
