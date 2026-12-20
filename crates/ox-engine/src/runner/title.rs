@@ -322,6 +322,9 @@ async fn generate_inner(
         return Ok(());
     };
     let model = title_model(db, session_id, config, catalog).await?;
+    if config.llm.is_acp_provider(&model.provider_id) {
+        return Ok(());
+    }
     // Upstream's request is tools-free and single-shot (the agent's deny-all
     // permissions); `ChatRequest::new` already advertises no tools.
     // The role model (default logical `slim`) generates the title, so a

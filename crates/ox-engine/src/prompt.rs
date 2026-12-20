@@ -1170,3 +1170,108 @@ pub(crate) fn local_date(timestamp_ms: i64, zone: &jiff::tz::TimeZone) -> String
         .date()
         .to_string()
 }
+
+/// Short note appended only when ox's built-in workflow is shared with an
+/// external ACP agent so tool-name differences never conflict with workflow
+/// rules (`.ox/plans`, `.ox/worktrees`, engineering standards, verification).
+const EXTERNAL_ACP_ADAPTER_NOTE: &str = "\n# External ACP Runtime\n\
+You are running as an external ACP provider managed by ox. Use your own native file, search, terminal, todo, and subagent tools where the workflow above references ox-specific tool names (`todowrite`, `shell`, `edit`, `write`, `subagent`, `skill`), while still strictly following all `.ox/plans/`, `.ox/worktrees/`, Git, Engineering standards, and verification rules.\n";
+
+/// Inputs for building the shared system-prompt text injected into an external
+/// ACP agent session. Reuses [`system_static`] and [`gather`] directly so both
+/// native HTTP providers and external ACP providers stay on one single prompt
+/// producer.
+pub(crate) struct ExternalPromptParams<'a> {
+    pub agent: &'a Agent,
+    pub directory: &'a Path,
+    pub home: &'a Path,
+    pub project_root: Option<&'a Path>,
+    pub mode: ox_llm::config::AcpInstructionMode,
+    pub extra_prompt: Option<&'a str>,
+    pub extra_files: &'a [String],
+}
+
+/// Assemble the system-level instructions to share with an external ACP agent.
+///
+/// Returns `Ok(None)` when nothing is configured to be injected (`mode == None`
+/// and no extra prompt or files).
+pub(crate) fn assemble_external_system_prompt(
+    params: ExternalPromptParams<'_>,
+) -> Result<Option<String>, BudgetExceeded> {
+    use ox_llm::config::AcpInstructionMode;
+
+    let mut sections: Vec<String> = Vec::new();
+    match params.mode {
+        AcpInstructionMode::OxWorkflow => {
+            let mut static_layer = system_static(&[], params.agent);
+            static_layer.push_str(EXTERNAL_ACP_ADAPTER_NOTE);
+            sections.push(static_layer);
+            let dynamic =
+                render_external_dynamic(params.directory, params.home, params.project_root)?;
+            if !dynamic.is_empty() {
+                sections.push(dynamic);
+            }
+        }
+        AcpInstructionMode::Instructions => {
+            let dynamic =
+                render_external_dynamic(params.directory, params.home, params.project_root)?;
+            if !dynamic.is_empty() {
+                sections.push(dynamic);
+            }
+        }
+        AcpInstructionMode::None => {}
+    }
+
+    for raw_path in params.extra_files {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            params.directory.join(path)
+        };
+        match std::fs::read_to_string(&resolved) {
+            Ok(content) if !content.trim().is_empty() => {
+                sections.push(format!(
+                    "# Extra instructions ({trimmed})\n\n{}",
+                    content.trim()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    path = %resolved.display(),
+                    error = %error,
+                    "failed to read ACP instruction file"
+                );
+            }
+        }
+    }
+
+    if let Some(extra) = params.extra_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(extra.to_owned());
+    }
+
+    if sections.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(sections.join("\n\n")))
+    }
+}
+
+/// Reuse [`gather`] + [`render_initial`] for the provider-agnostic dynamic keys
+/// (`AGENTS.md`, date, environment), omitting ox-internal tool catalogs.
+fn render_external_dynamic(
+    directory: &Path,
+    home: &Path,
+    project_root: Option<&Path>,
+) -> Result<String, BudgetExceeded> {
+    let observed: Vec<Observed> = gather(directory, home, project_root, None, None, false)?
+        .into_iter()
+        .filter(|item| matches!(item.key, KEY_INSTRUCTIONS | KEY_DATE | KEY_ENVIRONMENT))
+        .collect();
+    Ok(render_initial(&observed))
+}

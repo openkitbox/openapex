@@ -68,7 +68,17 @@ pub(crate) async fn run(state: &AppState, directory: &str) -> Result<()> {
                 );
             }
             let chat = chat_transport(&next)?;
-            let model_catalog = ModelCatalog::new(&next.llm);
+            let acp = std::sync::Arc::new(ox_acp_client::AcpHub::new(
+                state.directory.clone(),
+                next.llm.acp_providers.clone(),
+                Some(state.runner.acp_permission_bridge()
+                    as std::sync::Arc<dyn ox_acp_client::PermissionHandler>),
+            ));
+            let model_catalog = ModelCatalog::new_with_discovery(
+                &next.llm,
+                Some(std::sync::Arc::clone(&acp)
+                    as std::sync::Arc<dyn ox_llm::model_catalog::ModelDiscovery>),
+            );
             model_catalog.refresh().await?;
             let mcp = state.runtime.new_hub();
             let stale = old.mcp.tool_names();
@@ -81,6 +91,7 @@ pub(crate) async fn run(state: &AppState, directory: &str) -> Result<()> {
                 chat,
                 model_catalog,
                 mcp,
+                acp,
                 tools: std::sync::Arc::new(tools),
             })
         })

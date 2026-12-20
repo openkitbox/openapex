@@ -39,6 +39,33 @@ pub enum Decision {
     Deny(String),
 }
 
+/// Richer verdict used by external runtimes (such as ACP agents) that need to
+/// distinguish a one-time approval from a persisted `always` approval and a
+/// turn cancellation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExternalDecision {
+    AllowOnce,
+    AllowAlways,
+    Deny(String),
+    Cancelled,
+}
+
+/// Inputs for authorizing a tool call originated by an external runtime (ACP).
+pub(crate) struct ExternalAuthorizeParams<'a> {
+    pub config: &'a Config,
+    pub agent: &'static ox_tools::agent::Agent,
+    pub session_id: &'a str,
+    pub directory: &'a Path,
+    pub tool: &'a str,
+    pub action: &'a str,
+    pub resources: &'a [String],
+    pub save: &'a [String],
+    pub raw_input: &'a str,
+    pub source: Option<SourceRef>,
+    pub unattended: Option<&'a [Rule]>,
+    pub cancellation: &'a CancellationToken,
+}
+
 /// Why a reply could not be applied (HTTP maps this to 404 / 400).
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReplyError {
@@ -390,6 +417,97 @@ impl PermissionService {
             }
         }
     }
+
+    /// Authorize a tool call initiated by an external runtime (such as an ACP
+    /// agent) using the exact same rule layers, saved approvals, and pending
+    /// UI prompt lifecycle as built-in tools.
+    pub(crate) async fn authorize_external(
+        &self,
+        params: ExternalAuthorizeParams<'_>,
+    ) -> ExternalDecision {
+        let ExternalAuthorizeParams {
+            config,
+            agent,
+            session_id,
+            directory,
+            tool,
+            action,
+            resources,
+            save,
+            raw_input,
+            source,
+            unattended,
+            cancellation,
+        } = params;
+        let Ok(mut facts) = self.session_facts(session_id).await else {
+            return ExternalDecision::Deny(format!(
+                "Permission for `{tool}` was refused: the session could not be read."
+            ));
+        };
+        let Ok(saved) = self.saved.rules(&facts.project_id).await else {
+            return ExternalDecision::Deny(format!(
+                "Permission for `{tool}` was refused: saved approvals could not be read."
+            ));
+        };
+        let floor = config.permissions.tool_floor(action, raw_input);
+        if floor == Some(Permission::Deny) {
+            return ExternalDecision::Deny(format!(
+                "Tool `{tool}` is denied by the permissions configuration; it was not run."
+            ));
+        }
+
+        let mut config_rules = config.permissions.rules.clone();
+        let fallback = match config.permissions.default {
+            Permission::Allow => Some(Effect::Allow),
+            Permission::Deny => Some(Effect::Deny),
+            Permission::Ask => None,
+        };
+        if let Some(effect) = fallback {
+            config_rules.insert(
+                0,
+                Rule {
+                    action: "*".to_owned(),
+                    resource: "*".to_owned(),
+                    effect,
+                },
+            );
+        }
+        let layers = Layers {
+            agent: agent.permissions,
+            config: Arc::new(config_rules),
+            session: Arc::new(std::mem::take(&mut facts.rules)),
+        };
+        let layer_refs = layers.as_slices();
+        let mut effect = evaluate(&layer_refs, &saved, unattended, action, resources);
+        if floor == Some(Permission::Ask) && effect == Effect::Allow {
+            effect = Effect::Ask;
+        }
+        match effect {
+            Effect::Allow => ExternalDecision::AllowOnce,
+            Effect::Deny => ExternalDecision::Deny(format!(
+                "Permission for `{tool}` was denied by the configured rules; it was not run."
+            )),
+            Effect::Ask if unattended.is_some() => ExternalDecision::Deny(format!(
+                "Permission for `{tool}` was denied: this unattended run has no matching allow rule."
+            )),
+            Effect::Ask => {
+                self.ask_external(AskParams {
+                    session_id,
+                    facts: &facts,
+                    directory,
+                    tool,
+                    action,
+                    resources,
+                    save,
+                    source,
+                    layers,
+                    floor,
+                    cancellation,
+                })
+                .await
+            }
+        }
+    }
 }
 
 /// Re-evaluate a candidate with the rules it was created under and the saved
@@ -424,6 +542,17 @@ impl PermissionService {
     }
 
     async fn ask(&self, params: AskParams<'_>) -> Decision {
+        let tool = params.tool;
+        match self.ask_external(params).await {
+            ExternalDecision::AllowOnce | ExternalDecision::AllowAlways => Decision::Allow,
+            ExternalDecision::Deny(reason) => Decision::Deny(reason),
+            ExternalDecision::Cancelled => Decision::Deny(format!(
+                "Permission for `{tool}` was not granted: the turn was interrupted."
+            )),
+        }
+    }
+
+    async fn ask_external(&self, params: AskParams<'_>) -> ExternalDecision {
         let AskParams {
             session_id,
             facts,
@@ -468,7 +597,9 @@ impl PermissionService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if pending.contains_key(&id) {
-                return Decision::Deny(format!("Permission for `{tool}` could not be requested."));
+                return ExternalDecision::Deny(format!(
+                    "Permission for `{tool}` could not be requested."
+                ));
             }
             pending.insert(
                 id.clone(),
@@ -491,7 +622,9 @@ impl PermissionService {
             Err(error) => {
                 self.finish(&id, Reply::Reject, None);
                 tracing::warn!(%error, "permission ask could not be serialized");
-                return Decision::Deny(format!("Permission for `{tool}` could not be requested."));
+                return ExternalDecision::Deny(format!(
+                    "Permission for `{tool}` could not be requested."
+                ));
             }
         };
         self.bus
@@ -501,31 +634,31 @@ impl PermissionService {
             biased;
             () = self.shutdown.cancelled() => {
                 self.finish(&id, Reply::Reject, Some("server is shutting down".to_owned()));
-                return Decision::Deny(format!("Permission for `{tool}` was not granted: the server is shutting down."));
+                return ExternalDecision::Cancelled;
             }
             () = cancellation.cancelled() => {
                 self.finish(&id, Reply::Reject, Some("turn interrupted".to_owned()));
-                return Decision::Deny(format!("Permission for `{tool}` was not granted: the turn was interrupted."));
+                return ExternalDecision::Cancelled;
             }
             result = answer => match result {
                 Ok(answer) => answer,
                 Err(_) => {
                     self.finish(&id, Reply::Reject, None);
-                    return Decision::Deny(format!("Permission for `{tool}` was not granted: the request was dropped."));
+                    return ExternalDecision::Deny(format!("Permission for `{tool}` was not granted: the request was dropped."));
                 }
             },
             () = tokio::time::sleep(self.ask_timeout) => {
                 self.finish(&id, Reply::Reject, Some("timed out".to_owned()));
-                return Decision::Deny(format!(
+                return ExternalDecision::Deny(format!(
                     "Permission for `{tool}` was not granted: nobody answered within {} seconds.",
                     self.ask_timeout.as_secs()
                 ));
             }
         };
         match decided.reply {
-            Reply::Once => Decision::Allow,
-            Reply::Always => Decision::Allow,
-            Reply::Reject => Decision::Deny(match decided.message {
+            Reply::Once => ExternalDecision::AllowOnce,
+            Reply::Always => ExternalDecision::AllowAlways,
+            Reply::Reject => ExternalDecision::Deny(match decided.message {
                 Some(message) if !message.trim().is_empty() => {
                     format!("Permission for `{tool}` was refused by the user: {message}")
                 }

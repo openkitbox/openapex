@@ -302,7 +302,28 @@ fn client_for(
             provider_id.to_owned(),
             options.cloned().unwrap_or_default(),
         )?),
+        Protocol::Acp => Arc::new(AcpUnavailableChat {
+            provider: provider_id.to_owned(),
+        }),
     })
+}
+
+/// Sentinel [`Chat`] implementation for `protocol = "acp"` providers: ACP turns
+/// execute through `ox-engine`'s stateful ACP backend rather than the stateless
+/// HTTP chat seam.
+struct AcpUnavailableChat {
+    provider: String,
+}
+
+impl Chat for AcpUnavailableChat {
+    fn stream_chat<'a>(&'a self, _request: &'a ChatRequest) -> ChatFuture<'a> {
+        let provider = self.provider.clone();
+        Box::pin(async move {
+            Err(ChatError::Upstream(format!(
+                "ACP provider `{provider}` cannot run over the stateless HTTP chat seam"
+            )))
+        })
+    }
 }
 
 /// `chat` behind its endpoint's concurrency gate when `limits` set one;

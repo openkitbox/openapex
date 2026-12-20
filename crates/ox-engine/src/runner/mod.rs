@@ -23,6 +23,7 @@
 //! The [`Tool`] trait + [`ToolRegistry`] here are the seam task 7 fills with
 //! real tools; the registry ships empty until task 7 fills it.
 
+pub use acp::permissions::AcpPermissionBridge;
 pub use generate::GenerateResult;
 pub use ox_llm::chat_completions::chat::Chat;
 // Hidden archive requests share only the pure wire meter, not live-step admission.
@@ -30,6 +31,7 @@ pub(crate) use request_budget::{measure as measure_request, output as request_ou
 pub use services::{Live, ServiceSet, Services};
 pub use step::usage::SessionCache;
 
+pub mod acp;
 pub mod compaction;
 mod compression;
 mod context_updates;
@@ -98,6 +100,21 @@ const MAILBOX_CAPACITY: usize = 64;
 // Runner registry
 // ---------------------------------------------------------------------------
 
+/// Explicit inputs for [`Runner::from_parts`].
+pub struct RunnerParts {
+    pub config: Arc<Config>,
+    pub directory: PathBuf,
+    pub db: Db,
+    pub bus: EventBus,
+    pub chat: Arc<dyn Chat>,
+    pub tools: Arc<ToolRegistry>,
+    pub model_catalog: Arc<ox_llm::model_catalog::ModelCatalog>,
+    pub mcp: Arc<ox_mcp::Hub>,
+    pub acp: Arc<ox_acp_client::AcpHub>,
+    pub acp_permissions: Arc<AcpPermissionBridge>,
+    pub home: PathBuf,
+}
+
 /// Registry of per-session actors. `dispatch` lazily spawns; interrupt and
 /// shutdown reach the live actor through its registry entry.
 #[derive(Clone)]
@@ -138,6 +155,8 @@ struct Inner {
     cache_ledger: Arc<CacheLedger>,
     /// The one permission service, shared with the HTTP reply endpoints.
     permissions: Arc<crate::permission::PermissionService>,
+    /// Shared ACP permission bridge registered on `AcpHub`.
+    acp_permissions: Arc<AcpPermissionBridge>,
     /// The engine half of the nested-call host, shared with the registry slot.
     execute_host: Arc<dyn ExecuteHost>,
     /// Serializes registry replacement with process-table cleanup. Never held
@@ -463,11 +482,51 @@ impl Runner {
         mcp: Arc<ox_mcp::Hub>,
         home: PathBuf,
     ) -> Self {
+        let acp_permissions = Arc::new(AcpPermissionBridge::new());
+        let acp = Arc::new(ox_acp_client::AcpHub::new(
+            directory.clone(),
+            config.llm.acp_providers.clone(),
+            Some(Arc::clone(&acp_permissions) as Arc<dyn ox_acp_client::PermissionHandler>),
+        ));
+        Self::from_parts(RunnerParts {
+            config,
+            directory,
+            db,
+            bus,
+            chat,
+            tools,
+            model_catalog,
+            mcp,
+            acp,
+            acp_permissions,
+            home,
+        })
+    }
+
+    /// Construct a [`Runner`] from explicit wiring parts, allowing callers
+    /// such as `ox-server` to share one [`ox_acp_client::AcpHub`] between
+    /// `ModelCatalog` discovery and live turns.
+    #[must_use]
+    pub fn from_parts(parts: RunnerParts) -> Self {
+        let RunnerParts {
+            config,
+            directory,
+            db,
+            bus,
+            chat,
+            tools,
+            model_catalog,
+            mcp,
+            acp,
+            acp_permissions,
+            home,
+        } = parts;
         let live = Arc::new(Live::new(ServiceSet {
             config,
             chat,
             model_catalog,
             mcp,
+            acp,
             tools,
         }));
         let stop = CancellationToken::new();
@@ -476,6 +535,7 @@ impl Runner {
             bus.clone(),
             stop.child_token(),
         ));
+        acp_permissions.attach(Arc::clone(&permissions));
         let execute_host: Arc<dyn ExecuteHost> = Arc::new(permissions::NestedToolRunner::new(
             db.clone(),
             Arc::clone(&permissions),
@@ -485,6 +545,7 @@ impl Runner {
             directory,
             home,
             permissions,
+            acp_permissions,
             execute_host,
             db,
             bus,
@@ -531,6 +592,12 @@ impl Runner {
     #[must_use]
     pub fn permission_service(&self) -> Arc<crate::permission::PermissionService> {
         Arc::clone(&self.inner.permissions)
+    }
+
+    /// The shared ACP permission bridge bound to [`Self::permission_service`].
+    #[must_use]
+    pub fn acp_permission_bridge(&self) -> Arc<AcpPermissionBridge> {
+        Arc::clone(&self.inner.acp_permissions)
     }
 
     /// The permission-checking half of nested tool calls. The server composes
@@ -1010,6 +1077,8 @@ impl ActorTask {
                 tools: svc.tools_for(agent),
                 model_catalog: Arc::clone(&svc.model_catalog),
                 mcp: Arc::clone(&svc.mcp),
+                acp: Arc::clone(&svc.acp),
+                acp_permissions: Arc::clone(&self.inner.acp_permissions),
                 live: Arc::clone(&self.inner.live),
                 generation: svc.generation,
                 instruction_baselines: self.inner.instruction_baselines.clone(),

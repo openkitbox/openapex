@@ -228,7 +228,16 @@ async fn build_state_with_mode(
     if mcp_startup == McpStartup::Await {
         register_mcp_tools(&mcp, &config.mcp, &directory, &mut tools).await;
     }
-    let model_catalog = model_catalog::ModelCatalog::new(&config.llm);
+    let acp_permissions = Arc::new(runner::AcpPermissionBridge::new());
+    let acp = Arc::new(ox_acp_client::AcpHub::new(
+        directory.clone(),
+        config.llm.acp_providers.clone(),
+        Some(Arc::clone(&acp_permissions) as Arc<dyn ox_acp_client::PermissionHandler>),
+    ));
+    let model_catalog = model_catalog::ModelCatalog::new_with_discovery(
+        &config.llm,
+        Some(Arc::clone(&acp) as Arc<dyn model_catalog::ModelDiscovery>),
+    );
     // The TUI renders its question dialog purely from the ephemeral
     // `form.created` / `form.replied` / `form.cancelled` frames, so the
     // process-wide form registry must broadcast on this same bus (the one
@@ -251,17 +260,19 @@ async fn build_state_with_mode(
     let tools = Arc::new(tools);
     let db_handle = db.clone();
     let bus_handle = bus.clone();
-    let runner = Runner::new_with_mcp_and_home(
-        std::sync::Arc::clone(&config),
-        directory.clone(),
+    let runner = Runner::from_parts(runner::RunnerParts {
+        config: std::sync::Arc::clone(&config),
+        directory: directory.clone(),
         db,
         bus,
         chat,
-        Arc::clone(&tools),
+        tools: Arc::clone(&tools),
         model_catalog,
         mcp,
+        acp,
+        acp_permissions,
         home,
-    );
+    });
     // `Runner::new` installed its permission-only host; replace it with the
     // composite so nested calls stream progress to this same bus and overlay.
     execute_wiring::install(&tools, runner.nested_tool_host(), bus_handle.clone());
@@ -823,6 +834,7 @@ fn spawn_mcp_startup(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
                     chat: Arc::clone(&old.chat),
                     model_catalog: Arc::clone(&old.model_catalog),
                     mcp,
+                    acp: Arc::clone(&old.acp),
                     tools: Arc::new(tools),
                 })
             })

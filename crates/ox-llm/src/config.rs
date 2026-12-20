@@ -102,17 +102,21 @@ pub enum Protocol {
     /// OpenAI Responses — a native wire shape, not Chat Completions.
     #[serde(rename = "responses")]
     Responses,
+    /// Agent Client Protocol (ACP) external agent over stdio JSON-RPC.
+    #[serde(rename = "acp")]
+    Acp,
 }
 
 impl Protocol {
     /// The path ox appends to a provider's `base_url` for a streaming chat
-    /// request.
+    /// request. Empty for [`Protocol::Acp`], which speaks JSON-RPC over stdio.
     #[must_use]
     pub fn chat_path(self) -> &'static str {
         match self {
             Self::ChatCompletions => "/v1/chat/completions",
             Self::Messages => "/v1/messages",
             Self::Responses => "/v1/responses",
+            Self::Acp => "",
         }
     }
 
@@ -121,6 +125,141 @@ impl Protocol {
     pub fn models_path(self) -> &'static str {
         "/v1/models"
     }
+}
+
+/// Subprocess pooling strategy for an ACP provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpProcessMode {
+    /// Reuse one resident ACP subprocess across concurrent ox sessions.
+    #[default]
+    Shared,
+    /// Spawn an isolated ACP subprocess per active ox session.
+    PerSession,
+}
+
+/// How ox answers `session/request_permission` callbacks from an ACP agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpPermissionMode {
+    /// Automatically allow permission prompts (default for local CLI agents).
+    #[default]
+    AutoAllow,
+    /// Bridge permission prompts through ox's `PermissionService` and UI.
+    Bridge,
+    /// Automatically reject permission prompts.
+    Deny,
+}
+
+/// Default handshake timeout for an ACP subprocess (30 seconds).
+pub const DEFAULT_ACP_STARTUP_TIMEOUT_MS: u64 = 30_000;
+/// Default control RPC timeout (`session/new`, `session/load`, etc.) (60 seconds).
+pub const DEFAULT_ACP_REQUEST_TIMEOUT_MS: u64 = 60_000;
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_acp_startup_timeout_ms() -> u64 {
+    DEFAULT_ACP_STARTUP_TIMEOUT_MS
+}
+
+const fn default_acp_request_timeout_ms() -> u64 {
+    DEFAULT_ACP_REQUEST_TIMEOUT_MS
+}
+
+/// Timeout budgets (milliseconds) for an ACP provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AcpTimeoutConfig {
+    /// Handshake (`initialize`) timeout in milliseconds.
+    #[serde(default = "default_acp_startup_timeout_ms")]
+    pub startup: u64,
+    /// Control RPC (`session/new`, `session/load`, `set_config_option`) timeout in milliseconds.
+    #[serde(default = "default_acp_request_timeout_ms")]
+    pub request: u64,
+}
+
+impl Default for AcpTimeoutConfig {
+    fn default() -> Self {
+        Self {
+            startup: DEFAULT_ACP_STARTUP_TIMEOUT_MS,
+            request: DEFAULT_ACP_REQUEST_TIMEOUT_MS,
+        }
+    }
+}
+
+/// Static model metadata declared under `[[providers.<name>.models]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AcpModelConfig {
+    /// Model id exposed under `<provider>/<id>`.
+    pub id: String,
+    /// Optional display name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional reasoning effort levels.
+    #[serde(default)]
+    pub reasoning: Vec<String>,
+}
+
+/// How ox shares its built-in prompts and `AGENTS.md` instructions with an
+/// external ACP agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpInstructionMode {
+    /// Share ox's full workflow/engineering contract (including `.ox/plans`,
+    /// `.ox/worktrees`, engineering rules) plus `~/.ox/AGENTS.md` and project
+    /// `AGENTS.md` files from the same prompt producer as normal providers.
+    #[default]
+    OxWorkflow,
+    /// Share only `~/.ox/AGENTS.md`, project `AGENTS.md` files, date, and
+    /// environment metadata (without ox's built-in development workflow).
+    Instructions,
+    /// Do not inject ox's built-in prompts or `AGENTS.md`; only send explicit
+    /// `system_prompt` / `instruction_files` if configured.
+    None,
+}
+
+/// Configuration for an external ACP agent (`[providers.<name>]` with `protocol = "acp"`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AcpProviderConfig {
+    /// Executable and arguments (argv), never passed through a shell.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Optional working directory for spawning the subprocess.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Extra environment variables merged into the subprocess environment.
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    /// Subprocess pooling strategy (`shared` or `per_session`).
+    #[serde(default)]
+    pub process_mode: AcpProcessMode,
+    /// Permission callback strategy (`auto_allow`, `bridge`, or `deny`).
+    #[serde(default)]
+    pub permission_mode: AcpPermissionMode,
+    /// Whether `ModelCatalog` probes the ACP agent (`session/new` + `session/close`)
+    /// to discover available models and reasoning variants.
+    #[serde(default = "default_true")]
+    pub probe_models: bool,
+    /// Whether remote HTTP MCP servers from `ox.toml` may be forwarded on `session/new`.
+    #[serde(default = "default_true")]
+    pub forward_mcp: bool,
+    /// Which layers of ox's shared prompt system to inject into ACP sessions.
+    #[serde(default)]
+    pub inject_instructions: AcpInstructionMode,
+    /// Optional inline extra system instructions appended for this provider.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// Optional extra instruction files (absolute or relative to the session
+    /// directory) appended for this provider.
+    #[serde(default)]
+    pub instruction_files: Vec<String>,
+    /// Startup and control RPC timeouts in milliseconds.
+    #[serde(default)]
+    pub timeout: AcpTimeoutConfig,
+    /// Optional static model list (merged with or used instead of probing).
+    #[serde(default)]
+    pub models: Vec<AcpModelConfig>,
 }
 
 /// One configured outbound endpoint (`[providers.<name>]`).
@@ -219,9 +358,9 @@ impl BuiltinProvider {
         match protocol {
             Protocol::ChatCompletions => self.completions_base_url,
             Protocol::Messages => self.messages_base_url,
-            // No builtin ships a Responses endpoint; an explicit base URL is
-            // required, so this empty value fails `LlmConfig::validate`.
-            Protocol::Responses => "",
+            // No builtin ships a Responses or ACP endpoint; an explicit config
+            // is required, so this empty value fails `LlmConfig::validate`.
+            Protocol::Responses | Protocol::Acp => "",
         }
     }
 
@@ -444,6 +583,9 @@ pub struct LlmConfig {
     /// totals while a native passthrough stays exclusive, and it is never
     /// inferred from the provider or model name.
     pub messages_input_tokens: BTreeMap<String, MessagesInputTokens>,
+    /// External ACP provider configurations (`protocol = "acp"`), keyed by
+    /// provider name.
+    pub acp_providers: BTreeMap<String, AcpProviderConfig>,
     /// Optional privacy decorator. Never read from `ox.toml`: the composition
     /// root attaches it after loading so this crate stays config-agnostic.
     pub privacy: Option<std::sync::Arc<crate::privacy::PrivacyLayer>>,
@@ -476,7 +618,12 @@ impl<'de> Deserialize<'de> for LlmConfig {
                 config.messages_input_tokens.insert(name.clone(), parsed);
             }
             let provider: ProviderConfig =
-                serde_json::from_value(table).map_err(serde::de::Error::custom)?;
+                serde_json::from_value(table.clone()).map_err(serde::de::Error::custom)?;
+            if provider.protocol() == Protocol::Acp {
+                let acp: AcpProviderConfig =
+                    serde_json::from_value(table).map_err(serde::de::Error::custom)?;
+                config.acp_providers.insert(name.clone(), acp);
+            }
             config.providers.insert(name, provider);
         }
         for (id, table) in raw.models {
@@ -574,6 +721,18 @@ impl LlmConfig {
             .unwrap_or_default()
     }
 
+    /// The ACP provider configuration for `name`, if configured with `protocol = "acp"`.
+    #[must_use]
+    pub fn acp_provider(&self, name: &str) -> Option<&AcpProviderConfig> {
+        self.acp_providers.get(name)
+    }
+
+    /// Whether `name` is configured as an ACP provider.
+    #[must_use]
+    pub fn is_acp_provider(&self, name: &str) -> bool {
+        self.acp_providers.contains_key(name)
+    }
+
     /// The endpoint configuration for `name`, whether the operator wrote it
     /// under `[providers]` or it was materialized from a builtin.
     #[must_use]
@@ -624,13 +783,39 @@ impl LlmConfig {
     /// candidate lists, every candidate provider resolvable.
     fn validate_providers(&self) -> Result<()> {
         for (name, provider) in &self.providers {
+            let protocol = provider.protocol();
+            if protocol == Protocol::Acp {
+                if !provider.base_url.trim().is_empty() {
+                    anyhow::bail!(
+                        "providers.{name}.base_url must not be set when protocol = \"acp\""
+                    );
+                }
+                let Some(acp) = self.acp_providers.get(name) else {
+                    anyhow::bail!(
+                        "providers.{name}: missing ACP configuration for protocol = \"acp\""
+                    );
+                };
+                if acp.command.is_empty() || acp.command[0].trim().is_empty() {
+                    anyhow::bail!(
+                        "providers.{name}.command must be a non-empty argv array for protocol = \"acp\""
+                    );
+                }
+                if acp.timeout.startup == 0 || acp.timeout.request == 0 {
+                    anyhow::bail!("providers.{name}.timeout values must be positive milliseconds");
+                }
+                for model in &acp.models {
+                    if model.id.trim().is_empty() {
+                        anyhow::bail!("providers.{name}.models: model id must not be empty");
+                    }
+                }
+                continue;
+            }
             if provider.base_url.is_empty() {
                 anyhow::bail!(
                     "providers.{name}.base_url is empty: set it, or drop the section and put only \
                      `api_key` to use the builtin provider of that id"
                 );
             }
-            let protocol = provider.protocol();
             if matches!(protocol, Protocol::ChatCompletions | Protocol::Responses)
                 && provider.base_url.ends_with("/v1")
             {

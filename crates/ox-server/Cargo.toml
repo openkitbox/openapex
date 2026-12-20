@@ -11,6 +11,7 @@ futures-core.workspace = true
 hmac.workspace = true
 jiff.workspace = true
 libc.workspace = true
+ox-acp-client.workspace = true
 ox-core.workspace = true
 ox-automation.workspace = true
 ox-db.workspace = true

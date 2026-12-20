@@ -31,6 +31,7 @@ async fn host_with_grants(grants: Arc<GrantBook>) -> Result<(Db, Arc<AutomationH
         model_catalog: ModelCatalog::new(&config.llm),
         config: Arc::new(config),
         mcp: Arc::new(ox_mcp::Hub::empty()),
+        acp: Arc::new(ox_acp_client::AcpHub::empty(std::path::PathBuf::from("/"))),
         tools: Arc::new(ToolRegistry::new()),
     };
     live.get_or_init(|| Arc::new(Live::new(services)));
@@ -253,6 +254,7 @@ async fn host_with_config(
         model_catalog: ModelCatalog::new(&config.llm),
         config: Arc::new(config),
         mcp: Arc::new(ox_mcp::Hub::empty()),
+        acp: Arc::new(ox_acp_client::AcpHub::empty(std::path::PathBuf::from("/"))),
         tools: Arc::new(ToolRegistry::new()),
     };
     live.get_or_init(|| Arc::new(Live::new(services)));

@@ -32,6 +32,7 @@ pub struct ServiceSet {
     pub chat: Arc<dyn Chat>,
     pub model_catalog: Arc<ModelCatalog>,
     pub mcp: Arc<Hub>,
+    pub acp: Arc<ox_acp_client::AcpHub>,
     pub tools: Arc<ToolRegistry>,
 }
 
@@ -42,6 +43,7 @@ pub struct Services {
     pub chat: Arc<dyn Chat>,
     pub model_catalog: Arc<ModelCatalog>,
     pub mcp: Arc<Hub>,
+    pub acp: Arc<ox_acp_client::AcpHub>,
     /// The registry every agent toolset is derived from.
     pub tools: Arc<ToolRegistry>,
     /// One toolset per built-in agent, in agent-table order. Derived once here
@@ -60,6 +62,7 @@ impl Services {
             chat: set.chat,
             model_catalog: set.model_catalog,
             mcp: set.mcp,
+            acp: set.acp,
             tools: set.tools,
             agent_tools,
         })

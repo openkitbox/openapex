@@ -175,6 +175,7 @@ async fn run(state: &AppState, directory: &str, server: &str, action: Action) ->
                 chat: Arc::clone(&old.chat),
                 model_catalog: Arc::clone(&old.model_catalog),
                 mcp: Arc::clone(&old.mcp),
+                acp: Arc::clone(&old.acp),
                 tools: Arc::new(tools),
             })
         })

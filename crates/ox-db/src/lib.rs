@@ -634,6 +634,25 @@ const MIGRATION_V27: &str = r#"
 ALTER TABLE automation ADD COLUMN timeout text;
 "#;
 
+/// V28: external ACP provider session bindings (`ox` session_id -> remote ACP
+/// provider + session_id). Cascading delete keeps bindings clean when a local
+/// session is removed.
+const MIGRATION_V28: &str = r#"
+CREATE TABLE IF NOT EXISTS acp_session (
+  session_id text PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE,
+  provider text NOT NULL,
+  remote_session_id text NOT NULL,
+  cwd text NOT NULL,
+  remote_model text,
+  remote_mode text,
+  capabilities_json text,
+  last_synced_seq integer NOT NULL DEFAULT 0,
+  time_created integer NOT NULL,
+  time_updated integer NOT NULL
+);
+CREATE INDEX IF NOT EXISTS acp_session_provider_idx ON acp_session (provider);
+"#;
+
 /// Versioned migrations, applied in order. `PRAGMA user_version` tracks how
 /// far the database has been migrated; each migration runs in a transaction
 /// that bumps `user_version` to its own version number.
@@ -665,6 +684,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (25, MIGRATION_V25),
     (26, MIGRATION_V26),
     (27, MIGRATION_V27),
+    (28, MIGRATION_V28),
 ];
 
 /// Async handle to the database.

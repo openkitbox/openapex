@@ -34,6 +34,17 @@ protocol = "chat_completions"
 max_concurrent = 2
 stall_timeout_secs = 600
 
+# External ACP agent provider example (e.g. local `agy acp --stdio`).
+# [providers.agy]
+# protocol = "acp"
+# command = ["agy", "acp", "--stdio"]
+# permission_mode = "auto_allow"       # auto_allow (default) | bridge | deny
+# process_mode = "shared"              # shared (default) | per_session
+# probe_models = true                  # discover models on startup/refresh
+# inject_instructions = "ox_workflow"  # ox_workflow (default) | instructions | none
+# system_prompt = ""
+# instruction_files = []
+
 # Logical model routes map catalogue ids to ordered provider candidates.
 # Add more candidates to enable stream-open failover. Omit [models] entirely to
 # expose every model reported by the providers and select the wire ids directly.

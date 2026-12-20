@@ -66,6 +66,8 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
         tools: svc.tools_for(agent),
         model_catalog: Arc::clone(&svc.model_catalog),
         mcp: Arc::clone(&svc.mcp),
+        acp: Arc::clone(&svc.acp),
+        acp_permissions: Arc::clone(&inner.acp_permissions),
         live: Arc::clone(&inner.live),
         generation: svc.generation,
         instruction_baselines: Arc::clone(&inner.instruction_baselines),

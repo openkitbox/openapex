@@ -16,13 +16,28 @@
 //! not per request.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 
-use crate::config::{BuiltinProvider, CandidateConfig, LlmConfig, SeedModel};
+use crate::config::{
+    AcpModelConfig, BuiltinProvider, CandidateConfig, LlmConfig, Protocol, SeedModel,
+};
+
+/// Async model-discovery future returned by [`ModelDiscovery::discover`].
+pub type ModelDiscoveryFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<ModelEntry>>> + Send + 'a>>;
+
+/// Discovery seam for non-HTTP providers (such as ACP agents) that report their
+/// model lists out-of-band instead of via `GET /v1/models`.
+pub trait ModelDiscovery: Send + Sync {
+    /// Discover models exposed by `provider`.
+    fn discover<'a>(&'a self, provider: &'a str) -> ModelDiscoveryFuture<'a>;
+}
 
 /// One model as the client sees it, built from the gateway's model list
 /// ([`crate::model_catalog`]).
@@ -185,12 +200,23 @@ struct CandidateLimits {
     advertised: [Option<i64>; 3],
 }
 
+/// One ACP provider entry tracked by the catalogue.
+struct AcpCatalogEndpoint {
+    name: String,
+    probe_models: bool,
+    static_models: Vec<AcpModelConfig>,
+}
+
 /// A fetched model catalogue with a TTL cache.
 pub struct ModelCatalog {
     resolver: crate::config::Routes,
     client: reqwest::Client,
-    /// Every configured `[providers]` entry and credential-resolved builtin.
+    /// Every configured HTTP `[providers]` entry and credential-resolved builtin.
     endpoints: Vec<CatalogEndpoint>,
+    /// Every configured `protocol = "acp"` provider.
+    acp_endpoints: Vec<AcpCatalogEndpoint>,
+    /// Optional out-of-band model discovery backend for ACP providers.
+    discovery: Option<Arc<dyn ModelDiscovery>>,
     /// `[models]` route table; non-empty switches the served surface from the
     /// endpoints' raw lists to the route keys.
     routes: BTreeMap<String, Vec<CandidateConfig>>,
@@ -204,24 +230,45 @@ pub struct ModelCatalog {
 #[derive(Default)]
 struct Snapshot {
     limits: BTreeMap<String, BTreeMap<String, CandidateLimits>>,
+    raw_entries: Vec<ModelEntry>,
     entries: Arc<Vec<ModelEntry>>,
     fetched_at: Option<Instant>,
     failed_at: Option<Instant>,
 }
 
 impl ModelCatalog {
-    /// A catalogue for `config`'s endpoints. Nothing is fetched yet:
-    /// [`Self::warm`] does that, so building state never blocks on the network.
-    /// The config must have passed provider validation ([`crate::config::LlmConfig::validate`]
-    /// runs it): candidate lists are non-empty and their providers resolve.
+    /// A catalogue for `config`'s endpoints without external ACP probing.
+    /// Nothing is fetched yet: [`Self::warm`] does that, so building state
+    /// never blocks on the network.
     #[must_use]
     pub fn new(config: &LlmConfig) -> Arc<Self> {
+        Self::new_with_discovery(config, None)
+    }
+
+    /// A catalogue for `config`'s endpoints, optionally backed by an ACP model
+    /// discovery service.
+    #[must_use]
+    pub fn new_with_discovery(
+        config: &LlmConfig,
+        discovery: Option<Arc<dyn ModelDiscovery>>,
+    ) -> Arc<Self> {
         let client = crate::http_client()
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_default();
         let mut endpoints: BTreeMap<String, CatalogEndpoint> = BTreeMap::new();
+        let mut acp_endpoints: Vec<AcpCatalogEndpoint> = Vec::new();
         for (name, provider) in &config.providers {
+            if provider.protocol() == Protocol::Acp {
+                if let Some(acp) = config.acp_provider(name) {
+                    acp_endpoints.push(AcpCatalogEndpoint {
+                        name: name.clone(),
+                        probe_models: acp.probe_models,
+                        static_models: acp.models.clone(),
+                    });
+                }
+                continue;
+            }
             endpoints.insert(
                 name.clone(),
                 CatalogEndpoint {
@@ -262,6 +309,8 @@ impl ModelCatalog {
             resolver: crate::config::Routes::new(config),
             client,
             endpoints: endpoints.into_values().collect(),
+            acp_endpoints,
+            discovery,
             routes: config
                 .models
                 .iter()
@@ -281,12 +330,15 @@ impl ModelCatalog {
             resolver: crate::config::Routes::new(&LlmConfig::default()),
             client: crate::http_client().build().unwrap_or_default(),
             endpoints: Vec::new(),
+            acp_endpoints: Vec::new(),
+            discovery: None,
             routes: BTreeMap::new(),
             context_caps: BTreeMap::new(),
             refresh_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             cache: RwLock::new(Snapshot {
                 failed_at: None,
                 limits: BTreeMap::new(),
+                raw_entries: entries.clone(),
                 entries: Arc::new(entries),
                 fetched_at: Some(Instant::now()),
             }),
@@ -324,13 +376,35 @@ impl ModelCatalog {
     }
 
     fn stale(&self) -> bool {
-        !self.endpoints.is_empty()
+        !(self.endpoints.is_empty() && self.acp_endpoints.is_empty())
             && self
                 .cache
                 .read()
                 .expect("catalog lock")
                 .fetched_at
                 .is_none_or(|at| at.elapsed() >= CATALOG_TTL)
+    }
+
+    /// Replace the cached entries belonging to one provider (for example when a
+    /// live ACP session returns updated `configOptions`) and re-project routes.
+    pub fn update_provider_entries(&self, provider: &str, mut discovered: Vec<ModelEntry>) {
+        if discovered.is_empty() {
+            return;
+        }
+        let builtin_providers: Vec<&BuiltinProvider> = self
+            .endpoints
+            .iter()
+            .filter_map(|endpoint| endpoint.builtin)
+            .collect();
+        let mut cache = self.cache.write().expect("catalog lock");
+        cache.raw_entries.retain(|entry| entry.provider != provider);
+        cache.raw_entries.append(&mut discovered);
+        let merged =
+            Self::merge_entries(&self.routes, cache.raw_entries.clone(), &builtin_providers);
+        cache.entries = Arc::new(merged);
+        if cache.fetched_at.is_none() {
+            cache.fetched_at = Some(Instant::now());
+        }
     }
 
     /// Reserve the one discovery task before registering it with the runner.
@@ -509,7 +583,7 @@ impl ModelCatalog {
     }
 
     async fn refresh_snapshot(&self) -> Result<()> {
-        if self.endpoints.is_empty() {
+        if self.endpoints.is_empty() && self.acp_endpoints.is_empty() {
             // `from_entries` seeds a fetchless catalogue; a TTL refresh must
             // not replace the seed with an empty snapshot.
             return Ok(());
@@ -518,7 +592,8 @@ impl ModelCatalog {
         for endpoint in &self.endpoints {
             lists.push(self.fetch_endpoint(endpoint).await);
         }
-        self.publish_snapshot(lists)
+        let acp_entries = self.resolve_acp_entries().await;
+        self.publish_snapshot(lists, acp_entries)
     }
 
     /// Drive one probe per configured endpoint in the caller's task. Dropping
@@ -547,7 +622,64 @@ impl ModelCatalog {
         let results = lists
             .into_iter()
             .map(|list| list.context("missing model list probe result").flatten());
-        self.publish_snapshot(results)
+        let acp_entries = self.resolve_acp_entries().await;
+        self.publish_snapshot(results, acp_entries)
+    }
+
+    async fn resolve_acp_entries(&self) -> Vec<ModelEntry> {
+        let mut out = Vec::new();
+        for endpoint in &self.acp_endpoints {
+            let mut discovered: Vec<ModelEntry> = Vec::new();
+            if endpoint.probe_models
+                && let Some(discovery) = &self.discovery
+            {
+                match discovery.discover(&endpoint.name).await {
+                    Ok(entries) => discovered = entries,
+                    Err(error) => {
+                        tracing::warn!(
+                            provider = %endpoint.name,
+                            error = %error,
+                            "ACP model discovery failed; falling back to static/default entry"
+                        );
+                    }
+                }
+            }
+            if !discovered.is_empty() {
+                for static_model in &endpoint.static_models {
+                    if let Some(existing) = discovered
+                        .iter_mut()
+                        .find(|entry| entry.id == static_model.id)
+                    {
+                        if let Some(name) = &static_model.name {
+                            existing.name = Some(name.clone());
+                        }
+                        if !static_model.reasoning.is_empty() {
+                            existing.reasoning = true;
+                            existing.supported_reasoning_levels = static_model
+                                .reasoning
+                                .iter()
+                                .map(|effort| ReasoningLevel {
+                                    effort: effort.clone(),
+                                })
+                                .collect();
+                        }
+                    } else {
+                        discovered.push(acp_static_entry(&endpoint.name, static_model));
+                    }
+                }
+                out.extend(discovered);
+            } else if !endpoint.static_models.is_empty() {
+                out.extend(
+                    endpoint
+                        .static_models
+                        .iter()
+                        .map(|model| acp_static_entry(&endpoint.name, model)),
+                );
+            } else {
+                out.push(acp_default_entry(&endpoint.name));
+            }
+        }
+        out
     }
 
     async fn probe_endpoint(&self, endpoint: &CatalogEndpoint) -> Result<Vec<ModelRow>> {
@@ -564,6 +696,7 @@ impl ModelCatalog {
     fn publish_snapshot(
         &self,
         lists: impl IntoIterator<Item = Result<Vec<ModelRow>>>,
+        acp_entries: Vec<ModelEntry>,
     ) -> Result<()> {
         let mut entries: Vec<ModelEntry> = Vec::new();
         let mut limits = BTreeMap::new();
@@ -605,7 +738,8 @@ impl ModelCatalog {
                 }
             }
         }
-        if failures == self.endpoints.len() {
+        entries.extend(acp_entries);
+        if !self.endpoints.is_empty() && failures == self.endpoints.len() && entries.is_empty() {
             anyhow::bail!("all {} model-list endpoints failed", failures);
         }
         // A stable order: the default falls back to the first entry, so the
@@ -615,10 +749,12 @@ impl ModelCatalog {
             .iter()
             .filter_map(|endpoint| endpoint.builtin)
             .collect();
+        let raw_entries = entries.clone();
         entries = Self::merge_entries(&self.routes, entries, &builtin_providers);
         let count = entries.len();
         {
             let mut cache = self.cache.write().expect("catalog lock");
+            cache.raw_entries = raw_entries;
             cache.entries = Arc::new(entries);
             cache.limits = limits;
             cache.fetched_at = Some(Instant::now());
@@ -956,6 +1092,46 @@ fn seed_entry(endpoint: &CatalogEndpoint, seed: &SeedModel) -> ModelEntry {
                 effort: (*effort).to_owned(),
             })
             .collect(),
+    }
+}
+
+fn acp_static_entry(provider: &str, model: &AcpModelConfig) -> ModelEntry {
+    ModelEntry {
+        provider: provider.to_owned(),
+        id: model.id.clone(),
+        name: model.name.clone(),
+        model_type: Some("chat".to_owned()),
+        context: None,
+        input: None,
+        output: None,
+        input_modalities: vec!["text".to_owned(), "image".to_owned()],
+        output_modalities: vec!["text".to_owned()],
+        temperature: Some(false),
+        reasoning: !model.reasoning.is_empty(),
+        supported_reasoning_levels: model
+            .reasoning
+            .iter()
+            .map(|effort| ReasoningLevel {
+                effort: effort.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn acp_default_entry(provider: &str) -> ModelEntry {
+    ModelEntry {
+        provider: provider.to_owned(),
+        id: "default".to_owned(),
+        name: Some(format!("{provider} (default)")),
+        model_type: Some("chat".to_owned()),
+        context: None,
+        input: None,
+        output: None,
+        input_modalities: vec!["text".to_owned(), "image".to_owned()],
+        output_modalities: vec!["text".to_owned()],
+        temperature: Some(false),
+        reasoning: false,
+        supported_reasoning_levels: Vec::new(),
     }
 }
 

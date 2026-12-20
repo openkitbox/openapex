@@ -124,6 +124,10 @@ pub(crate) struct DrainCtx {
     pub model_catalog: Arc<ox_llm::model_catalog::ModelCatalog>,
     /// MCP servers whose instructions join the system prompt.
     pub mcp: Arc<ox_mcp::Hub>,
+    /// External ACP provider hub for `protocol = "acp"` sessions.
+    pub acp: Arc<ox_acp_client::AcpHub>,
+    /// Shared permission bridge for ACP `permission_mode = "bridge"`.
+    pub acp_permissions: Arc<super::AcpPermissionBridge>,
     /// Source of the config-derived fields above, and the generation they
     /// were taken from; [`DrainCtx::refresh`] re-points them at a newer one.
     pub live: Arc<super::Live>,
@@ -185,6 +189,7 @@ impl DrainCtx {
         self.chat = Arc::clone(&svc.chat);
         self.model_catalog = Arc::clone(&svc.model_catalog);
         self.mcp = Arc::clone(&svc.mcp);
+        self.acp = Arc::clone(&svc.acp);
         self.tools = svc.tools_for(self.agent);
         self.generation = svc.generation;
     }
@@ -379,6 +384,21 @@ pub(crate) async fn drain(
                         session = %ctx.session_id,
                         "manual compaction skipped: a background fold is running"
                     );
+                } else if let Ok((_, session_model)) =
+                    resolve_selection(&ctx.db, &ctx.session_id, &ctx.config, &ctx.model_catalog)
+                        .await
+                    && super::acp::resolve_acp_target(ctx, &session_model).is_some()
+                {
+                    let _ = ctx
+                        .bus
+                        .publish(SessionEventData::SessionSynthetic {
+                            session_id: ctx.session_id.clone(),
+                            text: "Compaction is managed directly by the external ACP agent."
+                                .to_owned(),
+                            description: Some("ACP compaction notice".to_owned()),
+                            metadata: None,
+                        })
+                        .await;
                 } else if let Err(error) = compaction::compact(
                     ctx,
                     token,
@@ -471,7 +491,7 @@ pub(crate) async fn drain(
 }
 
 /// How one turn ended (consumed by the drain loop).
-enum TurnOutcome {
+pub(crate) enum TurnOutcome {
     /// Every step settled and no tool calls remain open.
     Ended,
     Interrupted,
@@ -598,6 +618,9 @@ async fn run_turn(
     // agent selection above came from, so the two cannot cross revisions.
     let model =
         super::model_roles::turn_model(&local.model_catalog, requested, session_model.clone());
+    if let Some((provider, target_model)) = super::acp::resolve_acp_target(&local, &model) {
+        return super::acp::run_turn(&local, token, &agent, &model, &provider, &target_model).await;
+    }
     let mut tool_view = if local.relief.is_active(&local.db, &local.session_id).await? {
         ToolView::Relief
     } else {
