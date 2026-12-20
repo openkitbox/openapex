@@ -58,13 +58,13 @@ impl<P: PromptPort> PromptExecutor<P> {
         Self { port }
     }
 
-    /// Deliver `text` to the requested target, or to the creating session when
-    /// `to` is absent. `unattended` is set on every request: no form is awaited.
+    /// Deliver `text` to the resolved target. `unattended` is set on every
+    /// request: no form is awaited.
     pub async fn deliver(
         &self,
         run: &ClaimedRun,
         text: &str,
-        to: Option<&Target>,
+        to: &Target,
         kind: MessageKind,
         ctx: ActionContext<'_>,
     ) -> Result<RunResult> {
@@ -76,7 +76,7 @@ impl<P: PromptPort> PromptExecutor<P> {
         };
         let message_id = format!("msg_{}_{}{suffix}", run.info.id, run.info.run_count);
         match to {
-            Some(Target::Subagent { subagent }) => {
+            Target::Subagent { subagent } => {
                 let Some(parent_id) = run.info.session_id.as_deref() else {
                     return Ok(RunResult::failed(Some(
                         "subagent target needs the session that created the automation".to_owned(),
@@ -103,17 +103,7 @@ impl<P: PromptPort> PromptExecutor<P> {
                     "Prompt delivered to subagent {subagent}"
                 ))))
             }
-            _ => {
-                let session = if let Some(Target::Session { session }) = to {
-                    session.as_str()
-                } else {
-                    let Some(session) = run.info.session_id.as_deref() else {
-                        return Ok(RunResult::failed(Some(
-                            "prompt needs a target session".to_owned(),
-                        )));
-                    };
-                    session
-                };
+            Target::Session { session } => {
                 if !ctx.authorized(&ticket, Grant::Session(session)) {
                     return Ok(RunResult::failed(Some(format!(
                         "missing creation grant to prompt session {session}"
@@ -146,7 +136,12 @@ impl<P: PromptPort> ActionExecutor for PromptExecutor<P> {
             let Action::Prompt { prompt, to } = &run.info.action else {
                 return Ok(RunResult::failed(Some("not a prompt action".to_owned())));
             };
-            self.deliver(run, prompt, to.as_ref(), MessageKind::Action, ctx)
+            let Some(to) = to else {
+                return Ok(RunResult::failed(Some(
+                    "prompt needs a target session".to_owned(),
+                )));
+            };
+            self.deliver(run, prompt, to, MessageKind::Action, ctx)
                 .await
         })
     }

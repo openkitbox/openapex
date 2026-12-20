@@ -186,38 +186,36 @@ impl<P: PromptPort> ActionExecutor for CodeExecutor<P> {
                 self.run_program(run, code, args.as_ref(), ctx).await?;
             let Some(send) = send else { return Ok(result) };
             let ticket = RunTicket::new(run);
-            let target = match &send.to {
-                Some(to) => {
-                    if !ctx.authorized(&ticket, Grant::Subagent(&to.subagent)) {
+            let requested = send.to.as_ref().map(|to| Target::Subagent {
+                subagent: to.subagent.clone(),
+            });
+            let Some(target) = Target::or_owner(requested, run.info.session_id.as_deref()) else {
+                return Ok(denied_send(
+                    "send needs the session that created the automation".to_owned(),
+                ));
+            };
+            match &target {
+                Target::Subagent { subagent } => {
+                    if !ctx.authorized(&ticket, Grant::Subagent(subagent)) {
                         return Ok(denied_send(format!(
-                            "missing creation grant to send to subagent {}",
-                            to.subagent
+                            "missing creation grant to send to subagent {subagent}"
                         )));
                     }
-                    Some(Target::Subagent {
-                        subagent: to.subagent.clone(),
-                    })
                 }
-                None => {
-                    let Some(session) = run.info.session_id.as_deref() else {
-                        return Ok(denied_send(
-                            "send needs the session that created the automation".to_owned(),
-                        ));
-                    };
+                Target::Session { session } => {
                     if !ctx.authorized(&ticket, Grant::Session(session)) {
                         return Ok(denied_send(format!(
                             "missing creation grant to send to session {session}"
                         )));
                     }
-                    None
                 }
-            };
+            }
             let handed = self
                 .prompt
                 .deliver(
                     run,
                     &send.prompt,
-                    target.as_ref(),
+                    &target,
                     super::prompt::MessageKind::Send,
                     ctx,
                 )

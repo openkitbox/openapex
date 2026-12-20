@@ -470,7 +470,7 @@ impl AutomationService for AutomationHost {
             if let Some(object) = changes.as_object_mut() {
                 object.remove("id");
             }
-            let fields: UpdateFields = serde_json::from_value(changes)
+            let mut fields: UpdateFields = serde_json::from_value(changes)
                 .map_err(|error| HostError::invalid(error.to_string()))?;
             let scope = self.session_project(session_id).await?;
             let current = AutomationStore::new(&self.db)
@@ -478,6 +478,9 @@ impl AutomationService for AutomationHost {
                 .await?
                 .filter(|info| info.project_id == scope.project_id)
                 .ok_or_else(|| HostError::not_found(id))?;
+            fields.action = fields
+                .action
+                .map(|action| action.with_default_target(current.session_id.as_deref()));
             let next_trigger = fields.trigger.as_ref().unwrap_or(&current.trigger);
             let next_action = fields.action.as_ref().unwrap_or(&current.action);
             let needs_approval = matches!(next_trigger, Trigger::Event { .. })

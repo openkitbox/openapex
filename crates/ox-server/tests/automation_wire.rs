@@ -104,7 +104,7 @@ async fn automation_http_routes_cover_create_list_update_run_and_errors() {
         .json(&json!({
             "name": "loop",
             "trigger": {"type":"every","every":"30m"},
-            "action": {"type":"prompt","prompt":"report","to":{"session":"owner"}},
+            "action": {"type":"prompt","prompt":"report"},
             "sessionID": "owner",
             "directory": fixture.directory,
             "expires": "2100-01-01T00:00:00Z",
@@ -123,6 +123,11 @@ async fn automation_http_routes_cover_create_list_update_run_and_errors() {
         .expect("created project")
         .to_owned();
     assert_eq!(created["data"]["name"], "loop");
+    assert_eq!(
+        created["data"]["action"]["to"],
+        json!({"session": "owner"}),
+        "an omitted prompt target is materialized on the wire"
+    );
     assert_eq!(created["data"]["state"], json!({"v": 1}));
     assert!(created["data"]["expires"].is_number());
     assert!(created["data"].get("running").is_none());
@@ -136,6 +141,7 @@ async fn automation_http_routes_cover_create_list_update_run_and_errors() {
     let rows = list["data"].as_array().expect("HTTP list data is an array");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], id);
+    assert_eq!(rows[0]["action"]["to"], json!({"session": "owner"}));
     assert_eq!(
         rows[0]["timeout"],
         Value::Null,

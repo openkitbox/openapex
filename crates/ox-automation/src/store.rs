@@ -399,6 +399,7 @@ fn row_to_info(row: &Row) -> Result<Info> {
     let raw_trigger: String = row.get(5)?;
     let raw_action: String = row.get(7)?;
     let raw_state: Option<String> = row.get(16)?;
+    let session_id: Option<String> = row.get(2)?;
     let run_count = row.get::<i64>(11)?;
     ensure!(run_count >= 0, "negative automation run_count: {run_count}");
     let status =
@@ -409,15 +410,16 @@ fn row_to_info(row: &Row) -> Result<Info> {
             Outcome::parse(&value).ok_or_else(|| anyhow::anyhow!("unknown outcome: {value}"))?,
         ),
     };
+    let action = stored_action(&raw_action)?.with_default_target(session_id.as_deref());
     Ok(Info {
         id: row.get(0)?,
         name: row.get(4)?,
         project_id: row.get(1)?,
-        session_id: row.get(2)?,
+        session_id,
         directory: row.get(3)?,
         trigger: serde_json::from_str::<Trigger>(&raw_trigger)?,
         tz: row.get(6)?,
-        action: stored_action(&raw_action)?,
+        action,
         expires_at: row.get(10)?,
         status,
         next_due_at: row.get(9)?,

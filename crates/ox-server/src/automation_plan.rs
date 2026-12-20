@@ -232,21 +232,16 @@ pub(crate) fn create_info(
     interval: impl FnOnce(&str, &Action) -> Result<i64>,
 ) -> Result<Info> {
     ensure!(!fields.name.trim().is_empty(), "name must not be empty");
+    let action = fields.action.with_default_target(scope.session_id);
+    action.validate()?;
     fields.trigger.validate(Some(scope.zone))?;
-    fields.action.validate()?;
-    let timeout = resolve_timeout(&fields.action, fields.timeout.as_ref(), None)?;
+    let timeout = resolve_timeout(&action, fields.timeout.as_ref(), None)?;
     let expires_at = fields
         .expires
         .as_deref()
         .map(|expires| parse_expires(expires, scope.zone, scope.now_ms))
         .transpose()?;
-    let next_due_at = due_for(
-        &fields.trigger,
-        scope.zone,
-        scope.now_ms,
-        &fields.action,
-        interval,
-    )?;
+    let next_due_at = due_for(&fields.trigger, scope.zone, scope.now_ms, &action, interval)?;
     ensure!(
         !expires_first(expires_at, scope.now_ms, next_due_at),
         "The automation expires before it first runs"
@@ -259,7 +254,7 @@ pub(crate) fn create_info(
         directory: scope.directory.to_owned(),
         trigger: fields.trigger,
         tz: scope.zone.to_owned(),
-        action: fields.action,
+        action,
         expires_at,
         status: Status::Active,
         next_due_at,

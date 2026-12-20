@@ -104,6 +104,19 @@ pub enum Target {
     Subagent { subagent: String },
 }
 
+impl Target {
+    /// Resolve an omitted prompt destination to the session that created the
+    /// automation. Upstream stores the resolved target on every prompt action.
+    #[must_use]
+    pub fn or_owner(target: Option<Self>, owner_session: Option<&str>) -> Option<Self> {
+        target.or_else(|| {
+            owner_session.map(|session| Self::Session {
+                session: session.to_owned(),
+            })
+        })
+    }
+}
+
 /// What an automation does when it fires.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
@@ -124,6 +137,19 @@ pub enum Action {
 }
 
 impl Action {
+    /// Materialize an omitted prompt target as its creating session before an
+    /// action is persisted or returned, matching upstream `Automation.Action`.
+    #[must_use]
+    pub fn with_default_target(self, owner_session: Option<&str>) -> Self {
+        match self {
+            Self::Prompt { prompt, to } => Self::Prompt {
+                prompt,
+                to: Target::or_owner(to, owner_session),
+            },
+            other => other,
+        }
+    }
+
     /// Reject empty programs and commands before they reach an executor.
     pub fn validate(&self) -> Result<()> {
         match self {

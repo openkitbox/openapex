@@ -1,6 +1,6 @@
 use anyhow::Result;
 use ox_automation::store::AutomationStore;
-use ox_automation::types::{Action, Info};
+use ox_automation::types::{Action, Info, Target};
 use ox_db::Db;
 use serde_json::{Value, json};
 
@@ -56,6 +56,37 @@ async fn legacy_tags_are_read_only_by_the_store() -> Result<()> {
         expected.push(info);
     }
     assert_eq!(store.list("project").await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_omitted_prompt_target_reads_as_the_owner_session() -> Result<()> {
+    let db = Db::open_in_memory().await?;
+    let store = AutomationStore::new(&db);
+    let mut info = automation("a", &json!({"session": "s"}))?;
+    info.session_id = Some("s".to_owned());
+    store.insert(&info).await?;
+    db.acquire()
+        .await?
+        .execute(
+            "UPDATE automation SET action = ?1 WHERE id = ?2",
+            (r#"{"type":"prompt","prompt":"report"}"#, "a"),
+        )
+        .await?;
+    let loaded = store.get("a").await?.expect("stored row");
+    assert_eq!(
+        loaded.action,
+        Action::Prompt {
+            prompt: "report".to_owned(),
+            to: Some(Target::Session {
+                session: "s".to_owned(),
+            }),
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&loaded)?["action"]["to"],
+        json!({"session": "s"})
+    );
     Ok(())
 }
 

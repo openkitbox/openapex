@@ -324,7 +324,7 @@ pub(crate) async fn update(req: &mut Request, depot: &mut Depot, res: &mut Respo
         invalid(res, "Missing automation id");
         return;
     };
-    let Ok(fields) = req.parse_json::<UpdateFields>().await else {
+    let Ok(mut fields) = req.parse_json::<UpdateFields>().await else {
         invalid(res, "Invalid request body");
         return;
     };
@@ -339,6 +339,9 @@ pub(crate) async fn update(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
     };
+    fields.action = fields
+        .action
+        .map(|action| action.with_default_target(current.session_id.as_deref()));
     if matches!(fields.trigger, Some(Trigger::Event { .. }))
         && !matches!(current.trigger, Trigger::Event { .. })
     {
