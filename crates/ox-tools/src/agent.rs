@@ -139,6 +139,7 @@ pub(crate) const READ_ONLY_TOOLS: &[&str] = &[
 /// unattended tool registry, so a script cannot reach the whole built-in set.
 pub const AUTOMATION_TOOLS: Tools = Tools::Only(&[
     "automation_create",
+    "automation_update",
     "automation_list",
     "automation_pause",
     "automation_resume",

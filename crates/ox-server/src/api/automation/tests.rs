@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use ox_core::config::Config;
+use ox_db::Db;
 use ox_engine::runner::{Live, ServiceSet, ToolRegistry};
 use ox_llm::model_catalog::ModelCatalog;
 use ox_tools::automation::AutomationService;
 
 use super::*;
-use crate::automation_wiring::{AutomationHost, GrantBook};
+use crate::automation_host::{AutomationHost, GrantBook, RunningBook};
 
 async fn host() -> Result<(Db, Arc<AutomationHost>)> {
     host_with_grants(Arc::new(GrantBook::default())).await
@@ -20,7 +21,7 @@ async fn host_with_grants(grants: Arc<GrantBook>) -> Result<(Db, Arc<AutomationH
          VALUES ('owner','project','test','/','1',1,1)",
         (),
     ).await?;
-    let (host, live) = AutomationHost::new(db.clone(), grants);
+    let (host, live) = AutomationHost::new(db.clone(), grants, Arc::new(RunningBook::default()));
     let config = Config {
         automations: true,
         ..Config::default()
@@ -43,9 +44,31 @@ fn request() -> Value {
     })
 }
 
+fn http_create(body: CreateBody, project_id: &str, zone: &str, now: i64) -> Result<Info> {
+    automation_plan::create_info(
+        CreateFields {
+            name: body.name,
+            trigger: body.trigger,
+            action: body.action,
+            expires: body.expires,
+            timeout: body.timeout.map(TimeoutChange::Set),
+            state: body.state,
+        },
+        CreateScope {
+            project_id,
+            session_id: body.session_id.as_deref(),
+            directory: "/",
+            zone,
+            now_ms: now,
+        },
+        automation_plan::parse_http_time,
+        automation_plan::http_interval,
+    )
+}
+
 #[tokio::test]
 async fn expiry_is_inclusive_on_creation_for_both_paths() -> Result<()> {
-    let (db, host) = host().await?;
+    let (_db, host) = host().await?;
     for (expiry, accepted) in [
         ("2099-12-31T23:59:59.999Z", false),
         ("2100-01-01T00:00:00Z", true),
@@ -55,8 +78,8 @@ async fn expiry_is_inclusive_on_creation_for_both_paths() -> Result<()> {
         input["expires"] = json!(expiry);
         let tool = host.create("owner", &input).await;
         input["sessionID"] = json!("owner");
-        let body = serde_json::from_value(input)?;
-        let http = build_info(&db, body, "/", "project", "UTC", 0).await;
+        let body: CreateBody = serde_json::from_value(input)?;
+        let http = http_create(body, "project", "UTC", 0);
         assert_eq!(tool.is_ok(), accepted, "tool: {expiry}");
         assert_eq!(http.is_ok(), accepted, "HTTP: {expiry}");
         if accepted {
@@ -194,8 +217,8 @@ async fn tool_persists_the_same_first_due_as_http() -> Result<()> {
             input["trigger"]["every"] = json!("1800000ms");
         }
         input["sessionID"] = json!("owner");
-        let body = serde_json::from_value(input)?;
-        let http = build_info(&db, body, "/", "project", "UTC", row.time.created).await?;
+        let body: CreateBody = serde_json::from_value(input)?;
+        let http = http_create(body, "project", "UTC", row.time.created)?;
         let due = http
             .next_due_at
             .context("HTTP creation must schedule a timer")?;
@@ -208,4 +231,510 @@ async fn tool_persists_the_same_first_due_as_http() -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn host_with_config(
+    automations: bool,
+    running: Arc<RunningBook>,
+) -> Result<(Db, Arc<AutomationHost>)> {
+    let db = Db::open_in_memory().await?;
+    db.acquire().await?.execute(
+        "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+         VALUES ('owner','project','test','/','1',1,1)",
+        (),
+    ).await?;
+    let (host, live) = AutomationHost::new(db.clone(), Arc::new(GrantBook::default()), running);
+    let config = Config {
+        automations,
+        ..Config::default()
+    };
+    let services = ServiceSet {
+        chat: crate::chat_transport(&config)?,
+        model_catalog: ModelCatalog::new(&config.llm),
+        config: Arc::new(config),
+        mcp: Arc::new(ox_mcp::Hub::empty()),
+        tools: Arc::new(ToolRegistry::new()),
+    };
+    live.get_or_init(|| Arc::new(Live::new(services)));
+    Ok((db, host))
+}
+
+#[tokio::test]
+async fn create_persists_timeout_state_and_directory_shape() -> Result<()> {
+    let (db, host) = host().await?;
+    let created = host
+        .create(
+            "owner",
+            &json!({
+                "name": "check",
+                "trigger": {"type":"every","every":"30m"},
+                "action": {"type":"code","code":"return null"},
+                "timeout": "10 minutes",
+                "state": {"count": 3}
+            }),
+        )
+        .await?;
+    assert_eq!(created["timeout"], "10 minutes");
+    assert_eq!(created["state"], json!({"count": 3}));
+    assert_eq!(created["directory"], "/");
+    assert!(
+        created.get("running").is_none(),
+        "idle automation must omit running"
+    );
+    let id = created["id"].as_str().context("missing id")?;
+    let stored = AutomationStore::new(&db)
+        .get(id)
+        .await?
+        .context("missing row")?;
+    assert_eq!(stored.timeout.as_deref(), Some("10 minutes"));
+    assert_eq!(stored.state, Some(json!({"count": 3})));
+
+    let body: CreateBody = serde_json::from_value(json!({
+        "name": "http",
+        "trigger": {"type":"every","every":"30m"},
+        "action": {"type":"prompt","prompt":"go","to":{"session":"owner"}},
+        "directory": "/tmp",
+        "sessionID": "owner",
+        "timeout": "not-a-duration"
+    }))?;
+    let error = http_create(body, "project", "UTC", 0).expect_err("prompt timeout must fail");
+    assert_eq!(
+        error.to_string(),
+        "timeout is only allowed for code and shell actions"
+    );
+
+    let mut empty = request();
+    empty["name"] = json!("  ");
+    assert_eq!(
+        http_create(serde_json::from_value(empty)?, "project", "UTC", 0)
+            .expect_err("blank name")
+            .to_string(),
+        "name must not be empty"
+    );
+
+    let mut event = request();
+    event["trigger"] = json!({"type":"event","server":"srv","event":"evt"});
+    let event = http_create(serde_json::from_value(event)?, "project", "UTC", 0)?;
+    assert_eq!(event.next_due_at, None);
+    assert_eq!(event.status, Status::Active);
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_merges_fields_and_preserves_identity() -> Result<()> {
+    let (db, host) = host().await?;
+    let created = host
+        .create(
+            "owner",
+            &json!({
+                "name": "old",
+                "trigger": {"type":"every","every":"30m"},
+                "action": {"type":"code","code":"return null"},
+                "expires": "2100-01-01T00:00:00Z",
+                "timeout": "10 minutes",
+                "state": {"old": true}
+            }),
+        )
+        .await?;
+    let id = created["id"].as_str().context("missing id")?.to_owned();
+    let updated = host
+        .update(
+            "owner",
+            &json!({
+                "id": id,
+                "name": "new",
+                "expires": false,
+                "timeout": false,
+                "state": null
+            }),
+        )
+        .await?;
+    assert_eq!(updated["id"], id);
+    assert_eq!(updated["name"], "new");
+    assert_eq!(updated["sessionID"], "owner");
+    assert_eq!(updated["runCount"], 0);
+    assert!(updated.get("expires").is_none(), "false clears expires");
+    assert!(updated.get("timeout").is_none(), "false clears timeout");
+    assert!(updated.get("state").is_none(), "null clears state");
+    assert_eq!(updated["trigger"], created["trigger"]);
+
+    let kept = host
+        .update("owner", &json!({"id": id, "state": {"kept": 1}}))
+        .await?;
+    assert_eq!(kept["state"], json!({"kept": 1}));
+    let untouched = host
+        .update("owner", &json!({"id": id, "name": "again"}))
+        .await?;
+    assert_eq!(untouched["state"], json!({"kept": 1}));
+    let stored = AutomationStore::new(&db)
+        .get(&id)
+        .await?
+        .context("missing row")?;
+    assert_eq!(stored.expires_at, None);
+    assert_eq!(stored.timeout, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_follows_done_paused_and_revival_rules() -> Result<()> {
+    let (db, host) = host().await?;
+    let store = AutomationStore::new(&db);
+    let created = host
+        .create(
+            "owner",
+            &json!({
+                "name": "repeat",
+                "trigger": {"type":"every","every":"30m"},
+                "action": {"type":"prompt","prompt":"report"}
+            }),
+        )
+        .await?;
+    let id = created["id"].as_str().context("missing id")?.to_owned();
+    assert!(store.set_status(&id, Status::Done, 1, 0).await?);
+    let revived = host
+        .update(
+            "owner",
+            &json!({"id": id, "expires": "2100-01-01T00:00:00Z"}),
+        )
+        .await?;
+    assert_eq!(revived["status"], "active");
+    assert!(revived["nextDueAt"].as_i64().is_some());
+
+    let paused = host.pause("owner", &id).await?;
+    assert_eq!(paused["status"], "paused");
+    let due = paused["nextDueAt"].as_i64().context("paused due")?;
+    let still_paused = host
+        .update(
+            "owner",
+            &json!({
+                "id": id,
+                "trigger": {"type":"every","every":"45m"},
+                "expires": "2100-01-01T00:00:00Z"
+            }),
+        )
+        .await?;
+    assert_eq!(still_paused["status"], "paused");
+    assert_ne!(still_paused["nextDueAt"].as_i64(), Some(due));
+
+    let at = host
+        .create(
+            "owner",
+            &json!({
+                "name": "once",
+                "trigger": {"type":"at","at":"2100-01-01T00:00:00Z"},
+                "action": {"type":"prompt","prompt":"report"}
+            }),
+        )
+        .await?;
+    let at_id = at["id"].as_str().context("missing at id")?.to_owned();
+    assert!(store.set_status(&at_id, Status::Done, 2, 0).await?);
+    let still_done = host
+        .update(
+            "owner",
+            &json!({"id": at_id, "expires": "2100-01-01T01:00:00Z"}),
+        )
+        .await?;
+    assert_eq!(still_done["status"], "done");
+
+    let watch = host
+        .create(
+            "owner",
+            &json!({
+                "name": "watch",
+                "trigger": {"type":"event","server":"srv","event":"evt"},
+                "action": {"type":"prompt","prompt":"report"}
+            }),
+        )
+        .await?;
+    let watch_id = watch["id"].as_str().context("missing watch id")?.to_owned();
+    assert!(store.set_status(&watch_id, Status::Done, 3, 0).await?);
+    let revived_watch = host
+        .update(
+            "owner",
+            &json!({"id": watch_id, "expires": "2100-01-01T00:00:00Z"}),
+        )
+        .await?;
+    assert_eq!(revived_watch["status"], "active");
+    assert!(revived_watch.get("nextDueAt").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_rejects_expires_first_and_prompt_timeout_switch() -> Result<()> {
+    let (db, host) = host().await?;
+    let _ = db;
+    let created = host
+        .create(
+            "owner",
+            &json!({
+                "name": "check",
+                "trigger": {"type":"every","every":"30m"},
+                "action": {"type":"code","code":"return null"},
+                "timeout": "10 minutes"
+            }),
+        )
+        .await?;
+    let id = created["id"].as_str().context("missing id")?.to_owned();
+    let expired = host
+        .update(
+            "owner",
+            &json!({
+                "id": id,
+                "trigger": {"type":"every","every":"2h"},
+                "expires": "not-a-time"
+            }),
+        )
+        .await
+        .expect_err("invalid expiry");
+    assert!(expired.to_string().contains("invalid"), "{expired}");
+    let first = host
+        .update(
+            "owner",
+            &json!({
+                "id": id,
+                "expires": "2000-01-01T00:00:00Z"
+            }),
+        )
+        .await
+        .expect_err("expiry after next run");
+    assert_eq!(
+        first.to_string(),
+        "The automation expires before it first runs"
+    );
+
+    let switched = host
+        .update(
+            "owner",
+            &json!({
+                "id": id,
+                "action": {"type":"prompt","prompt":"report"}
+            }),
+        )
+        .await
+        .expect_err("prompt switch keeps timeout");
+    assert_eq!(
+        switched.to_string(),
+        "timeout is only allowed for code and shell actions; pass timeout: false when switching to prompt"
+    );
+    let cleared = host
+        .update(
+            "owner",
+            &json!({
+                "id": id,
+                "action": {"type":"code","code":"return null"},
+                "timeout": "soon"
+            }),
+        )
+        .await
+        .expect_err("invalid timeout");
+    assert_eq!(
+        cleared.to_string(),
+        "Invalid timeout: soon. Use a positive duration like \"10 minutes\", or omit for no limit."
+    );
+    let prompt_timeout = host
+        .create(
+            "owner",
+            &json!({
+                "name": "prompt",
+                "trigger": {"type":"every","every":"30m"},
+                "action": {"type":"prompt","prompt":"report"},
+                "timeout": "5m"
+            }),
+        )
+        .await
+        .expect_err("prompt timeout");
+    assert_eq!(
+        prompt_timeout.to_string(),
+        "timeout is only allowed for code and shell actions"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_is_owner_scoped_for_actions_and_reports_disabled_state() -> Result<()> {
+    let (db, host) = host().await?;
+    db.acquire().await?.execute(
+        "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+         VALUES ('other','project','test','/','1',1,1)",
+        (),
+    ).await?;
+    let created = host
+        .create(
+            "owner",
+            &json!({
+                "name": "check",
+                "trigger": {"type":"every","every":"30m"},
+                "action": {"type":"prompt","prompt":"report"}
+            }),
+        )
+        .await?;
+    let id = created["id"].as_str().context("missing id")?.to_owned();
+    let denied = host
+        .update(
+            "other",
+            &json!({
+                "id": id,
+                "trigger": {"type":"event","server":"srv","event":"evt"}
+            }),
+        )
+        .await
+        .expect_err("non-owner cannot change trigger");
+    assert_eq!(
+        denied.to_string(),
+        "Update this automation from its owning session (owner) to approve the action or trigger"
+    );
+    let renamed = host
+        .update("other", &json!({"id": id, "name": "renamed"}))
+        .await?;
+    assert_eq!(renamed["name"], "renamed");
+
+    let disabled_running = Arc::new(RunningBook::default());
+    let (_disabled_db, disabled) = host_with_config(false, Arc::clone(&disabled_running)).await?;
+    let error = disabled
+        .create("owner", &request())
+        .await
+        .expect_err("disabled");
+    assert_eq!(
+        error.downcast_ref::<HostError>().map(ToString::to_string),
+        Some(crate::automation_host::DISABLED_MESSAGE.to_owned())
+    );
+    let error = disabled.list("owner").await.expect_err("disabled list");
+    assert!(matches!(
+        error.downcast_ref::<HostError>(),
+        Some(HostError::Disabled)
+    ));
+
+    let missing = host
+        .create("missing", &request())
+        .await
+        .expect_err("missing session");
+    assert!(matches!(
+        missing.downcast_ref::<HostError>(),
+        Some(HostError::MissingSession(id)) if id == "missing"
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn running_overlay_and_list_shape_are_shared() -> Result<()> {
+    let running = Arc::new(RunningBook::default());
+    let (_db, host) = host_with_config(true, Arc::clone(&running)).await?;
+    let created = host
+        .create(
+            "owner",
+            &json!({
+                "name": "check",
+                "trigger": {"type":"every","every":"30m"},
+                "action": {"type":"prompt","prompt":"report"},
+                "timeout": null
+            }),
+        )
+        .await
+        .expect_err("null timeout must be rejected");
+    assert!(created.to_string().contains("string or false"), "{created}");
+    let created = host
+        .create(
+            "owner",
+            &json!({
+                "name": "check",
+                "trigger": {"type":"every","every":"30m"},
+                "action": {"type":"prompt","prompt":"report"}
+            }),
+        )
+        .await?;
+    let id = created["id"].as_str().context("missing id")?.to_owned();
+    let _guard = running.try_begin(&id).context("begin running")?;
+    assert!(running.try_begin(&id).is_none(), "exclusive run marker");
+    let listed = host.list("owner").await?;
+    assert!(listed.get("now").is_some());
+    let rows = listed["automations"]
+        .as_array()
+        .context("automations array")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["running"], true);
+    assert!(host.delete("owner", "aut_none").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_during_run_preserves_new_schedule_and_state() -> Result<()> {
+    use ox_automation::store::FinishResult;
+
+    let (db, host) = host().await?;
+    let store = AutomationStore::new(&db);
+    let created = host
+        .create(
+            "owner",
+            &json!({
+                "name": "check",
+                "trigger": {"type":"every","every":"30m"},
+                "action": {"type":"code","code":"return null"},
+                "timeout": "10 minutes"
+            }),
+        )
+        .await?;
+    let id = created["id"].as_str().context("missing id")?.to_owned();
+    let claimed_run = store
+        .claim_manual(&id, 10, 0)
+        .await?
+        .context("manual claim")?;
+    let updated = host
+        .update(
+            "owner",
+            &json!({
+                "id": id,
+                "trigger": {"type":"every","every":"60m"},
+                "timeout": "20 minutes",
+                "state": {"new": true}
+            }),
+        )
+        .await?;
+    assert_eq!(updated["runCount"], 1);
+    let new_due = updated["nextDueAt"].as_i64().context("new due")?;
+    let completion = ox_automation::store::Completion {
+        id: &id,
+        run_count: claimed_run.run_count,
+        status: Status::Active,
+        next_due_at: claimed_run.next_due_at,
+        retry_at: None,
+        outcome: ox_automation::types::Outcome::Fired,
+        output: Some("old output".to_owned()),
+        state: Some(json!({"old": true})),
+        now_ms: 20,
+        count_failure: true,
+        trigger: &claimed_run.trigger,
+        state_snapshot: claimed_run.state.as_ref(),
+        expires_snapshot: claimed_run.expires_at,
+    };
+    assert_eq!(store.finish(&completion).await?, FinishResult::Applied);
+    let fresh = store.get(&id).await?.context("missing fresh row")?;
+    assert_eq!(fresh.trigger, updated_trigger(&updated));
+    assert_eq!(fresh.state, Some(json!({"new": true})));
+    assert_eq!(fresh.next_due_at, Some(new_due));
+    assert_eq!(fresh.timeout.as_deref(), Some("20 minutes"));
+    assert_eq!(
+        fresh.last_outcome,
+        Some(ox_automation::types::Outcome::Fired)
+    );
+    assert_eq!(fresh.last_output.as_deref(), Some("old output"));
+
+    let replay = ox_automation::store::Completion {
+        status: Status::Done,
+        next_due_at: Some(1),
+        outcome: ox_automation::types::Outcome::Failed,
+        output: Some("stale".to_owned()),
+        state: Some(json!({"stale": true})),
+        ..completion
+    };
+    let _ = store.finish(&replay).await?;
+    let after_replay = store.get(&id).await?.context("missing row after replay")?;
+    assert_eq!(after_replay.trigger, updated_trigger(&updated));
+    assert_eq!(after_replay.state, Some(json!({"new": true})));
+    assert_eq!(after_replay.next_due_at, Some(new_due));
+    assert_eq!(after_replay.status, Status::Active);
+    Ok(())
+}
+
+fn updated_trigger(value: &Value) -> Trigger {
+    serde_json::from_value(value["trigger"].clone()).expect("trigger json")
 }

@@ -22,7 +22,7 @@ use ox_engine::runner::{Live, Runner, Services};
 use ox_llm::model_catalog::ModelCatalog;
 use ox_schema::id::now_millis;
 
-pub(crate) use automation::{change_status, first_due, info_to_value};
+pub(crate) use automation::info_to_value_running;
 
 use crate::rpc::bridge::InProcessRequest;
 
@@ -78,6 +78,10 @@ pub struct AppState {
     pub runtime: Arc<crate::runtime::Runtime>,
     /// Optional password for managed service mode. `None` keeps the API anonymous.
     pub service_password: Option<String>,
+    /// Process-local automation action grants shared by the tool host and runs.
+    pub(crate) automation_grants: Arc<crate::automation_host::GrantBook>,
+    /// Process-local running markers shared by HTTP, tools, and the scheduler.
+    pub(crate) automation_running: Arc<crate::automation_host::RunningBook>,
 }
 
 impl AppState {

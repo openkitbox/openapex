@@ -5,8 +5,6 @@
 //! carries a [`RunTicket`] so a callback from an older run can be rejected
 //! before it produces a side effect.
 
-use std::time::Duration;
-
 use anyhow::Result;
 use futures_util::future::BoxFuture;
 
@@ -66,18 +64,17 @@ pub trait Authorizer: Send + Sync {
     fn allows(&self, ticket: &RunTicket<'_>, grant: Grant<'_>) -> bool;
 }
 
-/// Per-run budgets passed to every executor.
+/// Per-run budgets passed to every executor. Action timeouts come only from
+/// the automation row's `timeout`, never from a second executor default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActionLimits {
     pub output_bytes: usize,
-    pub shell_timeout: Duration,
 }
 
 impl Default for ActionLimits {
     fn default() -> Self {
         Self {
             output_bytes: OUTPUT_BYTES,
-            shell_timeout: Duration::from_secs(30),
         }
     }
 }

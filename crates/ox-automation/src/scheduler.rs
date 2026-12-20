@@ -5,6 +5,7 @@
 //! lease and by the run ticket issued by [`AutomationStore::claim`].
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -12,9 +13,12 @@ use futures_util::stream::{self, StreamExt};
 use ox_db::Db;
 use serde_json::Value;
 
-use crate::decision::{RunOutcome, SettleInput, due_decision, next_due, settle};
+use crate::decision::{
+    Decision, DueInput, RunOutcome, SettleInput, TriggerKind, due_decision, next_due,
+    schedule_finished, settle,
+};
 use crate::lease::Lease;
-use crate::store::{AutomationStore, Completion};
+use crate::store::{AutomationStore, Completion, FinishResult};
 use crate::types::{Info, Outcome, Status, Trigger};
 
 /// An action handed to the caller with the ticket that authorises its result.
@@ -24,13 +28,17 @@ pub struct ClaimedRun {
     pub late: bool,
 }
 
-/// What an executor reports back. `terminal` marks a one-shot `at` trigger.
+/// What an executor reports back. `terminal` marks a run that ended the
+/// automation (a code program returned `done`, or a one-shot `at` trigger).
+/// `cancelled` is only set before the action starts, e.g. when shutdown or
+/// disable wins the race after claiming; it settles as a diagnostic.
 #[derive(Debug)]
 pub struct RunResult {
     pub success: bool,
     pub output: Option<String>,
     pub state: Option<Value>,
     pub terminal: bool,
+    pub cancelled: bool,
 }
 
 impl RunResult {
@@ -41,6 +49,7 @@ impl RunResult {
             output,
             state: None,
             terminal: false,
+            cancelled: false,
         }
     }
 
@@ -51,6 +60,18 @@ impl RunResult {
             output,
             state: None,
             terminal: false,
+            cancelled: false,
+        }
+    }
+
+    #[must_use]
+    pub fn cancelled(output: Option<String>) -> Self {
+        Self {
+            success: false,
+            output,
+            state: None,
+            terminal: false,
+            cancelled: true,
         }
     }
 }
@@ -61,6 +82,16 @@ pub struct TickReport {
     pub fired: usize,
     pub missed: usize,
     pub expired: usize,
+    /// Claim lost to another tick or writer.
+    pub not_claimed: usize,
+    /// Due id skipped before claiming because the caller's guard holds it.
+    pub already_running: usize,
+    /// Row vanished between listing and reading.
+    pub missing: usize,
+    /// Settlement rejected by the ticket/state guard.
+    pub stale_finish: usize,
+    /// Pre-dispatch cancellations recorded as skipped diagnostics.
+    pub cancelled: usize,
 }
 
 /// Injected clock: the decision path never calls `SystemTime::now` directly.
@@ -105,6 +136,9 @@ impl SchedulerConfig {
     }
 }
 
+/// Pre-claim predicate: returns `false` when the id is already held/running.
+pub type ClaimGuard = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Scheduler bound to one database, one store and one held lease.
 pub struct Scheduler<'a> {
     db: &'a Db,
@@ -112,6 +146,7 @@ pub struct Scheduler<'a> {
     lease: Lease<'a>,
     config: SchedulerConfig,
     enabled: bool,
+    claim_guard: Option<ClaimGuard>,
 }
 
 impl<'a> Scheduler<'a> {
@@ -123,7 +158,17 @@ impl<'a> Scheduler<'a> {
             lease,
             config: SchedulerConfig::new(),
             enabled: true,
+            claim_guard: None,
         }
+    }
+
+    /// Check whether a due id may be claimed. Returning `false` skips the id
+    /// without touching its ticket or schedule, so in-flight manual runs keep
+    /// their claim; the handler still guards against races after the claim.
+    #[must_use]
+    pub fn with_claim_guard(mut self, guard: ClaimGuard) -> Self {
+        self.claim_guard = Some(guard);
+        self
     }
 
     #[must_use]
@@ -161,8 +206,10 @@ impl<'a> Scheduler<'a> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, retry_at FROM automation
-                 WHERE status = 'active' AND next_due_at IS NOT NULL AND next_due_at <= ?1
-                 ORDER BY next_due_at, id LIMIT 64",
+                 WHERE status = 'active'
+                   AND ((next_due_at IS NOT NULL AND next_due_at <= ?1)
+                     OR (expires_at IS NOT NULL AND expires_at <= ?1))
+                 ORDER BY COALESCE(next_due_at, expires_at), id LIMIT 64",
             )
             .await?;
         let mut cursor = stmt.query([now_ms]).await?;
@@ -177,44 +224,78 @@ impl<'a> Scheduler<'a> {
         let mut claims = Vec::new();
         for (id, retry_at) in candidates {
             let Some(info) = self.store.get(&id).await? else {
+                report.missing += 1;
                 continue;
             };
-            let decision = due_decision(&crate::decision::DueInput {
+            let decision = due_decision(&DueInput {
                 now_ms,
+                kind: TriggerKind::of(&info.trigger),
                 status: info.status,
                 enabled: self.enabled,
                 next_due_at: info.next_due_at,
                 expires_at: info.expires_at,
                 retry_at,
             });
+            if !matches!(decision, Decision::Skip)
+                && let Some(guard) = &self.claim_guard
+                && !guard(id.as_str())
+            {
+                report.already_running += 1;
+                continue;
+            }
             match decision {
-                crate::decision::Decision::Skip => {}
-                crate::decision::Decision::Expire => {
-                    if self
-                        .store
-                        .set_status(&id, Status::Done, now_ms, info.run_count)
-                        .await?
-                    {
-                        report.expired += 1;
+                Decision::Skip => {}
+                Decision::Expire => {
+                    // Expiry settles through the same active+ticket guard as a
+                    // run, so a concurrent edit or completion wins cleanly.
+                    let completion = Completion {
+                        id: &info.id,
+                        run_count: info.run_count,
+                        status: Status::Done,
+                        next_due_at: None,
+                        retry_at: None,
+                        outcome: Outcome::Expired,
+                        output: None,
+                        state: None,
+                        now_ms,
+                        count_failure: false,
+                        trigger: &info.trigger,
+                        state_snapshot: info.state.as_ref(),
+                        expires_snapshot: info.expires_at,
+                    };
+                    match self.store.finish(&completion).await? {
+                        FinishResult::Applied => report.expired += 1,
+                        FinishResult::MissingTicket => report.stale_finish += 1,
                     }
                 }
-                crate::decision::Decision::Missed => {
+                Decision::Missed => {
+                    let at = matches!(info.trigger, Trigger::At { .. });
+                    let (status, next_due_at) = if at {
+                        (Status::Done, None)
+                    } else {
+                        (Status::Active, next_due(&info, now_ms)?)
+                    };
                     let completion = Completion {
-                        id: &id,
+                        id: &info.id,
                         run_count: info.run_count,
-                        status: Status::Active,
-                        next_due_at: next_due(&info, now_ms)?,
+                        status,
+                        next_due_at,
                         retry_at: None,
                         outcome: Outcome::Skipped,
                         output: None,
                         state: None,
                         now_ms,
+                        count_failure: false,
+                        trigger: &info.trigger,
+                        state_snapshot: info.state.as_ref(),
+                        expires_snapshot: info.expires_at,
                     };
-                    if self.store.finish(&completion).await? {
-                        report.missed += 1;
+                    match self.store.finish(&completion).await? {
+                        FinishResult::Applied => report.missed += 1,
+                        FinishResult::MissingTicket => report.stale_finish += 1,
                     }
                 }
-                crate::decision::Decision::Fire { late } => {
+                Decision::Fire { late } => {
                     if self.store.claim(&id, now_ms, info.run_count).await? {
                         // `claim` issues a new ticket; settle must carry that
                         // number, not the revision observed before claiming.
@@ -223,7 +304,11 @@ impl<'a> Scheduler<'a> {
                                 info: claimed,
                                 late,
                             });
+                        } else {
+                            report.missing += 1;
                         }
+                    } else {
+                        report.not_claimed += 1;
                     }
                 }
             }
@@ -250,8 +335,16 @@ impl<'a> Scheduler<'a> {
                     let Some((run, outcome)) = next else { break; };
                     // An aborted handler produced no result; never settle it.
                     let Ok(result) = outcome else { continue; };
-                    if self.complete(clock, &run, result?).await? {
-                        report.fired += 1;
+                    let result = result?;
+                    let cancelled = result.cancelled;
+                    if self.complete(clock, &run, result).await? {
+                        if cancelled {
+                            report.cancelled += 1;
+                        } else {
+                            report.fired += 1;
+                        }
+                    } else {
+                        report.stale_finish += 1;
                     }
                 }
                 _ = &mut heartbeat => {
@@ -307,38 +400,64 @@ impl<'a> Scheduler<'a> {
         } else {
             RunOutcome::Failed
         };
-        let settled = settle(&SettleInput {
-            now_ms,
-            outcome,
-            failures,
-            next_due_at: if result.success {
-                next_due(&run.info, now_ms)?
+        let one_shot = matches!(run.info.trigger, Trigger::At { .. }) || result.terminal;
+        let completion = if result.cancelled {
+            // Pre-dispatch cancellation did not run the action: record the
+            // diagnostic and leave the pending slot for the next tick.
+            Completion {
+                id: &run.info.id,
+                run_count: run.info.run_count,
+                status: Status::Active,
+                next_due_at: run.info.next_due_at,
+                retry_at: None,
+                outcome: Outcome::Skipped,
+                output: result.output,
+                state: None,
+                now_ms,
+                count_failure: false,
+                trigger: &run.info.trigger,
+                state_snapshot: run.info.state.as_ref(),
+                expires_snapshot: run.info.expires_at,
+            }
+        } else {
+            let next_due_at = if result.success {
+                if one_shot {
+                    None
+                } else {
+                    next_due(&run.info, now_ms)?
+                }
+            } else if one_shot {
+                None
             } else {
                 run.info.next_due_at
-            },
-            expires_at: run.info.expires_at,
-        });
-        let one_shot = result.success && matches!(run.info.trigger, Trigger::At { .. });
-        let completion = Completion {
-            id: &run.info.id,
-            run_count: run.info.run_count,
-            status: if one_shot {
-                Status::Done
-            } else {
-                settled.status
-            },
-            next_due_at: settled.next_due_at,
-            retry_at: settled.retry_at,
-            outcome: if one_shot {
-                Outcome::Fired
-            } else {
-                settled.outcome
-            },
-            output: result.output,
-            state: result.state,
-            now_ms,
+            };
+            let finished_schedule = result.success
+                && !one_shot
+                && schedule_finished(&run.info.trigger, run.info.expires_at, next_due_at);
+            let settled = settle(&SettleInput {
+                now_ms,
+                outcome,
+                failures,
+                next_due_at,
+                one_shot: one_shot || finished_schedule,
+            });
+            Completion {
+                id: &run.info.id,
+                run_count: run.info.run_count,
+                status: settled.status,
+                next_due_at: settled.next_due_at,
+                retry_at: settled.retry_at,
+                outcome: settled.outcome,
+                output: result.output,
+                state: result.state,
+                now_ms,
+                count_failure: !result.success,
+                trigger: &run.info.trigger,
+                state_snapshot: run.info.state.as_ref(),
+                expires_snapshot: run.info.expires_at,
+            }
         };
-        self.store.finish(&completion).await
+        Ok(self.store.finish(&completion).await? == FinishResult::Applied)
     }
 
     /// Production loop: renew the lease while idle, tick, then wait for the

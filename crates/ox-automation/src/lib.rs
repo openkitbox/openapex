@@ -6,6 +6,7 @@
 pub mod action;
 pub mod cron;
 pub mod decision;
+pub mod duration;
 pub mod lease;
 pub mod scheduler;
 pub mod store;

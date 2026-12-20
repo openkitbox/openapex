@@ -93,6 +93,25 @@ impl ToolInvoker for GateInvoker {
     }
 }
 
+struct DelayedInvoker {
+    delay: Duration,
+}
+
+impl ToolInvoker for DelayedInvoker {
+    fn invoke(&self, _path: &str, _args: &str) -> anyhow::Result<String> {
+        Ok(r#"{"ok":true}"#.to_owned())
+    }
+
+    fn start(&self, _path: &str, _args: &str, done: ox_codemode::Completion) -> anyhow::Result<()> {
+        let delay = self.delay;
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            done(Ok(r#"{"ok":true}"#.to_owned()));
+        });
+        Ok(())
+    }
+}
+
 struct NeverInvoker;
 
 impl ToolInvoker for NeverInvoker {
@@ -380,7 +399,7 @@ fn execute_calls_async_tools_run_concurrently() {
         barrier: Arc::new(Barrier::new(2)),
     });
     let limits = Limits {
-        timeout: Duration::from_secs(2),
+        timeout: Some(Duration::from_secs(2)),
         ..Limits::default()
     };
     let output = execute(
@@ -416,7 +435,7 @@ fn execute_calls_async_tools_run_concurrently() {
 #[test]
 fn execute_calls_timeout_while_a_tool_is_pending() {
     let limits = Limits {
-        timeout: Duration::from_millis(50),
+        timeout: Some(Duration::from_millis(50)),
         ..Limits::default()
     };
     let started = Instant::now();
@@ -544,5 +563,92 @@ fn execute_calls_unawaited_async_call_gets_a_terminal_record() {
         invoker.events.lock().expect("event lock").len(),
         2,
         "a completion after the run cannot add another terminal event"
+    );
+}
+
+#[test]
+fn execute_limits_default_keeps_the_thirty_second_timeout() {
+    assert_eq!(
+        Limits::default().timeout,
+        Some(Duration::from_secs(30)),
+        "existing callers keep the default wall-clock budget"
+    );
+}
+
+#[test]
+fn execute_without_timeout_runs_past_a_short_budget() {
+    let limits = Limits {
+        timeout: None,
+        ..Limits::default()
+    };
+    let output = execute(
+        "const end = Date.now() + 100; while (Date.now() < end) {} return { done: true };",
+        "{}",
+        Arc::new(NoHookInvoker),
+        &limits,
+    )
+    .expect("a run without a deadline may exceed any short budget");
+    assert_eq!(
+        output
+            .result
+            .as_ref()
+            .and_then(|result| result.get("done").and_then(Value::as_bool)),
+        Some(true),
+        "the long-running script finishes normally"
+    );
+}
+
+#[test]
+fn execute_with_timeout_stops_a_long_running_script() {
+    let timeout = Duration::from_millis(20);
+    let limits = Limits {
+        timeout: Some(timeout),
+        ..Limits::default()
+    };
+    let started = Instant::now();
+    let error = execute(
+        "const end = Date.now() + 500; while (Date.now() < end) {} return { done: true };",
+        "{}",
+        Arc::new(NoHookInvoker),
+        &limits,
+    )
+    .expect_err("the deadline interrupts the script");
+    assert!(
+        matches!(error, ExecutionError::Timeout(observed) if observed == timeout),
+        "{error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the interrupt handler stops the loop promptly"
+    );
+}
+
+#[test]
+fn execute_without_timeout_waits_for_a_pending_tool_call() {
+    let limits = Limits {
+        timeout: None,
+        ..Limits::default()
+    };
+    let output = execute(
+        "const value = await tools.ns.slow({}); return { done: true, state: value };",
+        "{}",
+        Arc::new(DelayedInvoker {
+            delay: Duration::from_millis(60),
+        }),
+        &limits,
+    )
+    .expect("without a deadline the pending call resolves");
+    assert_eq!(
+        output
+            .result
+            .as_ref()
+            .and_then(|result| result.get("state").cloned()),
+        Some(json!({ "ok": true })),
+        "the settled tool result reaches the script"
+    );
+    assert_eq!(
+        output.calls,
+        vec![record("ns.slow", CallStatus::Completed, "{}")],
+        "the call finishes with a terminal completed record"
     );
 }

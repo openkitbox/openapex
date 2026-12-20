@@ -4,6 +4,8 @@
 //! drive it over HTTP against an ephemeral port.
 
 pub mod api;
+pub(crate) mod automation_host;
+pub(crate) mod automation_plan;
 pub(crate) mod automation_wiring;
 pub(crate) mod config_watch;
 mod execute_wiring;
@@ -238,6 +240,14 @@ async fn build_state_with_mode(
     // One read-only config behind an `Arc`: every actor and spawned task clones
     // the handle, never the struct.
     let config = std::sync::Arc::new(config);
+    let automation_grants = Arc::new(automation_host::GrantBook::default());
+    let automation_running = Arc::new(automation_host::RunningBook::default());
+    let (automation_host, automation_live) = automation_host::AutomationHost::new(
+        db.clone(),
+        Arc::clone(&automation_grants),
+        Arc::clone(&automation_running),
+    );
+    tools.register_automations(automation_host);
     let tools = Arc::new(tools);
     let db_handle = db.clone();
     let bus_handle = bus.clone();
@@ -256,11 +266,13 @@ async fn build_state_with_mode(
     // composite so nested calls stream progress to this same bus and overlay.
     execute_wiring::install(&tools, runner.nested_tool_host(), bus_handle.clone());
     let permissions = runner.permission_service();
+    let live = runner.live();
+    let _ = automation_live.set(Arc::clone(&live));
     Ok(AppState {
         db: db_handle,
         bus: bus_handle,
         directory,
-        live: runner.live(),
+        live,
         permissions,
         runner,
         config_path: ox_core::config::Config::default_path(),
@@ -268,6 +280,8 @@ async fn build_state_with_mode(
         embedder,
         runtime,
         service_password: None,
+        automation_grants,
+        automation_running,
     })
 }
 
@@ -605,10 +619,6 @@ pub async fn compose_with_service_password(
     // Background `shell` completions need the same db/bus; the runner attaches
     // its waker when it is built below.
     tools.register_shell_completion(db.clone(), bus.clone());
-    let automation_grants = Arc::new(automation_wiring::GrantBook::default());
-    let (automation_host, automation_live) =
-        automation_wiring::AutomationHost::new(db.clone(), Arc::clone(&automation_grants));
-    tools.register_automations(automation_host);
     tools.jobs.load(&db).await?;
     tools.jobs.load_session_parents(&db).await?;
     // Captured before the registry is handed to the runner: the completion
@@ -626,9 +636,6 @@ pub async fn compose_with_service_password(
     )
     .await?;
     state.service_password = service_password;
-    // The tool service is built before the state exists; install its live
-    // config view once, so a reload can gate tool calls without a restart.
-    let _ = automation_live.set(Arc::clone(&state.live));
     let stop = state.runtime.stop().clone();
     // Startup producers are adopted before the listener exists: `compose`
     // never runs once shutdown has started, but an adopted handle that the
@@ -677,7 +684,7 @@ pub async fn compose_with_service_password(
     // them after the listener is up instead.
     adopt(&state, spawn_mcp_startup(&state)).await;
     adopt(&state, config_watch::spawn(&state, stop.clone())).await;
-    for task in automation_wiring::spawn_tasks(&state, Arc::clone(&automation_grants)) {
+    for task in automation_wiring::spawn_tasks(&state) {
         adopt(&state, Some(task)).await;
     }
     // Background memory consolidation. Idle unless `[magic_context]` enables

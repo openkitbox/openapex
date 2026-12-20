@@ -60,8 +60,8 @@ const fn synthetic(rpc: &'static str, note: &'static str) -> MethodSpec {
     route(Some(rpc), "-", "-", true, note)
 }
 
-/// Exhaustive snapshot of the explicit routes: 83 API, 14 compat, 6 automation,
-/// plus the catch-all goal = 105. Synthetic methods have no HTTP path.
+/// Exhaustive snapshot of the explicit routes: 83 API, 14 compat, 8 automation,
+/// plus the catch-all goal = 107. Synthetic methods have no HTTP path.
 pub(crate) static METHODS: &[MethodSpec] = &[
     // --- plan 3.1: handshake -------------------------------------------------
     synthetic(
@@ -180,36 +180,46 @@ pub(crate) static METHODS: &[MethodSpec] = &[
         "/api/experimental/usage/limits",
         "not exposed (compat.rs:353)",
     ),
-    // --- automation mount (automation.rs:27-40) ------------------------------
+    // --- automation mount (automation.rs:32-47) ------------------------------
     hidden(
         "GET",
         "/api/experimental/automation",
-        "not exposed (automation.rs:30)",
-    ),
-    hidden(
-        "POST",
-        "/api/experimental/automation",
-        "not exposed (automation.rs:31)",
-    ),
-    hidden(
-        "GET",
-        "/api/experimental/automation/{id}",
-        "not exposed (automation.rs:34)",
-    ),
-    hidden(
-        "DELETE",
-        "/api/experimental/automation/{id}",
         "not exposed (automation.rs:35)",
     ),
     hidden(
         "POST",
-        "/api/experimental/automation/{id}/pause",
+        "/api/experimental/automation",
         "not exposed (automation.rs:36)",
+    ),
+    hidden(
+        "GET",
+        "/api/experimental/automation/{id}",
+        "not exposed (automation.rs:39)",
+    ),
+    hidden(
+        "PATCH",
+        "/api/experimental/automation/{id}",
+        "not exposed (automation.rs:40)",
+    ),
+    hidden(
+        "DELETE",
+        "/api/experimental/automation/{id}",
+        "not exposed (automation.rs:41)",
+    ),
+    hidden(
+        "POST",
+        "/api/experimental/automation/{id}/pause",
+        "not exposed (automation.rs:42)",
     ),
     hidden(
         "POST",
         "/api/experimental/automation/{id}/resume",
-        "not exposed (automation.rs:37)",
+        "not exposed (automation.rs:43)",
+    ),
+    hidden(
+        "POST",
+        "/api/experimental/automation/{id}/run",
+        "not exposed (automation.rs:44)",
     ),
     // --- integrations, permissions, skills, jobs, shells ---------------------
     hidden("GET", "/api/integration", "not exposed (api.rs:1052)"),

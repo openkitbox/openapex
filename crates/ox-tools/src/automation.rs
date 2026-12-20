@@ -24,6 +24,11 @@ pub trait AutomationService: Send + Sync {
         session_id: &'a str,
         input: &'a Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
+    fn update<'a>(
+        &'a self,
+        session_id: &'a str,
+        input: &'a Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
     fn list<'a>(
         &'a self,
         session_id: &'a str,
@@ -45,7 +50,7 @@ pub trait AutomationService: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
 }
 
-/// Register the five tools on a registry. Wiring-time only: the service owns a
+/// Register the six tools on a registry. Wiring-time only: the service owns a
 /// database handle that does not exist when `with_builtins` runs.
 pub fn register(registry: &mut crate::contract::ToolRegistry, service: Arc<dyn AutomationService>) {
     let tools: Vec<Arc<dyn Tool>> = Operation::ALL
@@ -60,18 +65,53 @@ pub fn register(registry: &mut crate::contract::ToolRegistry, service: Arc<dyn A
     registry.register_all(tools);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Create,
+    Update,
     List,
     Pause,
     Resume,
     Delete,
 }
 
+fn trigger_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Set type and the matching nonempty strings. \
+            type=at: at (timestamp); type=every: every (e.g. 30m); \
+            type=cron: cron and tz (five fields and IANA zone); \
+            type=event: server and event (MCP; optional args). \
+            tz is optional for at and every."
+    })
+}
+
+fn action_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Set type and the matching nonempty string. \
+            type=prompt: prompt (optional to object with either session ID in session or agent name in subagent); \
+            type=code: code (JavaScript; optional args); type=shell: command."
+    })
+}
+
+fn clearable_duration_schema(description: &str) -> Value {
+    json!({
+        "anyOf": [{ "type": "string" }, { "const": false }],
+        "description": description
+    })
+}
+
+fn state_schema() -> Value {
+    json!({
+        "description": "Any JSON value; null clears the automation's state."
+    })
+}
+
 impl Operation {
     const ALL: &'static [Self] = &[
         Self::Create,
+        Self::Update,
         Self::List,
         Self::Pause,
         Self::Resume,
@@ -81,6 +121,7 @@ impl Operation {
     fn name(self) -> &'static str {
         match self {
             Self::Create => "automation_create",
+            Self::Update => "automation_update",
             Self::List => "automation_list",
             Self::Pause => "automation_pause",
             Self::Resume => "automation_resume",
@@ -93,6 +134,7 @@ impl Operation {
             Self::Create => {
                 "Create an automation that runs a prompt, a Code Mode script, or a shell command once at a set time, on an interval, on a cron, or when an MCP server sends an event."
             }
+            Self::Update => "Update an automation in place; omitted fields stay unchanged.",
             Self::List => {
                 "List this project's automations with their status and next run, and the current time."
             }
@@ -112,26 +154,35 @@ impl Operation {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "trigger": {
-                        "type": "object",
-                        "description": "Set type and the matching nonempty strings. \
-                            type=at: at (timestamp); type=every: every (e.g. 30m); \
-                            type=cron: cron and tz (five fields and IANA zone); \
-                            type=event: server and event (MCP; optional args). \
-                            tz is optional for at and every."
-                    },
-                    "action": {
-                        "type": "object",
-                        "description": "Set type and the matching nonempty string. \
-                            type=prompt: prompt (optional to object with either session ID in session or agent name in subagent); \
-                            type=code: code (JavaScript; optional args); type=shell: command."
-                    },
+                    "trigger": trigger_schema(),
+                    "action": action_schema(),
                     "expires": {
                         "type": "string",
                         "description": "RFC 3339 timestamp or duration such as 30m, 2h or 1d."
-                    }
+                    },
+                    "timeout": clearable_duration_schema(
+                        "Only for code and shell actions: positive duration such as 30s, 10m or 1h; false means no timeout."
+                    ),
+                    "state": state_schema()
                 },
                 "required": ["name", "trigger", "action"]
+            }),
+            Self::Update => json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "trigger": trigger_schema(),
+                    "action": action_schema(),
+                    "expires": clearable_duration_schema(
+                        "RFC 3339 timestamp or duration such as 30m, 2h or 1d; false clears the expiry."
+                    ),
+                    "timeout": clearable_duration_schema(
+                        "Only for code and shell actions: positive duration such as 30s, 10m or 1h; false clears the timeout."
+                    ),
+                    "state": state_schema()
+                },
+                "required": ["id"]
             }),
             Self::List => json!({ "type": "object", "properties": {} }),
             Self::Pause | Self::Resume | Self::Delete => json!({
@@ -176,6 +227,12 @@ impl Tool for AutomationTool {
             let session = ctx.session_id.as_str();
             let result = match self.operation {
                 Operation::Create => self.service.create(session, &input).await,
+                Operation::Update => {
+                    if input.get("id").and_then(Value::as_str).is_none() {
+                        return crate::fail("automation id is required");
+                    }
+                    self.service.update(session, &input).await
+                }
                 Operation::List => self.service.list(session).await,
                 Operation::Pause | Operation::Resume | Operation::Delete => {
                     let Some(id) = input.get("id").and_then(Value::as_str) else {

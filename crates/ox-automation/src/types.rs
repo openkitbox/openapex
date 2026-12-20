@@ -293,6 +293,18 @@ pub struct TimeInfo {
     pub updated: i64,
 }
 
+/// A requested timeout change on create or update. Updates that omit the
+/// field keep the previous value; `false` on the wire clears it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimeoutChange {
+    Set(String),
+    Clear,
+}
+
+fn running_is_skipped(running: &Option<bool>) -> bool {
+    !matches!(running, Some(true))
+}
+
 /// Public automation snapshot, shared by HTTP, tools and the scheduler.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -319,6 +331,11 @@ pub struct Info {
     pub last_outcome: Option<Outcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+    /// Server-side run indicator; never persisted in the database.
+    #[serde(default, skip_serializing_if = "running_is_skipped")]
+    pub running: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<Value>,
     pub time: TimeInfo,

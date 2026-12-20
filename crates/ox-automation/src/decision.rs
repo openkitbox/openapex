@@ -16,10 +16,29 @@ pub const RETRY_BASE_MS: i64 = 30_000;
 pub const RETRY_MAX_MS: i64 = 10 * 60_000;
 pub const MAX_ATTEMPTS: u32 = 3;
 
+/// Which schedule family a row belongs to. Watches expire on their own
+/// deadline; timers keep a due slot runnable until that slot is also late.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerKind {
+    Timer,
+    Watch,
+}
+
+impl TriggerKind {
+    #[must_use]
+    pub fn of(trigger: &Trigger) -> Self {
+        match trigger {
+            Trigger::Event { .. } => Self::Watch,
+            Trigger::At { .. } | Trigger::Every { .. } | Trigger::Cron { .. } => Self::Timer,
+        }
+    }
+}
+
 /// Snapshot of the persisted fields that decide whether a tick acts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DueInput {
     pub now_ms: i64,
+    pub kind: TriggerKind,
     pub status: Status,
     /// The `automations` config gate; a disabled feature never dispatches.
     pub enabled: bool,
@@ -37,31 +56,74 @@ pub enum Decision {
 }
 
 #[must_use]
+pub fn is_active(input: &DueInput) -> bool {
+    input.enabled && matches!(input.status, Status::Active)
+}
+
+#[must_use]
+pub fn retry_reached(input: &DueInput) -> bool {
+    input.retry_at.is_none_or(|retry| retry <= input.now_ms)
+}
+
+#[must_use]
+pub fn is_timer_due(input: &DueInput) -> bool {
+    input.next_due_at.is_some_and(|due| due <= input.now_ms)
+}
+
+#[must_use]
+pub fn eligible(input: &DueInput) -> bool {
+    is_active(input) && retry_reached(input) && is_timer_due(input)
+}
+
+/// A watch expires at its deadline. A timer expires only after its expiry has
+/// passed and the pending slot is also late, so a slot still inside the grace
+/// window keeps running and ends the automation through its own result.
+#[must_use]
+pub fn expire_due(input: &DueInput) -> bool {
+    let Some(expires) = input.expires_at else {
+        return false;
+    };
+    match input.kind {
+        TriggerKind::Watch => input.now_ms >= expires,
+        TriggerKind::Timer => {
+            input.now_ms > expires
+                && input
+                    .next_due_at
+                    .is_some_and(|due| input.now_ms.saturating_sub(due) >= LATE_AFTER_MS)
+        }
+    }
+}
+
+#[must_use]
+pub fn missed_due(input: &DueInput) -> bool {
+    input
+        .next_due_at
+        .is_some_and(|due| input.now_ms.saturating_sub(due) > MISSED_AFTER_MS)
+}
+
+#[must_use]
 pub fn due_decision(input: &DueInput) -> Decision {
-    if !input.enabled || !matches!(input.status, Status::Active) {
+    if !is_active(input) {
         return Decision::Skip;
     }
-    if input
-        .expires_at
-        .is_some_and(|expires| expires <= input.now_ms)
-    {
+    if expire_due(input) {
         return Decision::Expire;
     }
-    if input.retry_at.is_some_and(|retry| retry > input.now_ms) {
+    if !retry_reached(input) {
         return Decision::Skip;
     }
     let Some(due) = input.next_due_at else {
         return Decision::Skip;
     };
-    let age = input.now_ms - due;
+    let age = input.now_ms.saturating_sub(due);
     if age < 0 {
-        Decision::Skip
-    } else if age <= LATE_AFTER_MS {
-        Decision::Fire { late: false }
-    } else if age <= MISSED_AFTER_MS {
-        Decision::Fire { late: true }
-    } else {
-        Decision::Missed
+        return Decision::Skip;
+    }
+    if missed_due(input) {
+        return Decision::Missed;
+    }
+    Decision::Fire {
+        late: age >= LATE_AFTER_MS,
     }
 }
 
@@ -78,7 +140,9 @@ pub struct SettleInput {
     /// Number of failures already recorded on the row.
     pub failures: u32,
     pub next_due_at: Option<i64>,
-    pub expires_at: Option<i64>,
+    /// A one-shot `at` trigger, a run that returned `done`, or a repeating
+    /// schedule whose next slot is already past its expiry deadline.
+    pub one_shot: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,32 +153,39 @@ pub struct Settle {
     pub outcome: Outcome,
 }
 
+/// Exponential backoff before retrying a failed repeating run.
+#[must_use]
+pub fn retry_delay(failures: u32) -> i64 {
+    RETRY_BASE_MS
+        .saturating_mul(1i64 << failures.min(8))
+        .min(RETRY_MAX_MS)
+}
+
+/// Settle a run from its result and explicit one-shot flag. Expiry is decided
+/// by [`due_decision`] before dispatch; completion only finishes a repeating
+/// schedule whose following slot is absent or past its expiry deadline.
 #[must_use]
 pub fn settle(input: &SettleInput) -> Settle {
-    if input
-        .expires_at
-        .is_some_and(|expires| expires <= input.now_ms)
-    {
-        return Settle {
-            status: Status::Done,
-            next_due_at: input.next_due_at,
-            retry_at: None,
-            outcome: Outcome::Expired,
-        };
-    }
     match input.outcome {
         RunOutcome::Succeeded => Settle {
-            status: Status::Active,
-            next_due_at: input.next_due_at,
+            status: if input.one_shot {
+                Status::Done
+            } else {
+                Status::Active
+            },
+            next_due_at: if input.one_shot {
+                None
+            } else {
+                input.next_due_at
+            },
             retry_at: None,
             outcome: Outcome::Fired,
         },
         RunOutcome::Failed => {
-            let delay = RETRY_BASE_MS.saturating_mul(1i64 << input.failures.min(8));
-            if input.failures + 1 >= MAX_ATTEMPTS {
+            if input.one_shot || input.failures.saturating_add(1) >= MAX_ATTEMPTS {
                 Settle {
                     status: Status::Done,
-                    next_due_at: input.next_due_at,
+                    next_due_at: None,
                     retry_at: None,
                     outcome: Outcome::Failed,
                 }
@@ -122,12 +193,26 @@ pub fn settle(input: &SettleInput) -> Settle {
                 Settle {
                     status: Status::Active,
                     next_due_at: input.next_due_at,
-                    retry_at: Some(input.now_ms.saturating_add(delay.min(RETRY_MAX_MS))),
+                    retry_at: Some(input.now_ms.saturating_add(retry_delay(input.failures))),
                     outcome: Outcome::Failed,
                 }
             }
         }
     }
+}
+
+/// Whether a successful repeating scheduled run has no following slot left:
+/// either the schedule yielded none, or its next slot falls after expiry.
+#[must_use]
+pub fn schedule_finished(
+    trigger: &Trigger,
+    expires_at: Option<i64>,
+    next_due_at: Option<i64>,
+) -> bool {
+    if !matches!(trigger, Trigger::Every { .. } | Trigger::Cron { .. }) {
+        return false;
+    }
+    next_due_at.is_none_or(|next| expires_at.is_some_and(|expires| next > expires))
 }
 
 /// Compute the next due time from the trigger. `at` and `event` triggers have

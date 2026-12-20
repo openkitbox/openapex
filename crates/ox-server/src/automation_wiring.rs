@@ -5,18 +5,13 @@
 //! without a restart. All run dispatch goes through one `Scheduler`, which owns
 //! the ticket guards and the lease renewal.
 
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use futures_core::future::BoxFuture;
-use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -27,25 +22,24 @@ use ox_automation::action::prompt::{
 };
 use ox_automation::action::shell::{ShellExecutor, ShellJob, ShellOutcome, ShellRequest};
 use ox_automation::action::{
-    ActionContext, ActionExecutor, ActionLimits, Authorizer, Grant, RunTicket,
+    ActionContext, ActionExecutor, ActionLimits, Authorizer, RunTicket, bounded_output,
 };
-use ox_automation::decision;
 use ox_automation::lease::Lease;
 use ox_automation::scheduler::{
     ClaimedRun, Clock, RunResult, Scheduler, SchedulerConfig, SystemClock,
 };
-use ox_automation::store::AutomationStore;
-use ox_automation::types::{Action, Info, Status, TimeInfo, Trigger};
-use ox_codemode::Completion;
-use ox_core::config::Config;
+use ox_automation::store::{AutomationStore, Completion};
+use ox_automation::types::{Info, Outcome, Status, Trigger};
+use ox_codemode::Completion as CodemodeCompletion;
 use ox_core::event_bus::EventBus;
 use ox_db::Db;
-use ox_engine::runner::{Live, Runner, ToolRegistry};
+use ox_engine::runner::{Runner, ToolRegistry};
 use ox_schema::event::SessionEventData;
 use ox_schema::id::now_millis;
 use ox_schema::inbox::{Delivery, Item, UNATTENDED_KEY, UNATTENDED_RULES_KEY, UserPayload};
 use ox_schema::support::{LocationRef, Prompt as PromptPayload, Record, SessionMetadata};
-use ox_tools::automation::AutomationService;
+
+use crate::automation_host::{GrantBook, HostError, RunningBook};
 
 #[cfg(test)]
 mod tests;
@@ -64,6 +58,7 @@ pub(crate) struct SchedulerOptions {
     pub gate: Gate,
     pub limits: ActionLimits,
     pub authorizer: Option<Arc<dyn Authorizer>>,
+    pub running: Arc<RunningBook>,
 }
 
 impl Default for SchedulerOptions {
@@ -74,6 +69,7 @@ impl Default for SchedulerOptions {
             gate: Arc::new(|| true),
             limits: ActionLimits::default(),
             authorizer: None,
+            running: Arc::new(RunningBook::default()),
         }
     }
 }
@@ -87,22 +83,11 @@ pub(crate) fn spawn_scheduler(
     stop: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let (terminal_tx, terminal_rx) = mpsc::unbounded_channel();
-        let watcher = tokio::spawn(watch_terminals(db.clone(), terminal_rx, stop.clone()));
-        if let Err(error) = scheduler_loop(&db, executor, &options, &stop, terminal_tx).await {
+        if let Err(error) = scheduler_loop(&db, executor, &options, &stop).await {
             tracing::warn!(%error, "automation scheduler stopped");
         }
         stop.cancel();
-        let _ = watcher.await;
     })
-}
-
-/// One terminal result observed by a tick, kept until the row's completion has
-/// been settled by the scheduler.
-#[derive(Debug, Clone)]
-struct TerminalRun {
-    id: String,
-    run_count: u64,
 }
 
 async fn scheduler_loop(
@@ -110,7 +95,6 @@ async fn scheduler_loop(
     executor: Arc<dyn ActionExecutor>,
     options: &SchedulerOptions,
     stop: &CancellationToken,
-    terminals: mpsc::UnboundedSender<TerminalRun>,
 ) -> Result<()> {
     let clock = SystemClock;
     let ttl_ms = i64::try_from(options.config.ttl.as_millis())?;
@@ -139,36 +123,41 @@ async fn scheduler_loop(
         let cancelled = stop.clone();
         let limits = options.limits;
         let authorizer = options.authorizer.clone();
+        let running = Arc::clone(&options.running);
         let executor_for_handler = Arc::clone(&executor);
-        let terminals_for_handler = terminals.clone();
         let handler = move |info: &Info| {
             let executor = Arc::clone(&executor_for_handler);
             let gate = Arc::clone(&gate);
             let cancelled = cancelled.clone();
-            let terminals = terminals_for_handler.clone();
             let authorizer = authorizer.clone();
+            let running = Arc::clone(&running);
             let info = info.clone();
             async move {
                 if cancelled.is_cancelled() || !gate() {
-                    return Ok(RunResult::failed(Some(
+                    return Ok(RunResult::cancelled(Some(
                         "automations are disabled or shutting down".to_owned(),
                     )));
                 }
+                let Some(_running_guard) = running.try_begin(&info.id) else {
+                    return Ok(RunResult::cancelled(Some(format!(
+                        "automation {} is already running",
+                        info.id
+                    ))));
+                };
                 let run = ClaimedRun { info, late: false };
                 let context = ActionContext::new(now_millis(), authorizer.as_deref(), &limits);
-                let result = executor.execute(&run, context).await?;
-                if result.terminal {
-                    let _ = terminals.send(TerminalRun {
-                        id: run.info.id.clone(),
-                        run_count: run.info.run_count,
-                    });
-                }
+                let result = match executor.execute(&run, context).await {
+                    Ok(result) => result,
+                    Err(error) => RunResult::failed(Some(
+                        bounded_output(&error.to_string(), limits.output_bytes).into_owned(),
+                    )),
+                };
                 Ok(result)
             }
         };
 
-        let store = AutomationStore::new(db);
-        let scheduler = Scheduler::new(db, store, lease).with_config(options.config);
+        let scheduler =
+            scheduler_with_running(db, lease, options.config, Arc::clone(&options.running));
         let gate = Arc::clone(&options.gate);
         let cancelled = stop.clone();
         let poll = options.config.poll;
@@ -186,46 +175,16 @@ async fn scheduler_loop(
     }
 }
 
-/// A terminal action must be marked `Done` only after the scheduler has
-/// settled its own completion, which owns `last_outcome` and the code state.
-async fn watch_terminals(
-    db: Db,
-    mut terminals: mpsc::UnboundedReceiver<TerminalRun>,
-    stop: CancellationToken,
-) {
-    let store = AutomationStore::new(&db);
-    while let Some(terminal) = terminals.recv().await {
-        loop {
-            let settled = match store.get(&terminal.id).await {
-                Ok(Some(info)) => {
-                    info.run_count == terminal.run_count && info.last_outcome.is_some()
-                }
-                Ok(None) => false,
-                Err(error) => {
-                    tracing::warn!(%error, "failed to read a terminal automation");
-                    false
-                }
-            };
-            if settled {
-                match store
-                    .set_status(&terminal.id, Status::Done, now_millis(), terminal.run_count)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => tracing::debug!(
-                        id = %terminal.id,
-                        "terminal result was superseded before it could settle"
-                    ),
-                    Err(error) => tracing::warn!(%error, "failed to settle a terminal automation"),
-                }
-                break;
-            }
-            tokio::select! {
-                () = stop.cancelled() => return,
-                () = sleep(Duration::from_millis(10)) => {}
-            }
-        }
-    }
+fn scheduler_with_running<'a>(
+    db: &'a Db,
+    lease: Lease<'a>,
+    config: SchedulerConfig,
+    running: Arc<RunningBook>,
+) -> Scheduler<'a> {
+    let store = AutomationStore::new(db);
+    Scheduler::new(db, store, lease)
+        .with_config(config)
+        .with_claim_guard(Arc::new(move |id| !running.contains(id)))
 }
 
 /// Translate one published MCP event into a due tick for matching event
@@ -292,265 +251,6 @@ pub(crate) fn spawn_event_bridge(db: Db, bus: EventBus, stop: CancellationToken)
 pub(crate) fn production_gate(state: &crate::api::AppState) -> Gate {
     let state = state.clone();
     Arc::new(move || state.services().config.automations && !state.runtime.is_closing())
-}
-
-// ---------------------------------------------------------------------------
-// Creation-time grants and the tool service
-// ---------------------------------------------------------------------------
-
-/// What the creating tool call approved for one automation. There is no
-/// interactive approval during an unattended run, so an automation created in
-/// another process (or before a restart) has no grants and fails closed.
-#[derive(Default)]
-struct Grants {
-    shell: bool,
-    execute: bool,
-    tools: HashSet<String>,
-    sessions: HashSet<String>,
-    subagents: HashSet<String>,
-}
-
-#[derive(Default)]
-pub(crate) struct GrantBook {
-    grants: Mutex<HashMap<String, Grants>>,
-}
-
-impl GrantBook {
-    fn forget(&self, id: &str) {
-        self.grants
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(id);
-    }
-}
-
-impl Authorizer for GrantBook {
-    fn allows(&self, ticket: &RunTicket<'_>, grant: Grant<'_>) -> bool {
-        let book = self
-            .grants
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(grants) = book.get(ticket.id) else {
-            return false;
-        };
-        match grant {
-            Grant::Shell => grants.shell,
-            Grant::Execute => grants.execute,
-            Grant::Tool(name) => grants.execute && grants.tools.contains(name),
-            Grant::Subagent(name) => grants.subagents.contains(name),
-            Grant::Session(name) => grants.sessions.contains(name),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateInput {
-    name: String,
-    trigger: Trigger,
-    action: Action,
-    #[serde(default)]
-    expires: Option<String>,
-}
-
-/// Host half of the five automation tools. The caller's session determines
-/// the project; a row from another project is never returned or changed.
-pub(crate) struct AutomationHost {
-    db: Db,
-    grants: Arc<GrantBook>,
-    live: Arc<OnceLock<Arc<Live>>>,
-}
-
-impl AutomationHost {
-    #[must_use]
-    pub(crate) fn new(db: Db, grants: Arc<GrantBook>) -> (Arc<Self>, Arc<OnceLock<Arc<Live>>>) {
-        let live = Arc::new(OnceLock::new());
-        let host = Arc::new(Self {
-            db,
-            grants,
-            live: Arc::clone(&live),
-        });
-        (host, live)
-    }
-
-    fn enabled(&self) -> bool {
-        self.live
-            .get()
-            .is_some_and(|live| live.current().config.automations)
-    }
-
-    async fn session_project(&self, session_id: &str) -> Result<(String, String)> {
-        let conn = self.db.acquire().await?;
-        let mut statement = conn
-            .prepare("SELECT project_id, directory FROM session_v2 WHERE id = ?1")
-            .await?;
-        let row = ox_db::optional(&mut statement, (session_id,)).await?;
-        let Some(row) = row else {
-            bail!("session {session_id} does not exist");
-        };
-        Ok((row.get(0)?, row.get(1)?))
-    }
-
-    async fn scoped_info(&self, session_id: &str, id: &str) -> Result<Option<Info>> {
-        let (project_id, _) = self.session_project(session_id).await?;
-        let Some(info) = AutomationStore::new(&self.db).get(id).await? else {
-            return Ok(None);
-        };
-        Ok((info.project_id == project_id).then_some(info))
-    }
-
-    async fn build_info(&self, session_id: &str, input: &Value) -> Result<Info> {
-        let input: CreateInput = serde_json::from_value(input.clone())?;
-        input.trigger.validate(None)?;
-        input.action.validate()?;
-        let (project_id, directory) = self.session_project(session_id).await?;
-        let config = self
-            .live
-            .get()
-            .map_or_else(Config::default, |live| (*live.current().config).clone());
-        let zone = input
-            .trigger
-            .tz()
-            .or(config.timezone.as_deref())
-            .unwrap_or("UTC")
-            .to_owned();
-        let now = now_millis();
-        let expires_at = input
-            .expires
-            .as_deref()
-            .map(|expires| parse_expiry(expires, now))
-            .transpose()?;
-        let next_due_at = crate::api::first_due(
-            &input.trigger,
-            &zone,
-            now,
-            expires_at,
-            decision::parse_every,
-        )?;
-        Ok(Info {
-            id: ox_schema::id::id("aut"),
-            name: input.name,
-            project_id,
-            session_id: Some(session_id.to_owned()),
-            directory,
-            trigger: input.trigger,
-            tz: zone,
-            action: input.action,
-            expires_at,
-            status: Status::Active,
-            next_due_at,
-            run_count: 0,
-            last_run_at: None,
-            last_outcome: None,
-            last_output: None,
-            state: None,
-            time: TimeInfo {
-                created: now,
-                updated: now,
-            },
-        })
-    }
-}
-
-/// A relative duration (`30m`, `2h`, `1d`) or an absolute RFC 3339 timestamp.
-fn parse_expiry(value: &str, now_ms: i64) -> Result<i64> {
-    let raw = value.trim();
-    let (amount, unit_ms) = match raw.chars().last() {
-        Some('m') => (&raw[..raw.len() - 1], 60_000),
-        Some('h') => (&raw[..raw.len() - 1], 3_600_000),
-        Some('d') => (&raw[..raw.len() - 1], 86_400_000),
-        _ => {
-            let stamp: jiff::Timestamp = raw.parse()?;
-            return Ok(stamp.as_millisecond());
-        }
-    };
-    let count: i64 = amount.parse()?;
-    ensure!(count > 0, "expiry must be in the future");
-    Ok(now_ms.saturating_add(count.saturating_mul(unit_ms)))
-}
-
-impl AutomationService for AutomationHost {
-    fn create<'a>(
-        &'a self,
-        session_id: &'a str,
-        input: &'a Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
-        Box::pin(async move {
-            ensure!(self.enabled(), "automations are disabled in config");
-            let info = self.build_info(session_id, input).await?;
-            AutomationStore::new(&self.db).insert(&info).await?;
-            // Permission to create a record is not approval for an unattended
-            // action. This host receives no action-specific approval receipt.
-            Ok(crate::api::info_to_value(&info))
-        })
-    }
-
-    fn list<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
-        Box::pin(async move {
-            ensure!(self.enabled(), "automations are disabled in config");
-            let (project_id, _) = self.session_project(session_id).await?;
-            let rows = AutomationStore::new(&self.db).list(&project_id).await?;
-            let items: Vec<Value> = rows.iter().map(crate::api::info_to_value).collect();
-            Ok(serde_json::json!({
-                "now": now_millis(),
-                "automations": items,
-            }))
-        })
-    }
-
-    fn pause<'a>(
-        &'a self,
-        session_id: &'a str,
-        id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
-        let status = Status::Paused;
-        Box::pin(async move { self.set_status(session_id, id, status).await })
-    }
-
-    fn resume<'a>(
-        &'a self,
-        session_id: &'a str,
-        id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
-        let status = Status::Active;
-        Box::pin(async move { self.set_status(session_id, id, status).await })
-    }
-
-    fn delete<'a>(
-        &'a self,
-        session_id: &'a str,
-        id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
-        Box::pin(async move {
-            ensure!(self.enabled(), "automations are disabled in config");
-            ensure!(
-                self.scoped_info(session_id, id).await?.is_some(),
-                "automation {id} does not exist in this project"
-            );
-            ensure!(
-                AutomationStore::new(&self.db).delete(id).await?,
-                "automation {id} could not be removed"
-            );
-            self.grants.forget(id);
-            Ok(serde_json::json!({ "id": id, "removed": true }))
-        })
-    }
-}
-
-impl AutomationHost {
-    async fn set_status(&self, session_id: &str, id: &str, status: Status) -> Result<Value> {
-        ensure!(self.enabled(), "automations are disabled in config");
-        let info = self
-            .scoped_info(session_id, id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("automation {id} does not exist in this project"))?;
-        crate::api::change_status(&self.db, &info, status)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("automation {id} is done, changed or no longer exists"))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -696,10 +396,18 @@ struct ServerShell {
 impl ShellJob for ServerShell {
     fn run<'a>(&'a self, req: ShellRequest<'a>) -> BoxFuture<'a, Result<ShellOutcome>> {
         Box::pin(async move {
+            let timeout_ms = req
+                .timeout
+                .map(|timeout| {
+                    u64::try_from(timeout.as_millis())
+                        .map(|millis| millis.max(1))
+                        .map_err(|error| anyhow::anyhow!("shell timeout out of range: {error}"))
+                })
+                .transpose()?;
             let session = self.shells.spawn(ox_tools::shell::sessions::SpawnRequest {
                 command: req.command.to_owned(),
                 cwd: PathBuf::from(req.cwd),
-                timeout_ms: Some(i64::try_from(req.timeout.as_millis())?.max(1).try_into()?),
+                timeout_ms,
                 completion: None,
                 foreground: false,
                 owner: None,
@@ -761,7 +469,7 @@ impl ox_codemode::ToolInvoker for RegistryInvoker {
         })
     }
 
-    fn start(&self, path: &str, args: &str, done: Completion) -> Result<()> {
+    fn start(&self, path: &str, args: &str, done: CodemodeCompletion) -> Result<()> {
         // No runtime means no place to drive the tool; returning `Err` lets the
         // runtime settle the call with an error instead of leaving it pending.
         let handle = tokio::runtime::Handle::try_current()?;
@@ -830,30 +538,167 @@ fn server_actions(
     }
 }
 
-fn scheduler_options(gate: Gate, grants: Arc<GrantBook>) -> SchedulerOptions {
+fn scheduler_options(
+    gate: Gate,
+    grants: Arc<GrantBook>,
+    running: Arc<RunningBook>,
+) -> SchedulerOptions {
     SchedulerOptions {
         owner: format!("ox-{}-{}", std::process::id(), ox_schema::id::id("own")),
         gate,
         authorizer: Some(grants),
+        running,
         ..SchedulerOptions::default()
     }
 }
 
 /// All background tasks the composition owns for automations. Both are
 /// adopted by `Runtime` at startup and join on the same stop signal.
-pub(crate) fn spawn_tasks(
-    state: &crate::api::AppState,
-    grants: Arc<GrantBook>,
-) -> Vec<JoinHandle<()>> {
+pub(crate) fn spawn_tasks(state: &crate::api::AppState) -> Vec<JoinHandle<()>> {
     let stop = state.runtime.stop().clone();
     let scheduler = spawn_scheduler(
         state.db.clone(),
         Arc::new(server_actions(state)),
-        scheduler_options(production_gate(state), grants),
+        scheduler_options(
+            production_gate(state),
+            Arc::clone(&state.automation_grants),
+            Arc::clone(&state.automation_running),
+        ),
         stop.clone(),
     );
     vec![
         scheduler,
         spawn_event_bridge(state.db.clone(), state.bus.clone(), stop),
     ]
+}
+
+fn attach_running(mut info: Info, running: &RunningBook) -> Info {
+    if running.contains(&info.id) {
+        info.running = Some(true);
+    }
+    info
+}
+
+/// The single authoritative manual-run implementation shared by HTTP callers.
+/// It runs an active timer automation without consuming its schedule slot.
+pub(crate) async fn run_now(
+    state: &crate::api::AppState,
+    project_id: &str,
+    id: &str,
+) -> Result<Info> {
+    let guard = state
+        .automation_running
+        .try_begin(id)
+        .ok_or_else(|| HostError::invalid("The automation is already running"))?;
+    let store = AutomationStore::new(&state.db);
+    let claimed = loop {
+        let Some(current) = store.get(id).await? else {
+            return Err(HostError::not_found(id));
+        };
+        if current.project_id != project_id {
+            return Err(HostError::not_found(id));
+        }
+        if current.status != Status::Active {
+            return Err(HostError::invalid(
+                "Resume the automation before running it",
+            ));
+        }
+        if matches!(current.trigger, Trigger::Event { .. }) {
+            return Err(HostError::invalid(
+                "An event automation runs only when its event arrives",
+            ));
+        }
+        if let Some(claimed) = store
+            .claim_manual(id, now_millis(), current.run_count)
+            .await?
+        {
+            break claimed;
+        }
+    };
+    let limits = ActionLimits::default();
+    if !tokio::fs::metadata(&claimed.directory)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        let reason = format!("Directory no longer exists: {}", claimed.directory);
+        let output = bounded_output(&reason, limits.output_bytes).into_owned();
+        let completion = Completion {
+            id: &claimed.id,
+            run_count: claimed.run_count,
+            status: Status::Paused,
+            next_due_at: claimed.next_due_at,
+            retry_at: None,
+            outcome: Outcome::Failed,
+            output: Some(output),
+            state: None,
+            now_ms: now_millis(),
+            count_failure: false,
+            trigger: &claimed.trigger,
+            state_snapshot: claimed.state.as_ref(),
+            expires_snapshot: claimed.expires_at,
+        };
+        let _ = store.finish(&completion).await?;
+        drop(guard);
+        let fresh = store
+            .get(id)
+            .await?
+            .ok_or_else(|| HostError::not_found(id))?;
+        return Ok(attach_running(fresh, &state.automation_running));
+    }
+
+    let run = ClaimedRun {
+        info: claimed.clone(),
+        late: false,
+    };
+    let actions = server_actions(state);
+    let context = ActionContext::new(
+        now_millis(),
+        Some(state.automation_grants.as_ref()),
+        &limits,
+    );
+    let result = actions.execute(&run, context).await;
+    let (success, output, state_value, terminal) = match result {
+        Ok(result) => (
+            result.success,
+            result
+                .output
+                .map(|output| bounded_output(&output, limits.output_bytes).into_owned()),
+            result.state,
+            result.terminal,
+        ),
+        Err(error) => (
+            false,
+            Some(bounded_output(&error.to_string(), limits.output_bytes).into_owned()),
+            None,
+            false,
+        ),
+    };
+    let one_shot = matches!(run.info.trigger, Trigger::At { .. }) || terminal;
+    let done = one_shot;
+    let completion = Completion {
+        id: &run.info.id,
+        run_count: run.info.run_count,
+        status: if done { Status::Done } else { Status::Active },
+        next_due_at: if done { None } else { run.info.next_due_at },
+        retry_at: None,
+        outcome: if success {
+            Outcome::Fired
+        } else {
+            Outcome::Failed
+        },
+        output,
+        state: state_value,
+        now_ms: now_millis(),
+        count_failure: false,
+        trigger: &run.info.trigger,
+        state_snapshot: run.info.state.as_ref(),
+        expires_snapshot: run.info.expires_at,
+    };
+    let _ = store.finish(&completion).await?;
+    drop(guard);
+    let fresh = store
+        .get(id)
+        .await?
+        .ok_or_else(|| HostError::not_found(id))?;
+    Ok(attach_running(fresh, &state.automation_running))
 }

@@ -181,7 +181,7 @@ fn execute_impl(
         ));
     }
 
-    let deadline = Instant::now() + limits.timeout;
+    let deadline = limits.timeout.map(|timeout| Instant::now() + timeout);
     let interrupted = Arc::new(AtomicBool::new(false));
     let runtime =
         Runtime::new().map_err(|err| ExecutionError::Runtime(format!("create runtime: {err}")))?;
@@ -189,7 +189,7 @@ fn execute_impl(
     runtime.set_max_stack_size(limits.stack_bytes);
     let trip = interrupted.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        let expired = Instant::now() >= deadline;
+        let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
         if expired {
             trip.store(true, Ordering::Relaxed);
         }
@@ -229,12 +229,12 @@ fn execute_impl(
         loop {
             if expired(&interrupted, deadline) {
                 abandon_pending(&pending, invoker.as_ref(), &calls);
-                return Err(ExecutionError::Timeout(limits.timeout));
+                return Err(timed_out(limits));
             }
             while ctx.execute_pending_job() {
                 if expired(&interrupted, deadline) {
                     abandon_pending(&pending, invoker.as_ref(), &calls);
-                    return Err(ExecutionError::Timeout(limits.timeout));
+                    return Err(timed_out(limits));
                 }
             }
             while let Ok(message) = rx.try_recv() {
@@ -247,17 +247,23 @@ fn execute_impl(
                 }
                 if expired(&interrupted, deadline) {
                     abandon_pending(&pending, invoker.as_ref(), &calls);
-                    return Err(ExecutionError::Timeout(limits.timeout));
+                    return Err(timed_out(limits));
                 }
             }
             match promise.state() {
                 PromiseState::Pending => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        abandon_pending(&pending, invoker.as_ref(), &calls);
-                        return Err(ExecutionError::Timeout(limits.timeout));
-                    }
-                    match rx.recv_timeout(remaining.min(WAIT_SLICE)) {
+                    let wait = match deadline {
+                        Some(deadline) => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                abandon_pending(&pending, invoker.as_ref(), &calls);
+                                return Err(timed_out(limits));
+                            }
+                            remaining.min(WAIT_SLICE)
+                        }
+                        None => WAIT_SLICE,
+                    };
+                    match rx.recv_timeout(wait) {
                         Ok(message) => {
                             if let Some(error) =
                                 settle_message(&settle, &pending, invoker.as_ref(), &calls, message)
@@ -292,7 +298,7 @@ fn execute_impl(
                     };
                     if expired(&interrupted, deadline) {
                         abandon_pending(&pending, invoker.as_ref(), &calls);
-                        return Err(ExecutionError::Timeout(limits.timeout));
+                        return Err(timed_out(limits));
                     }
                     if let Some(error) = tool_error {
                         abandon_pending(&pending, invoker.as_ref(), &calls);
@@ -310,7 +316,7 @@ fn execute_impl(
         }
     });
     if expired(&interrupted, deadline) {
-        return Err(ExecutionError::Timeout(limits.timeout));
+        return Err(timed_out(limits));
     }
     let result = outcome?;
     let (kept_logs, truncated) =
@@ -417,8 +423,18 @@ fn send_error(tx: &Sender<CompletionMessage>, ticket: u64, claimed: &AtomicBool,
     }
 }
 
-fn expired(interrupted: &AtomicBool, deadline: Instant) -> bool {
-    interrupted.load(Ordering::Relaxed) || Instant::now() >= deadline
+fn expired(interrupted: &AtomicBool, deadline: Option<Instant>) -> bool {
+    interrupted.load(Ordering::Relaxed)
+        || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Build the timeout error for a run that actually crossed a deadline.
+fn timed_out(limits: &Limits) -> ExecutionError {
+    ExecutionError::Timeout(
+        limits
+            .timeout
+            .expect("expiration requires a configured timeout"),
+    )
 }
 
 /// Resolve or reject one JS promise and publish its terminal record. The

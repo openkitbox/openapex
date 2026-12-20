@@ -628,6 +628,12 @@ const MIGRATION_V26: &str = r#"
 ALTER TABLE mc_memory ADD COLUMN superseded_by text;
 "#;
 
+/// V27: per-automation run timeout for code and shell actions. `NULL` means no
+/// limit and existing rows keep that behavior.
+const MIGRATION_V27: &str = r#"
+ALTER TABLE automation ADD COLUMN timeout text;
+"#;
+
 /// Versioned migrations, applied in order. `PRAGMA user_version` tracks how
 /// far the database has been migrated; each migration runs in a transaction
 /// that bumps `user_version` to its own version number.
@@ -658,6 +664,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (24, MIGRATION_V24),
     (25, MIGRATION_V25),
     (26, MIGRATION_V26),
+    (27, MIGRATION_V27),
 ];
 
 /// Async handle to the database.

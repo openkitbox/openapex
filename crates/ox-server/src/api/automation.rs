@@ -6,13 +6,10 @@
 //! default; those are created through the tools in a local session.
 
 use std::path::Path;
-use std::str::FromStr;
 
-use anyhow::{Result, bail, ensure};
-use ox_automation::cron::Cron;
+use anyhow::Result;
 use ox_automation::store::AutomationStore;
-use ox_automation::types::{Action, Info, Status, Target, TimeInfo, Trigger};
-use ox_db::Db;
+use ox_automation::types::{Action, Info, Status, TimeoutChange, Trigger};
 use ox_schema::id;
 use salvo::http::StatusCode;
 use salvo::prelude::*;
@@ -21,12 +18,17 @@ use serde_json::{Value, json};
 
 use super::compat::{directory_of, envelope};
 use super::state;
+use crate::automation_host::{
+    ActionScope, HostError, RunningBook, change_status, session_scope, update_stored,
+    validate_action_target,
+};
+use crate::automation_plan::{self, CreateFields, CreateScope, UpdateFields};
 use crate::project::resolve_project;
 
 #[cfg(test)]
 mod tests;
 
-/// Mount the six upstream automation routes under `/api/experimental`.
+/// Mount the eight upstream automation routes under `/api/experimental`.
 pub(crate) fn mount(api: Router) -> Router {
     api.push(
         Router::with_path("experimental/automation")
@@ -35,9 +37,11 @@ pub(crate) fn mount(api: Router) -> Router {
             .push(
                 Router::with_path("{id}")
                     .get(get)
+                    .patch(update)
                     .delete(delete)
                     .push(Router::with_path("pause").post(pause))
-                    .push(Router::with_path("resume").post(resume)),
+                    .push(Router::with_path("resume").post(resume))
+                    .push(Router::with_path("run").post(run)),
             ),
     )
 }
@@ -48,7 +52,7 @@ pub(crate) const AUTOMATION_COMMAND_PROMPT: &str = "Manage this project's automa
 Request: $ARGUMENTS\n\n\
 Call the automation tools directly. For an empty request or a listing, call `automation_list` only. \
 Show each automation's name, trigger, status and next run if known. Say if the list is empty.\n\n\
-To make changes, use `automation_create`, `automation_pause`, `automation_resume` or `automation_delete`. \
+To make changes, use `automation_create`, `automation_update`, `automation_pause`, `automation_resume` or `automation_delete`. \
 Find IDs with `automation_list`. Report what changed and the next run, if any, in one line.";
 
 /// Public snapshot in upstream wire spelling. The domain type spells the
@@ -63,12 +67,23 @@ pub fn info_to_value(info: &Info) -> Value {
     value
 }
 
+/// Overlay the process-local running marker; false is omitted on the wire.
+pub(crate) fn info_to_value_running(info: &Info, running: &RunningBook) -> Value {
+    let mut value = info_to_value(info);
+    if running.contains(&info.id)
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert("running".to_owned(), Value::Bool(true));
+    }
+    value
+}
+
 /// The tool host port reports the same disabled shape as HTTP.
 #[must_use]
 pub fn disabled_error() -> Value {
     json!({
-        "_tag": "Automation.DisabledError",
-        "message": "Automations are disabled. Set automations to true in config to enable them.",
+        "_tag": "ForbiddenError",
+        "message": crate::automation_host::DISABLED_MESSAGE,
     })
 }
 
@@ -90,6 +105,19 @@ fn invalid(res: &mut Response, message: &str) {
     api_error(res, StatusCode::BAD_REQUEST, "InvalidRequestError", message);
 }
 
+fn invalid_automation(res: &mut Response, message: &str) {
+    res.status_code(StatusCode::BAD_REQUEST);
+    res.render(Json(json!({
+        "_tag": "InvalidRequestError",
+        "message": message,
+        "kind": "automation",
+    })));
+}
+
+fn forbidden(res: &mut Response, message: &str) {
+    api_error(res, StatusCode::FORBIDDEN, "ForbiddenError", message);
+}
+
 fn not_found(res: &mut Response, id: &str) {
     res.status_code(StatusCode::NOT_FOUND);
     res.render(Json(json!({
@@ -97,6 +125,28 @@ fn not_found(res: &mut Response, id: &str) {
         "automationID": id,
         "message": format!("Automation not found: {id}"),
     })));
+}
+
+fn internal(res: &mut Response, error: &anyhow::Error) {
+    api_error(
+        res,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "InternalServerError",
+        &error.to_string(),
+    );
+}
+
+fn map_host_error(res: &mut Response, error: &anyhow::Error) {
+    match error.downcast_ref::<HostError>() {
+        Some(HostError::Invalid(message)) => invalid_automation(res, message),
+        Some(HostError::Forbidden(message)) => forbidden(res, message),
+        Some(HostError::Disabled) => disabled(res),
+        Some(HostError::MissingSession(session_id)) => {
+            crate::api::session::session_not_found(res, session_id);
+        }
+        Some(HostError::NotFound(id)) => not_found(res, id),
+        None => internal(res, error),
+    }
 }
 
 #[derive(Deserialize)]
@@ -107,202 +157,14 @@ struct CreateBody {
     action: Action,
     #[serde(default)]
     expires: Option<String>,
+    #[serde(default)]
+    timeout: Option<String>,
+    #[serde(default)]
+    state: Option<Value>,
+    #[serde(default)]
+    directory: Option<String>,
     #[serde(default, rename = "sessionID")]
     session_id: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-struct SessionScope {
-    project_id: String,
-}
-
-/// Only the owning project's sessions may be named as an automation owner.
-async fn session_scope(db: &Db, session_id: &str) -> Result<Option<SessionScope>> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare("SELECT project_id FROM session_v2 WHERE id = ?1")
-        .await?;
-    Ok(ox_db::optional(&mut stmt, [session_id])
-        .await?
-        .map(|row| row.get::<String>(0))
-        .transpose()?
-        .map(|project_id| SessionScope { project_id }))
-}
-
-fn parse_duration(input: &str) -> Result<i64> {
-    let text = input.trim();
-    let split = text
-        .find(|character: char| character.is_ascii_alphabetic())
-        .ok_or_else(|| anyhow::anyhow!("Invalid duration: {input}"))?;
-    let (number, unit) = text.split_at(split);
-    let amount: f64 = number
-        .trim()
-        .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid duration: {input}"))?;
-    let factor = match unit.trim().to_ascii_lowercase().as_str() {
-        "ms" | "millisecond" | "milliseconds" => 1,
-        "s" | "sec" | "secs" | "second" | "seconds" => 1_000,
-        "m" | "min" | "mins" | "minute" | "minutes" => 60_000,
-        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000,
-        "d" | "day" | "days" => 86_400_000,
-        "w" | "week" | "weeks" => 604_800_000,
-        _ => bail!("Invalid duration: {input}"),
-    };
-    ensure!(amount > 0.0, "Invalid duration: {input}");
-    Ok((amount * factor as f64).round() as i64)
-}
-
-/// Upstream `parseTime`: relative `in …`, an offset-bearing RFC 3339 instant,
-/// or a civil datetime interpreted in the automation's zone.
-fn parse_time(input: &str, zone: &str, now: i64) -> Result<i64> {
-    if let Some(relative) = input.trim().strip_prefix("in ") {
-        return Ok(now
-            .checked_add(parse_duration(relative)?)
-            .unwrap_or(i64::MAX));
-    }
-    if let Ok(timestamp) = jiff::Timestamp::from_str(input.trim()) {
-        return Ok(timestamp.as_millisecond());
-    }
-    let civil = jiff::civil::DateTime::from_str(input.trim())?;
-    let zoned = civil.to_zoned_datetime(jiff::tz::TimeZone::get(zone)?)?;
-    let timestamp = zoned.timestamp();
-    Ok(timestamp.as_millisecond())
-}
-
-fn http_interval(every: &str, action: &Action) -> Result<i64> {
-    let interval = parse_duration(every)?;
-    // Upstream's minimum interval: prompts are human-scale, code and
-    // shell actions may tick every 15 seconds.
-    let minimum = if matches!(action, Action::Prompt { .. }) {
-        60_000
-    } else {
-        15_000
-    };
-    ensure!(
-        interval >= minimum,
-        "trigger.every is below the {minimum}ms minimum"
-    );
-    Ok(interval)
-}
-
-/// Compute the initial deadline for both creation paths. The two input
-/// formats differ only in how an interval is parsed and validated.
-pub(crate) fn first_due(
-    trigger: &Trigger,
-    zone: &str,
-    now: i64,
-    expires_at: Option<i64>,
-    interval: impl FnOnce(&str) -> Result<i64>,
-) -> Result<Option<i64>> {
-    let due = match trigger {
-        Trigger::At { at, .. } => Some(parse_time(at, zone, now)?),
-        Trigger::Every { every, .. } => Some(now.saturating_add(interval(every)?)),
-        Trigger::Cron { cron, .. } => Cron::parse(cron)?.next_after(now, zone)?,
-        Trigger::Event { .. } => None,
-    };
-    ensure!(
-        expires_at.is_none_or(|expiry| due.unwrap_or(now) <= expiry),
-        "The automation expires before it first runs"
-    );
-    Ok(due)
-}
-
-fn action_kind(action: &Action) -> &'static str {
-    match action {
-        Action::Prompt { .. } => "prompt",
-        Action::Code { .. } => "code",
-        Action::Shell { .. } => "shell",
-    }
-}
-
-/// Validate and build the row without touching storage. Every rejection here
-/// is fail-closed: no owner, no unattended action; no zone, no wall-clock
-/// trigger; no cross-project session.
-async fn build_info(
-    db: &Db,
-    body: CreateBody,
-    directory: &str,
-    project_id: &str,
-    zone: &str,
-    now: i64,
-) -> Result<Info> {
-    ensure!(!body.name.trim().is_empty(), "name must not be empty");
-    body.trigger.validate(Some(zone))?;
-    body.action.validate()?;
-    if matches!(body.trigger, Trigger::Event { .. }) {
-        bail!("Create an event automation from a tool call in a local session");
-    }
-
-    let owner = match body.session_id.as_deref() {
-        Some(id) => {
-            let Some(scope) = session_scope(db, id).await? else {
-                bail!("Session not found: {id}");
-            };
-            ensure!(
-                scope.project_id == project_id,
-                "Session {id} is in another project"
-            );
-            Some(id.to_owned())
-        }
-        None => None,
-    };
-    match &body.action {
-        Action::Prompt { to, .. } => match to {
-            Some(Target::Session { session }) => {
-                let Some(scope) = session_scope(db, session).await? else {
-                    bail!("Session not found: {session}");
-                };
-                ensure!(
-                    scope.project_id == project_id,
-                    "Session {session} is in another project"
-                );
-            }
-            Some(Target::Subagent { .. }) | None if owner.is_none() => {
-                bail!("A prompt action needs `to` when there is no session")
-            }
-            Some(Target::Subagent { .. }) | None => {}
-        },
-        Action::Code { .. } | Action::Shell { .. } if owner.is_none() => {
-            bail!("A {} action needs a session", action_kind(&body.action))
-        }
-        Action::Code { .. } | Action::Shell { .. } => {
-            bail!(
-                "Unattended {} actions need an interactive permission grant",
-                action_kind(&body.action)
-            )
-        }
-    }
-
-    let expires_at = body
-        .expires
-        .as_deref()
-        .map(|expires| parse_time(expires, zone, now))
-        .transpose()?;
-    let next_due_at = first_due(&body.trigger, zone, now, expires_at, |every| {
-        http_interval(every, &body.action)
-    })?;
-    Ok(Info {
-        id: id::id("aut"),
-        name: body.name,
-        project_id: project_id.to_owned(),
-        session_id: owner,
-        directory: directory.to_owned(),
-        trigger: body.trigger,
-        tz: zone.to_owned(),
-        action: body.action,
-        expires_at,
-        status: Status::Active,
-        next_due_at,
-        run_count: 0,
-        last_run_at: None,
-        last_outcome: None,
-        last_output: None,
-        state: None,
-        time: TimeInfo {
-            created: now,
-            updated: now,
-        },
-    })
 }
 
 #[handler] // operation_id: experimental.automation.create
@@ -316,36 +178,102 @@ pub(crate) async fn create(req: &mut Request, depot: &mut Depot, res: &mut Respo
         invalid(res, "Invalid request body");
         return;
     };
-    let directory = directory_of(req);
-    let Ok(project) = resolve_project(&app.db, Path::new(&directory)).await else {
-        invalid(res, "Directory does not exist");
-        return;
+    let directory = match body.directory.as_deref() {
+        Some(directory) => directory.to_owned(),
+        None => directory_of(req),
     };
-    let services = app.services();
-    let zone = body
-        .trigger
-        .tz()
-        .or(services.config.timezone.as_deref())
-        .unwrap_or("UTC")
-        .to_owned();
-    let now = id::now_millis();
-    let info = match build_info(&app.db, body, &directory, &project.id, &zone, now).await {
-        Ok(info) => info,
-        Err(error) => {
-            invalid(res, &error.to_string());
-            return;
-        }
-    };
-    if let Err(error) = AutomationStore::new(&app.db).insert(&info).await {
-        api_error(
+    if !Path::new(&directory).is_absolute() {
+        invalid_automation(
             res,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            &error.to_string(),
+            &format!("Directory must be an absolute path: {directory}"),
         );
         return;
     }
-    res.render(Json(envelope(&directory, info_to_value(&info))));
+    let project = match resolve_project(&app.db, Path::new(&directory)).await {
+        Ok(project) => project,
+        Err(_) => {
+            invalid_automation(res, &format!("Directory does not exist: {directory}"));
+            return;
+        }
+    };
+    let owner = match body.session_id.as_deref() {
+        Some(session_id) => match session_scope(&app.db, session_id).await {
+            Ok(Some(scope)) if scope.project_id == project.id => Some(session_id.to_owned()),
+            Ok(Some(_)) => {
+                invalid_automation(res, &format!("Session {session_id} is in another project"));
+                return;
+            }
+            Ok(None) => {
+                crate::api::session::session_not_found(res, session_id);
+                return;
+            }
+            Err(error) => {
+                internal(res, &error);
+                return;
+            }
+        },
+        None => None,
+    };
+    if matches!(body.trigger, Trigger::Event { .. }) {
+        invalid_automation(
+            res,
+            "Create an event automation from a tool call in a local session",
+        );
+        return;
+    }
+    let zone = body
+        .trigger
+        .tz()
+        .map(str::to_owned)
+        .or_else(|| app.services().config.timezone.clone())
+        .unwrap_or_else(|| "UTC".to_owned());
+    let fields = CreateFields {
+        name: body.name,
+        trigger: body.trigger,
+        action: body.action,
+        expires: body.expires,
+        timeout: body.timeout.map(TimeoutChange::Set),
+        state: body.state,
+    };
+    let now = id::now_millis();
+    let info = match automation_plan::create_info(
+        fields,
+        CreateScope {
+            project_id: &project.id,
+            session_id: owner.as_deref(),
+            directory: &directory,
+            zone: &zone,
+            now_ms: now,
+        },
+        automation_plan::parse_http_time,
+        automation_plan::http_interval,
+    ) {
+        Ok(info) => info,
+        Err(error) => {
+            invalid_automation(res, &error.to_string());
+            return;
+        }
+    };
+    if let Err(error) = validate_action_target(
+        &app.db,
+        &info.action,
+        &project.id,
+        info.session_id.is_some(),
+        ActionScope::Http,
+    )
+    .await
+    {
+        map_host_error(res, &error);
+        return;
+    }
+    if let Err(error) = AutomationStore::new(&app.db).insert(&info).await {
+        internal(res, &error);
+        return;
+    }
+    res.render(Json(envelope(
+        &directory,
+        info_to_value_running(&info, &app.automation_running),
+    )));
 }
 
 #[handler] // operation_id: experimental.automation.list
@@ -356,25 +284,117 @@ pub(crate) async fn list(req: &mut Request, depot: &mut Depot, res: &mut Respons
         return;
     }
     let directory = directory_of(req);
-    let Ok(project) = resolve_project(&app.db, Path::new(&directory)).await else {
-        invalid(res, "Directory does not exist");
+    if !Path::new(&directory).is_absolute() {
+        invalid_automation(
+            res,
+            &format!("Directory must be an absolute path: {directory}"),
+        );
         return;
-    };
-    let mut items = match AutomationStore::new(&app.db).list(&project.id).await {
-        Ok(items) => items,
-        Err(error) => {
-            api_error(
-                res,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                &error.to_string(),
-            );
+    }
+    let project = match resolve_project(&app.db, Path::new(&directory)).await {
+        Ok(project) => project,
+        Err(_) => {
+            invalid_automation(res, &format!("Directory does not exist: {directory}"));
             return;
         }
     };
-    items.sort_by(|left, right| left.id.cmp(&right.id));
-    let data = json!({ "now": id::now_millis(), "automations": items.iter().map(info_to_value).collect::<Vec<_>>() });
-    res.render(Json(envelope(&directory, data)));
+    let items = match AutomationStore::new(&app.db).list(&project.id).await {
+        Ok(items) => items,
+        Err(error) => {
+            internal(res, &error);
+            return;
+        }
+    };
+    let data: Vec<Value> = items
+        .iter()
+        .map(|info| info_to_value_running(info, &app.automation_running))
+        .collect();
+    res.render(Json(envelope(&directory, Value::Array(data))));
+}
+
+#[handler] // operation_id: experimental.automation.update
+pub(crate) async fn update(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let Some(app) = state(depot, res) else { return };
+    if !enabled(app) {
+        disabled(res);
+        return;
+    }
+    let directory = directory_of(req);
+    let Some(id) = req.param::<String>("id") else {
+        invalid(res, "Missing automation id");
+        return;
+    };
+    let Ok(fields) = req.parse_json::<UpdateFields>().await else {
+        invalid(res, "Invalid request body");
+        return;
+    };
+    let current = match scoped_info(app, &id, &directory).await {
+        Ok(Some(info)) => info,
+        Ok(None) => {
+            not_found(res, &id);
+            return;
+        }
+        Err(error) => {
+            map_host_error(res, &error);
+            return;
+        }
+    };
+    if matches!(fields.trigger, Some(Trigger::Event { .. }))
+        && !matches!(current.trigger, Trigger::Event { .. })
+    {
+        invalid_automation(
+            res,
+            "Create or update an event automation from a tool call in a local session",
+        );
+        return;
+    }
+    let trigger_changed = fields
+        .trigger
+        .as_ref()
+        .is_some_and(|trigger| *trigger != current.trigger);
+    let action_changed = fields
+        .action
+        .as_ref()
+        .is_some_and(|action| *action != current.action);
+    let action = fields.action.as_ref().unwrap_or(&current.action);
+    let must_validate_target =
+        matches!(action, Action::Prompt { .. }) || trigger_changed || action_changed;
+    if must_validate_target
+        && let Err(error) = validate_action_target(
+            &app.db,
+            action,
+            &current.project_id,
+            current.session_id.is_some(),
+            ActionScope::Http,
+        )
+        .await
+    {
+        map_host_error(res, &error);
+        return;
+    }
+    let zone = app
+        .services()
+        .config
+        .timezone
+        .clone()
+        .unwrap_or_else(|| "UTC".to_owned());
+    match update_stored(
+        &app.db,
+        &current,
+        fields,
+        &zone,
+        id::now_millis(),
+        automation_plan::parse_http_time,
+        automation_plan::http_interval,
+    )
+    .await
+    {
+        Ok(info) => res.render(Json(envelope(
+            &directory,
+            info_to_value_running(&info, &app.automation_running),
+        ))),
+        Err(error) => map_host_error(res, &error),
+    }
 }
 
 /// Load an id only when it belongs to the requested directory's project.
@@ -383,11 +403,18 @@ async fn scoped_info(
     id: &str,
     directory: &str,
 ) -> Result<Option<Info>> {
+    if !Path::new(directory).is_absolute() {
+        return Err(HostError::invalid(format!(
+            "Directory must be an absolute path: {directory}"
+        )));
+    }
     let store = AutomationStore::new(&app.db);
     let Some(info) = store.get(id).await? else {
         return Ok(None);
     };
-    let project = resolve_project(&app.db, Path::new(directory)).await?;
+    let project = resolve_project(&app.db, Path::new(directory))
+        .await
+        .map_err(|_| HostError::invalid(format!("Directory does not exist: {directory}")))?;
     if info.project_id != project.id {
         return Ok(None);
     }
@@ -407,29 +434,13 @@ pub(crate) async fn get(req: &mut Request, depot: &mut Depot, res: &mut Response
         return;
     };
     match scoped_info(app, &id, &directory).await {
-        Ok(Some(info)) => res.render(Json(envelope(&directory, info_to_value(&info)))),
+        Ok(Some(info)) => res.render(Json(envelope(
+            &directory,
+            info_to_value_running(&info, &app.automation_running),
+        ))),
         Ok(None) => not_found(res, &id),
-        Err(error) => {
-            api_error(
-                res,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                &error.to_string(),
-            );
-        }
+        Err(error) => map_host_error(res, &error),
     }
-}
-
-/// Both callers check project ownership before applying this guarded update.
-pub(crate) async fn change_status(db: &Db, info: &Info, status: Status) -> Result<Option<Value>> {
-    let store = AutomationStore::new(db);
-    if !store
-        .set_status(&info.id, status, id::now_millis(), info.run_count)
-        .await?
-    {
-        return Ok(None);
-    }
-    Ok(store.get(&info.id).await?.as_ref().map(info_to_value))
 }
 
 async fn set_status(req: &mut Request, depot: &mut Depot, res: &mut Response, status: Status) {
@@ -450,26 +461,17 @@ async fn set_status(req: &mut Request, depot: &mut Depot, res: &mut Response, st
             return;
         }
         Err(error) => {
-            api_error(
-                res,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                &error.to_string(),
-            );
+            map_host_error(res, &error);
             return;
         }
     };
     match change_status(&app.db, &info, status).await {
-        Ok(Some(snapshot)) => res.render(Json(envelope(&directory, snapshot))),
+        Ok(Some(updated)) => res.render(Json(envelope(
+            &directory,
+            info_to_value_running(&updated, &app.automation_running),
+        ))),
         Ok(None) => not_found(res, &id),
-        Err(error) => {
-            api_error(
-                res,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                &error.to_string(),
-            );
-        }
+        Err(error) => map_host_error(res, &error),
     }
 }
 
@@ -481,6 +483,38 @@ pub(crate) async fn pause(req: &mut Request, depot: &mut Depot, res: &mut Respon
 #[handler] // operation_id: experimental.automation.resume
 pub(crate) async fn resume(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     set_status(req, depot, res, Status::Active).await;
+}
+
+#[handler] // operation_id: experimental.automation.run
+pub(crate) async fn run(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let Some(app) = state(depot, res) else { return };
+    if !enabled(app) {
+        disabled(res);
+        return;
+    }
+    let directory = directory_of(req);
+    let Some(id) = req.param::<String>("id") else {
+        invalid(res, "Missing automation id");
+        return;
+    };
+    let info = match scoped_info(app, &id, &directory).await {
+        Ok(Some(info)) => info,
+        Ok(None) => {
+            not_found(res, &id);
+            return;
+        }
+        Err(error) => {
+            map_host_error(res, &error);
+            return;
+        }
+    };
+    match crate::automation_wiring::run_now(app, &info.project_id, &id).await {
+        Ok(info) => res.render(Json(envelope(
+            &directory,
+            info_to_value_running(&info, &app.automation_running),
+        ))),
+        Err(error) => map_host_error(res, &error),
+    }
 }
 
 #[handler] // operation_id: experimental.automation.delete
@@ -502,25 +536,16 @@ pub(crate) async fn delete(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
         Err(error) => {
-            api_error(
-                res,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                &error.to_string(),
-            );
+            map_host_error(res, &error);
             return;
         }
     }
     match AutomationStore::new(&app.db).delete(&id).await {
         Ok(true) => {
+            app.automation_grants.forget(&id);
             res.status_code(StatusCode::NO_CONTENT);
         }
         Ok(false) => not_found(res, &id),
-        Err(error) => api_error(
-            res,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            &error.to_string(),
-        ),
+        Err(error) => internal(res, &error),
     }
 }

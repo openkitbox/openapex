@@ -24,7 +24,9 @@ pub struct ShellRequest<'a> {
     pub ticket: RunTicket<'a>,
     pub command: &'a str,
     pub cwd: &'a str,
-    pub timeout: Duration,
+    /// `None` waits until the command exits on its own; `Some` bounds launch
+    /// and execution and stops the process group when it expires.
+    pub timeout: Option<Duration>,
 }
 
 /// Host port that owns the durable job table and process lifecycle.
@@ -60,13 +62,19 @@ impl<S: ShellJob> ActionExecutor for ShellExecutor<S> {
                     "missing creation grant to run the shell command".to_owned(),
                 )));
             }
+            let timeout = run
+                .info
+                .timeout
+                .as_deref()
+                .map(crate::duration::parse_timeout)
+                .transpose()?;
             let outcome = match self
                 .jobs
                 .run(ShellRequest {
                     ticket,
                     command,
                     cwd: &run.info.directory,
-                    timeout: ctx.limits.shell_timeout,
+                    timeout,
                 })
                 .await
             {
@@ -77,24 +85,29 @@ impl<S: ShellJob> ActionExecutor for ShellExecutor<S> {
                     )));
                 }
             };
-            let label = if outcome.timed_out {
-                "timed out".to_owned()
+            let output = if outcome.timed_out {
+                let message = match run.info.timeout.as_deref() {
+                    Some(timeout) => format!("Timed out after {timeout}"),
+                    None => "timed out".to_owned(),
+                };
+                bounded_output(&message, ctx.limits.output_bytes).into_owned()
             } else {
-                match outcome.exit_code {
+                let label = match outcome.exit_code {
                     Some(code) => format!("Exit code: {code}"),
                     None => "Exit code: unknown".to_owned(),
-                }
+                };
+                bounded_output(
+                    &format!("{label}\n{}", outcome.output),
+                    ctx.limits.output_bytes,
+                )
+                .into_owned()
             };
-            let output = bounded_output(
-                &format!("{label}\n{}", outcome.output),
-                ctx.limits.output_bytes,
-            )
-            .into_owned();
             Ok(RunResult {
                 success: !outcome.timed_out && outcome.exit_code == Some(0),
                 output: Some(output),
                 state: None,
                 terminal: false,
+                cancelled: false,
             })
         })
     }

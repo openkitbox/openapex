@@ -1,8 +1,8 @@
 //! Code actions: scan, authorize, run, then hand `send` to the prompt executor.
 //!
-//! A `done: true` result sets `RunResult.terminal`. The current scheduler only
-//! treats `at` triggers as one-shot, so the wiring or a scheduler follow-up
-//! must honour that flag; this module never writes automation rows itself.
+//! A `done: true` result sets `RunResult.terminal`, which the scheduler settles
+//! as a one-shot completion. The automation's `timeout` is the only run
+//! deadline; unset means no deadline.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -116,7 +116,9 @@ impl<P: PromptPort> CodeExecutor<P> {
         .to_string();
         let code = code.to_owned();
         let invoker = self.invoker.clone();
-        let limits = self.limits;
+        let timeout = run.info.timeout.as_deref();
+        let mut limits = self.limits;
+        limits.timeout = timeout.map(crate::duration::parse_timeout).transpose()?;
         let output = tokio::task::spawn_blocking(move || {
             ox_codemode::execute_scoped(&code, &allowed, &bindings, invoker, &limits)
         })
@@ -145,12 +147,20 @@ impl<P: PromptPort> CodeExecutor<P> {
                     send: decoded.send,
                 })
             }
-            Err(err) => Ok(ProgramResult {
-                result: RunResult::failed(Some(
-                    bounded_output(&err.to_string(), ctx.limits.output_bytes).into_owned(),
-                )),
-                send: None,
-            }),
+            Err(err) => {
+                let message = match (&err, timeout) {
+                    (ox_codemode::ExecutionError::Timeout(_), Some(timeout)) => {
+                        format!("Timed out after {timeout}")
+                    }
+                    _ => err.to_string(),
+                };
+                Ok(ProgramResult {
+                    result: RunResult::failed(Some(
+                        bounded_output(&message, ctx.limits.output_bytes).into_owned(),
+                    )),
+                    send: None,
+                })
+            }
         }
     }
 }

@@ -390,12 +390,36 @@ An automation combines one trigger with one action:
   JavaScript program, or `shell` for a command.
 
 Manage automations through the OpenCode `/automation` command, the HTTP API at
-`/api/experimental/automation` (list, create, get, delete, pause and resume), or
-the `automation_create`, `automation_list`, `automation_pause`,
-`automation_resume` and `automation_delete` tools. The HTTP create path accepts
-scheduled prompt actions; event triggers and unattended shell/code actions must
-be created through a tool call in a local session so ox can obtain an interactive
-permission grant. Unsupported or unauthorized setup fails closed.
+`/api/experimental/automation` (`POST` create, `GET` list and get, `PATCH`
+update, `DELETE`, `POST .../{id}/pause`, `POST .../{id}/resume` and
+`POST .../{id}/run`), or the `automation_create`, `automation_update`,
+`automation_list`, `automation_pause`, `automation_resume` and
+`automation_delete` tools. The HTTP create path accepts scheduled prompt actions; event triggers and unattended
+shell/code actions must be created through a tool call in a local session so ox
+can obtain an interactive permission grant. Unsupported or unauthorized setup
+fails closed.
+
+Create requests accept optional `directory`, `timeout` and `state` fields;
+updates accept optional `name`, `trigger`, `action`, `expires`, `timeout` and
+`state` fields. `timeout` is a positive duration string (for example
+`"10 minutes"`) and is allowed only for `code` and `shell` actions; an update
+clears it with `timeout: false`. `state` is arbitrary JSON carried with the
+automation and is cleared on update with `state: null`. The HTTP API can also
+set an absolute `directory` for the automation; relative paths are rejected and
+tool calls use the calling session's directory.
+
+`POST /api/experimental/automation/{id}/run` (the TUI "run now" action) triggers
+a manual run. Only active automations can run; event automations are refused
+because they run only when their event arrives, and each automation allows at
+most one concurrent execution. A manual run keeps the existing schedule unless
+the automation reaches a terminal state, and an update made during a run applies
+to later runs without being overwritten when the current run finishes.
+
+Failed scheduled runs record the failure and retry with exponential backoff up to
+a fixed attempt limit, after which the automation ends as done/failed. A failed
+`at` automation that actually started also ends as done/failed without retry.
+Missed or expired slots are recorded as diagnostics and do not count as failures.
+Automations remain disabled unless explicitly enabled as shown above.
 
 MCP Events bridges event types exposed by connected MCP servers into ox's event
 bus, where they can drive automation event triggers. Enable it separately:
