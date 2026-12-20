@@ -143,7 +143,8 @@ pub fn next_due(info: &Info, now_ms: i64) -> Result<Option<i64>> {
     }
 }
 
-fn parse_every(every: &str) -> Result<i64> {
+/// Parse the interval in milliseconds for both creation and rescheduling.
+pub fn parse_every(every: &str) -> Result<i64> {
     let raw = every.trim();
     ensure!(!raw.is_empty(), "trigger.every must not be empty");
     let (amount, unit_ms) = match raw.chars().last() {

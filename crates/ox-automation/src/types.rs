@@ -93,35 +93,15 @@ fn validate_tz(tz: Option<&str>) -> Result<()> {
 /// Where a prompt action goes. Exactly one field is present: the serde
 /// `deny_unknown_fields` on each variant makes `{session, subagent}` fail
 /// instead of silently selecting one target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "target must have exactly one of session or subagent"
+)]
 pub enum Target {
     Session { session: String },
     Subagent { subagent: String },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TargetFields {
-    #[serde(default)]
-    session: Option<String>,
-    #[serde(default)]
-    subagent: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for Target {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let fields = TargetFields::deserialize(deserializer)?;
-        match (fields.session, fields.subagent) {
-            (Some(session), None) => Ok(Self::Session { session }),
-            (None, Some(subagent)) => Ok(Self::Subagent { subagent }),
-            _ => Err(serde::de::Error::custom(
-                "target must have exactly one of session or subagent",
-            )),
-        }
-    }
 }
 
 /// What an automation does when it fires.

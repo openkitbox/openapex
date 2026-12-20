@@ -29,13 +29,13 @@ use ox_automation::action::shell::{ShellExecutor, ShellJob, ShellOutcome, ShellR
 use ox_automation::action::{
     ActionContext, ActionExecutor, ActionLimits, Authorizer, Grant, RunTicket,
 };
-use ox_automation::decision::next_due;
+use ox_automation::decision;
 use ox_automation::lease::Lease;
 use ox_automation::scheduler::{
     ClaimedRun, Clock, RunResult, Scheduler, SchedulerConfig, SystemClock,
 };
 use ox_automation::store::AutomationStore;
-use ox_automation::types::{Action, Info, Status, Target, TimeInfo, Trigger};
+use ox_automation::types::{Action, Info, Status, TimeInfo, Trigger};
 use ox_codemode::Completion;
 use ox_core::config::Config;
 use ox_core::event_bus::EventBus;
@@ -44,9 +44,11 @@ use ox_engine::runner::{Live, Runner, ToolRegistry};
 use ox_schema::event::SessionEventData;
 use ox_schema::id::now_millis;
 use ox_schema::inbox::{Delivery, Item, UNATTENDED_KEY, UNATTENDED_RULES_KEY, UserPayload};
-use ox_schema::permission::{Effect, Rule};
 use ox_schema::support::{LocationRef, Prompt as PromptPayload, Record, SessionMetadata};
 use ox_tools::automation::AutomationService;
+
+#[cfg(test)]
+mod tests;
 
 const LEASE_NAME: &str = "scheduler";
 const MCP_EVENT_KIND: &str = "experimental.mcp.event";
@@ -303,7 +305,7 @@ pub(crate) fn production_gate(state: &crate::api::AppState) -> Gate {
 struct Grants {
     shell: bool,
     execute: bool,
-    tools: bool,
+    tools: HashSet<String>,
     sessions: HashSet<String>,
     subagents: HashSet<String>,
 }
@@ -314,13 +316,6 @@ pub(crate) struct GrantBook {
 }
 
 impl GrantBook {
-    fn install(&self, id: &str, grants: Grants) {
-        self.grants
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(id.to_owned(), grants);
-    }
-
     fn forget(&self, id: &str) {
         self.grants
             .lock()
@@ -341,58 +336,10 @@ impl Authorizer for GrantBook {
         match grant {
             Grant::Shell => grants.shell,
             Grant::Execute => grants.execute,
-            Grant::Tool(_) => grants.tools && grants.execute,
+            Grant::Tool(name) => grants.execute && grants.tools.contains(name),
             Grant::Subagent(name) => grants.subagents.contains(name),
             Grant::Session(name) => grants.sessions.contains(name),
         }
-    }
-}
-
-fn grants_for(action: &Action, owner: &str) -> Grants {
-    let mut grants = Grants::default();
-    match action {
-        Action::Shell { .. } => grants.shell = true,
-        Action::Code { .. } => {
-            grants.execute = true;
-            grants.tools = true;
-        }
-        Action::Prompt { to, .. } => match to {
-            Some(Target::Session { session }) => {
-                grants.sessions.insert(session.clone());
-            }
-            Some(Target::Subagent { subagent }) => {
-                grants.subagents.insert(subagent.clone());
-            }
-            None => {
-                grants.sessions.insert(owner.to_owned());
-            }
-        },
-    }
-    grants
-}
-
-/// Translate the same creation-time grants into the rule set the permission
-/// gate consults for an unattended turn. A grant that was never approved
-/// produces no allow rule, so the gate denies the call instead of asking.
-fn unattended_rules_for(action: &Action, owner: &str) -> Vec<Rule> {
-    let allow = |action: &str, resource: &str| Rule {
-        action: action.to_owned(),
-        resource: resource.to_owned(),
-        effect: Effect::Allow,
-    };
-    match action {
-        Action::Shell { command } => vec![allow("shell", command)],
-        Action::Code { .. } => match ox_tools::agent::AUTOMATION_TOOLS {
-            ox_tools::agent::Tools::Only(names) => {
-                names.iter().map(|name| allow("unknown", name)).collect()
-            }
-            _ => Vec::new(),
-        },
-        Action::Prompt { to, .. } => match to {
-            Some(Target::Subagent { subagent }) => vec![allow("subagent", subagent)],
-            Some(Target::Session { session }) => vec![allow("session", session)],
-            None => vec![allow("session", owner)],
-        },
     }
 }
 
@@ -473,7 +420,14 @@ impl AutomationHost {
             .as_deref()
             .map(|expires| parse_expiry(expires, now))
             .transpose()?;
-        let mut info = Info {
+        let next_due_at = crate::api::first_due(
+            &input.trigger,
+            &zone,
+            now,
+            expires_at,
+            decision::parse_every,
+        )?;
+        Ok(Info {
             id: ox_schema::id::id("aut"),
             name: input.name,
             project_id,
@@ -484,7 +438,7 @@ impl AutomationHost {
             action: input.action,
             expires_at,
             status: Status::Active,
-            next_due_at: None,
+            next_due_at,
             run_count: 0,
             last_run_at: None,
             last_outcome: None,
@@ -494,13 +448,7 @@ impl AutomationHost {
                 created: now,
                 updated: now,
             },
-        };
-        info.next_due_at = next_due(&info, now)?;
-        ensure!(
-            expires_at.is_none_or(|expiry| info.next_due_at.unwrap_or(now) <= expiry),
-            "the automation expires before it first runs"
-        );
-        Ok(info)
+        })
     }
 }
 
@@ -531,11 +479,9 @@ impl AutomationService for AutomationHost {
             ensure!(self.enabled(), "automations are disabled in config");
             let info = self.build_info(session_id, input).await?;
             AutomationStore::new(&self.db).insert(&info).await?;
-            self.grants.install(
-                &info.id,
-                grants_for(&info.action, info.session_id.as_deref().unwrap_or("")),
-            );
-            Ok(info_value(&info))
+            // Permission to create a record is not approval for an unattended
+            // action. This host receives no action-specific approval receipt.
+            Ok(crate::api::info_to_value(&info))
         })
     }
 
@@ -547,7 +493,7 @@ impl AutomationService for AutomationHost {
             ensure!(self.enabled(), "automations are disabled in config");
             let (project_id, _) = self.session_project(session_id).await?;
             let rows = AutomationStore::new(&self.db).list(&project_id).await?;
-            let items: Vec<Value> = rows.iter().map(info_value).collect();
+            let items: Vec<Value> = rows.iter().map(crate::api::info_to_value).collect();
             Ok(serde_json::json!({
                 "now": now_millis(),
                 "automations": items,
@@ -603,24 +549,10 @@ impl AutomationHost {
             .scoped_info(session_id, id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("automation {id} does not exist in this project"))?;
-        let next = Info { status, ..info };
-        AutomationStore::new(&self.db)
-            .save(&next, info.status)
-            .await?;
-        Ok(info_value(&next))
+        crate::api::change_status(&self.db, &info, status)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("automation {id} is done, changed or no longer exists"))
     }
-}
-
-/// The domain type spells the expiry `expiresAt`; tools use upstream's
-/// `expires` spelling, matching the HTTP automation handlers.
-fn info_value(info: &Info) -> Value {
-    let mut value = serde_json::to_value(info).unwrap_or(Value::Null);
-    if let Some(map) = value.as_object_mut()
-        && let Some(expires) = map.remove("expiresAt")
-    {
-        map.insert("expires".to_owned(), expires);
-    }
-    value
 }
 
 // ---------------------------------------------------------------------------
@@ -672,12 +604,13 @@ impl ServerPrompt {
         session_id: &str,
         message_id: &str,
         text: &str,
-        unattended_rules: Option<&[Rule]>,
+        unattended: bool,
     ) -> Result<()> {
-        let metadata = unattended_rules.map(|rules| {
+        let metadata = unattended.then(|| {
             let mut metadata = Record::default();
             metadata.insert(UNATTENDED_KEY.to_owned(), json!(true));
-            metadata.insert(UNATTENDED_RULES_KEY.to_owned(), json!(rules));
+            // Approval to deliver a prompt grants no additional tools to the turn.
+            metadata.insert(UNATTENDED_RULES_KEY.to_owned(), json!([]));
             metadata
         });
         self.bus
@@ -712,9 +645,7 @@ impl PromptPort for ServerPrompt {
                 "target session {} left the automation's project",
                 req.session_id
             );
-            let rules = unattended_rules_for(&automation.action, req.session_id);
-            let rules = req.unattended.then_some(rules.as_slice());
-            self.enqueue(req.session_id, &req.message_id, req.text, rules)
+            self.enqueue(req.session_id, &req.message_id, req.text, req.unattended)
                 .await
         })
     }
@@ -754,9 +685,7 @@ impl PromptPort for ServerPrompt {
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                 })
                 .await?;
-            let rules = unattended_rules_for(&automation.action, req.parent_id);
-            let rules = req.unattended.then_some(rules.as_slice());
-            self.enqueue(&req.child_id, &req.message_id, req.text, rules)
+            self.enqueue(&req.child_id, &req.message_id, req.text, req.unattended)
                 .await
         })
     }
@@ -798,7 +727,7 @@ impl ShellJob for ServerShell {
 /// Bridge a scanned tool path to the live tool registry. `invoke` is the
 /// synchronous fallback; `start` moves the call onto the composition runtime so
 /// several tools can be in flight while the QuickJS task awaits them. The
-/// `Tools::Only` filter is applied by `ServerActions::new`, never here.
+/// `Tools::Only` filter is applied by `server_actions`, never here.
 struct RegistryInvoker {
     tools: Arc<ToolRegistry>,
     directory: PathBuf,
@@ -873,76 +802,42 @@ impl ox_codemode::ToolInvoker for RegistryInvoker {
     }
 }
 
-struct ServerActions {
-    actions: ox_automation::action::Actions<ServerPrompt, ServerShell>,
-    db: Db,
-    grants: Arc<GrantBook>,
-}
-
-impl ServerActions {
-    #[must_use]
-    fn new(state: &crate::api::AppState, grants: Arc<GrantBook>) -> Self {
-        let prompt = Arc::new(PromptExecutor::new(Arc::new(ServerPrompt::new(state))));
-        let shell = Arc::new(ShellExecutor::new(Arc::new(ServerShell {
-            shells: Arc::clone(&state.services().tools.shells),
-        })));
-        // `Tools::Only` is the complete unattended toolset: a script must not
-        // reach the primary session's tools through the live registry.
-        let allowed: &[&str] = match ox_tools::agent::AUTOMATION_TOOLS {
-            ox_tools::agent::Tools::Only(names) => names,
-            _ => &[],
-        };
-        let base = Arc::clone(&state.services().tools);
-        let names: Vec<String> = base
-            .definitions()
-            .into_iter()
-            .map(|definition| definition.function.name)
-            .collect();
-        let dropped: Vec<&str> = names
-            .iter()
-            .map(String::as_str)
-            .filter(|name| !allowed.contains(name))
-            .collect();
-        let unattended = base.without(&dropped);
-        let invoker = Arc::new(RegistryInvoker {
-            tools: Arc::new(unattended),
-            directory: state.directory.clone(),
-        });
-        let code = Arc::new(CodeExecutor::new(
-            Arc::clone(&prompt),
-            invoker,
-            ox_codemode::Limits::default(),
-        ));
-        Self {
-            actions: ox_automation::action::Actions {
-                prompt,
-                shell,
-                code,
-            },
-            db: state.db.clone(),
-            grants,
-        }
+fn server_actions(
+    state: &crate::api::AppState,
+) -> ox_automation::action::Actions<ServerPrompt, ServerShell> {
+    let prompt = Arc::new(PromptExecutor::new(Arc::new(ServerPrompt::new(state))));
+    let shell = Arc::new(ShellExecutor::new(Arc::new(ServerShell {
+        shells: Arc::clone(&state.services().tools.shells),
+    })));
+    // `Tools::Only` is the complete unattended toolset: a script must not
+    // reach the primary session's tools through the live registry.
+    let allowed: &[&str] = match ox_tools::agent::AUTOMATION_TOOLS {
+        ox_tools::agent::Tools::Only(names) => names,
+        _ => &[],
+    };
+    let unattended = state.services().tools.only(allowed);
+    let invoker = Arc::new(RegistryInvoker {
+        tools: Arc::new(unattended),
+        directory: state.directory.clone(),
+    });
+    let code = Arc::new(CodeExecutor::new(
+        Arc::clone(&prompt),
+        invoker,
+        ox_codemode::Limits::default(),
+    ));
+    ox_automation::action::Actions {
+        prompt,
+        shell,
+        code,
     }
 }
 
-impl ActionExecutor for ServerActions {
-    fn execute<'a>(
-        &'a self,
-        run: &'a ClaimedRun,
-        ctx: ActionContext<'a>,
-    ) -> BoxFuture<'a, Result<RunResult>> {
-        Box::pin(async move {
-            // Grants are creation-time facts about the stored action. Deriving
-            // them from the row keeps an automation authorized after a restart,
-            // without widening an action that was never approved at creation.
-            if let Some(info) = AutomationStore::new(&self.db).get(&run.info.id).await? {
-                self.grants.install(
-                    &info.id,
-                    grants_for(&info.action, info.session_id.as_deref().unwrap_or("")),
-                );
-            }
-            self.actions.execute(run, ctx).await
-        })
+fn scheduler_options(gate: Gate, grants: Arc<GrantBook>) -> SchedulerOptions {
+    SchedulerOptions {
+        owner: format!("ox-{}-{}", std::process::id(), ox_schema::id::id("own")),
+        gate,
+        authorizer: Some(grants),
+        ..SchedulerOptions::default()
     }
 }
 
@@ -955,12 +850,8 @@ pub(crate) fn spawn_tasks(
     let stop = state.runtime.stop().clone();
     let scheduler = spawn_scheduler(
         state.db.clone(),
-        Arc::new(ServerActions::new(state, Arc::clone(&grants))),
-        SchedulerOptions {
-            owner: format!("ox-{}-{}", std::process::id(), ox_schema::id::id("own")),
-            gate: production_gate(state),
-            ..SchedulerOptions::default()
-        },
+        Arc::new(server_actions(state)),
+        scheduler_options(production_gate(state), grants),
         stop.clone(),
     );
     vec![

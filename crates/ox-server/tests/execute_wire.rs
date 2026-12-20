@@ -341,6 +341,71 @@ impl Fixture {
     }
 }
 
+fn assert_tool_contract(body: &str) {
+    let request: Value = serde_json::from_str(body).expect("model request JSON");
+    let tools = request["tools"]
+        .as_array()
+        .expect("direct tool definitions");
+    let function = |name: &str| {
+        let entry = tools.iter().find(|tool| tool["function"]["name"] == name);
+        &entry.unwrap_or_else(|| panic!("missing direct tool: {name}"))["function"]
+    };
+    for (name, field) in [("execute", "code"), ("read", "path"), ("shell", "command")] {
+        let parameters = &function(name)["parameters"];
+        assert_eq!(parameters["type"], "object", "{name}");
+        assert_eq!(parameters["properties"][field]["type"], "string", "{name}");
+        if name != "shell" {
+            assert_eq!(parameters["required"], json!([field]), "{name}");
+        }
+    }
+    let execute = function("execute")["description"]
+        .as_str()
+        .expect("execute description");
+    for phrase in [
+        "JSON object",
+        "`code`",
+        "plain JavaScript",
+        "schema",
+        "Promise.allSettled",
+    ] {
+        assert!(execute.contains(phrase), "missing {phrase}: {execute}");
+    }
+    let read = function("read")["description"]
+        .as_str()
+        .expect("read description");
+    let prefix = read.lines().next().expect("read description");
+    assert_catalog(
+        request["messages"].as_array().expect("model messages"),
+        prefix,
+    );
+}
+
+fn assert_catalog(messages: &[Value], read_description: &str) {
+    let catalog = messages
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .find_map(|content| content.strip_prefix("# Code Mode catalog\n\n"))
+        .expect("Code Mode catalog in system instructions");
+    let block = catalog.split("\n\n").next().expect("script subset");
+    assert!(
+        !block.contains(read_description),
+        "duplicate read description"
+    );
+    assert!(
+        !block.contains("Promise.allSettled"),
+        "duplicate sandbox guidance"
+    );
+    assert!(block.contains("can be called directly"), "{block}");
+    assert!(block.lines().any(|line| line == "- read"), "{block}");
+    assert!(
+        !block
+            .lines()
+            .any(|line| matches!(line, "- shell" | "- execute")),
+        "{block}"
+    );
+}
+
 /// Read the assistant's tool call out of the real request the mock LLM saw.
 fn scripted_code(requests: &[String]) -> String {
     for body in requests {
@@ -440,6 +505,28 @@ fn assert_no_synthetic_codemode(frames: &[Value]) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automation_command_uses_the_same_bare_name_for_listing_and_submission() {
+    let fix = Fixture::new("return 42;", permissions(false)).await;
+    let mut response = TestClient::get(fix.location_url("/api/command"))
+        .query("location[directory]", &fix.directory)
+        .send(Arc::clone(&fix.router))
+        .await;
+    let catalog: Value = response.take_json().await.expect("command list");
+    let name = catalog["data"][0]["name"].as_str().expect("command name");
+    assert_eq!(format!("/{name}"), "/automation", "TUI adds the slash");
+    let session = "ses_slash";
+    fix.create_session(session).await;
+    let response = TestClient::post(fix.location_url(&format!("/api/session/{session}/command")))
+        .query("location[directory]", &fix.directory)
+        .json(&json!({"name": name, "text": "list"}))
+        .send(Arc::clone(&fix.router))
+        .await;
+    assert_eq!(response.status_code, Some(StatusCode::NO_CONTENT));
+    fix.settle(session).await;
+    fix.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn execute_progress_and_terminal_metadata_match_the_wire_shape() {
     let code = concat!(
         "await tools.read({ path: \"first.txt\" });",
@@ -460,6 +547,9 @@ async fn execute_progress_and_terminal_metadata_match_the_wire_shape() {
     }
 
     let requests = fix.requests.lock().expect("capture lock").clone();
+    for body in &requests {
+        assert_tool_contract(body);
+    }
     let seen = scripted_code(&requests);
     assert_eq!(seen, code, "the model sees the scripted execute code");
     assert_eq!(

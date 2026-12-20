@@ -485,7 +485,9 @@ pub(crate) async fn command(req: &mut Request, depot: &mut Depot, res: &mut Resp
             return;
         }
     }
-    if body.name != "/automation" {
+    // Accept the old slash-prefixed name from cached command lists.
+    let name = body.name.strip_prefix('/').unwrap_or(&body.name);
+    if name != super::super::compat::AUTOMATION_COMMAND {
         res.status_code(StatusCode::NOT_FOUND);
         res.render(Json(json!({
             "_tag": "CommandNotFoundError",

@@ -108,9 +108,9 @@ pub fn discover(directory: &Path) -> Vec<Skill> {
     discover_in(&roots(directory))
 }
 
-/// The catalog view of every skill visible from `directory`: id, name and
-/// description only. The bodies are never retained, so a step's catalog walk
-/// costs frontmatter parsing rather than one body allocation per skill.
+/// The only source for automatic skill recommendations (prompt, search and
+/// tool hints). Filter after resolving id collisions; retain no skill bodies.
+/// Explicit id requests use [`discover`] or [`prepare`] instead.
 #[must_use]
 pub fn list(directory: &Path) -> Vec<SkillMeta> {
     list_in(&roots(directory))

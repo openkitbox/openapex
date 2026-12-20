@@ -9,7 +9,7 @@ use crate::mctx::memory;
 use ox_db::Db;
 
 use super::manifest::{
-    ApplyReport, archive_regex, attr_of, complete_manifest_body, directive_shaped_project_rule,
+    self, ApplyReport, Archive, attr_of, complete_manifest_body, directive_shaped_project_rule,
     keep_batch_id, skip_regex, update_regex, verified_regex,
 };
 
@@ -366,7 +366,7 @@ pub(super) fn render_verify_prompt(project: &str, batch: &[Candidate]) -> String
 pub(super) struct VerifyManifest {
     verified: Vec<String>,
     updates: Vec<VerifyUpdate>,
-    archives: Vec<VerifyArchive>,
+    archives: Vec<Archive>,
     /// `<skip>` ids ("code cannot decide it"): counted toward coverage and
     /// duplicate checks, and stamped like `verified` so an undecidable memory
     /// leaves the candidate set instead of holding the batch forever.
@@ -381,13 +381,6 @@ struct VerifyUpdate {
     consolidation: bool,
 }
 
-/// One `<archive>`: the id and the evidence.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct VerifyArchive {
-    id: String,
-    reason: String,
-}
-
 /// Parse a `<verify>` manifest, failing CLOSED: no complete root element means
 /// the output is truncated or the wrong task's, and nothing is applied (never
 /// a prefix). A well-formed but empty manifest is a format miss, a duplicate
@@ -400,7 +393,10 @@ pub(super) fn parse_verify_manifest(
     batch: &[Candidate],
 ) -> Result<VerifyManifest, String> {
     let body = complete_manifest_body(text, "verify")?;
-    let mut manifest = VerifyManifest::default();
+    let mut manifest = VerifyManifest {
+        archives: manifest::parse_archives(&body)?,
+        ..VerifyManifest::default()
+    };
     for captures in update_regex().captures_iter(&body) {
         let attrs = captures.get(1).map_or("", |m| m.as_str());
         let id = attr_of(attrs, "id").ok_or("verify manifest <update> is missing an id")?;
@@ -409,14 +405,6 @@ pub(super) fn parse_verify_manifest(
             content: captures.get(2).map_or("", |m| m.as_str()).trim().to_owned(),
             consolidation: attr_of(attrs, "consolidation")
                 .is_some_and(|value| value.eq_ignore_ascii_case("true")),
-        });
-    }
-    for captures in archive_regex().captures_iter(&body) {
-        let attrs = captures.get(1).map_or("", |m| m.as_str());
-        let id = attr_of(attrs, "id").ok_or("verify manifest <archive> is missing an id")?;
-        manifest.archives.push(VerifyArchive {
-            id,
-            reason: attr_of(attrs, "reason").unwrap_or_default(),
         });
     }
     for captures in verified_regex().captures_iter(&body) {
@@ -588,14 +576,14 @@ pub(super) async fn apply_verify_manifest(
             report.refused += 1;
             continue;
         }
-        let reason = if archive.reason.trim().is_empty() {
-            "verify: contradicted by code"
-        } else {
-            archive.reason.trim()
-        };
-        if !memory::archive_memories(db, project, std::slice::from_ref(&archive.id), Some(reason))
-            .await?
-            .is_empty()
+        if !memory::archive_memories(
+            db,
+            project,
+            std::slice::from_ref(&archive.id),
+            Some(&archive.reason),
+        )
+        .await?
+        .is_empty()
         {
             report.archived += 1;
         }

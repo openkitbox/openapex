@@ -6,6 +6,9 @@ use ox_db::Db;
 
 use super::text::head_chars;
 
+#[cfg(test)]
+mod tests;
+
 /// The classify task's prefixed completion prompt. The output is a strict JSON
 /// object because the only effect is a numeric column: there is no manifest to
 /// apply, no text to store, and nothing the model may write itself.
@@ -15,8 +18,8 @@ IMPORTANCE is how much the fact deserves a permanent slot in every future reques
 - 90-100: a rule the agent must never violate (a hard constraint, a safety rule, a stated directive).
 - 60-89: an architectural fact or a hard-won gotcha that prevents real mistakes.
 - 30-59: a useful convention, a config value, a path.
-- 1-29: background that is nice to know.
-- 0: trivia, restated context, or something the code already says.
+- 2-29: background that is nice to know.
+- 1: trivia, restated context, or something the code already says.
 
 Judge the fact itself, not how recently it was written, and use the whole range — a pool where everything scores 80 tells the host nothing.
 
@@ -24,7 +27,7 @@ Output ONE JSON object at the very end and NOTHING else — no narration, no rea
 { \"12\": 90, \"13\": 20 }
 
 Rules:
-- Every id listed below appears exactly once, with a number between 0 and 100.
+- Every id listed below appears exactly once, with a number between 1 and 100.
 - Ids you were not given are ignored.";
 
 /// Most memories one `classify` completion carries. Larger than the verify
@@ -112,6 +115,27 @@ pub(super) fn render_classify_prompt(project: &str, batch: &[ClassifyItem]) -> S
     parts.join("\n")
 }
 
+// Deserializing directly into BTreeMap would silently replace an earlier score.
+struct UniqueScores;
+
+impl<'de> serde::de::Visitor<'de> for UniqueScores {
+    type Value = BTreeMap<String, f64>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object with one score per memory id")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut scores = BTreeMap::new();
+        while let Some((id, score)) = map.next_entry::<String, f64>()? {
+            if scores.insert(id, score).is_some() {
+                return Err(serde::de::Error::custom("duplicate memory id"));
+            }
+        }
+        Ok(scores)
+    }
+}
+
 /// Parse the `{"<id>": <number>}` manifest.
 ///
 /// Strict where it matters and forgiving where it costs nothing: prose around
@@ -130,9 +154,12 @@ pub(super) fn parse_classify_manifest(
     if end < start {
         return Err("classify manifest carried no complete JSON object".to_owned());
     }
-    let raw: BTreeMap<String, f64> = serde_json::from_str(&text[start..=end]).map_err(|error| {
-        format!("classify manifest is not a JSON object of ids to numbers: {error}")
-    })?;
+    use serde::Deserializer as _;
+    let mut input = serde_json::Deserializer::from_str(&text[start..=end]);
+    let raw = input
+        .deserialize_map(UniqueScores)
+        .and_then(|scores| input.end().map(|()| scores))
+        .map_err(|error| format!("invalid classify manifest: {error}"))?;
     let mut manifest: BTreeMap<String, f64> = BTreeMap::new();
     let mut unknown = 0usize;
     for (id, score) in raw {
@@ -140,7 +167,14 @@ pub(super) fn parse_classify_manifest(
             unknown += 1;
             continue;
         }
-        manifest.insert(id, clamp_importance(score));
+        // Older models used 0 for trivia. In storage 0 means unclassified.
+        let score = if score == 0.0 { 1.0 } else { score };
+        if !(1.0..=100.0).contains(&score) {
+            return Err(format!(
+                "classify score for #{id} must be 1–100, got {score}"
+            ));
+        }
+        manifest.insert(id, score);
     }
     if unknown > 0 {
         tracing::warn!(
@@ -157,17 +191,6 @@ pub(super) fn parse_classify_manifest(
         }
     }
     Ok(manifest)
-}
-
-/// A model score forced into the stored range. A non-finite value is a broken
-/// answer, and `0` (unscored) is the safe reading: it leaves the row for the
-/// next run instead of pinning it to the top of the selection.
-fn clamp_importance(score: f64) -> f64 {
-    if score.is_finite() {
-        score.clamp(0.0, 100.0)
-    } else {
-        0.0
-    }
 }
 
 /// Apply a parsed manifest: one transaction, one `importance` write per id,

@@ -131,6 +131,9 @@ pub(crate) async fn config_get(req: &mut Request, depot: &mut Depot, res: &mut R
     }])));
 }
 
+/// Wire names omit the slash; the TUI supplies it for display and completion.
+pub(super) const AUTOMATION_COMMAND: &str = "automation";
+
 /// `GET /api/command` — upstream `command.list`. `/automation` is a static
 /// registry entry; `session.command` injects its prompt into the session.
 #[handler] // operation_id: command.list
@@ -139,7 +142,7 @@ pub(crate) async fn command_list(req: &mut Request, res: &mut Response) {
     res.render(Json(envelope(
         &directory,
         json!([{
-            "name": "/automation",
+            "name": AUTOMATION_COMMAND,
             "description": "Manage scheduled and event-driven automations",
         }]),
     )));

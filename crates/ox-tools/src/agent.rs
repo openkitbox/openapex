@@ -40,7 +40,7 @@ pub enum Mode {
 
 /// Which static system layer a built-in agent receives.
 ///
-/// Every user-facing layer includes the four hard engineering rules. The
+/// Every user-facing layer includes the shared hard engineering rules. The
 /// dedicated layers add only their role contract, not the implementation
 /// workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,14 +148,11 @@ pub const AUTOMATION_TOOLS: Tools = Tools::Only(&[
 /// The toolset of the `review` and `rust-expert` agents.
 ///
 /// Rule: the read paths ([`READ_ONLY_TOOLS`] without the three `ctx_*` writers)
-/// plus `shell`. A reviewer must read a committed diff (`git show`, `git log`,
-/// `git diff`) and re-run a suite to check a claim instead of trusting it, and
-/// that is all `shell` is for by instruction.
+/// plus `shell` for read-only inspection of the requested revision (`git show`,
+/// `git log`, `git diff`). Verification runs belong to the implementer.
 ///
-/// Keeping `shell` is a **named gap, not a guarantee**. `cargo test` compiles
-/// and executes code from the tree under review — build scripts, test bodies,
-/// procedural macros — so no command allowlist is a boundary, and a real
-/// read-only boundary needs a sandbox
+/// Keeping `shell` is a **named gap, not a guarantee**. The prompt forbids
+/// writes and running the reviewed code, but enforcement would need a sandbox
 /// (`.ox/plans/2026-10-24-codex-sandboxing-port-analysis.md`). What this set
 /// does buy is a read constraint by instruction plus the absence of the
 /// structured writers: `write`, `edit`, and `patch` are not here, and neither

@@ -23,7 +23,9 @@ use ox_codemode::{
 };
 use ox_schema::wire::ToolDef;
 
-use crate::contract::{ExecuteHost, NestedCallContext, Tool, ToolContext, ToolOutput};
+use crate::contract::{
+    ExecuteHost, NestedCallContext, Tool, ToolContext, ToolOutput, ToolRegistry,
+};
 use crate::{fail, invalid_arguments, object_param, param};
 
 /// Upstream publishes at most one replacement row per 100 ms; the terminal
@@ -45,18 +47,21 @@ pub fn is_codemode_denied(name: &str) -> bool {
     CODEMODE_DENIED_TOOLS.contains(&name) || name.starts_with("automation_")
 }
 
-/// Mirrors upstream `packages/core/src/codemode/tool.ts` default-mode
-/// description, with ox's documented sandbox deviations spelled out.
+/// The catalog and the runtime must use the same subset of the agent's registry.
+pub fn scriptable_names(tools: &ToolRegistry) -> impl Iterator<Item = &str> {
+    tools.names().filter(|name| !is_codemode_denied(name))
+}
+
+/// Unlike upstream freeform input, ox advertises an object with a code field.
 const DESCRIPTION: &str = concat!(
-    "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.\n",
-    "Write plain JavaScript and send it exactly as written: no code fence, and no JSON or other wrapper around it.\n",
+    "Run JavaScript in Code Mode to compose tool calls and their results.\n",
+    "Pass a JSON object whose `code` string contains plain JavaScript, without code fences or a second JSON wrapper. Example: `{\"code\":\"return 42;\"}`.\n",
     "Each call is a fresh program; nothing carries over from earlier calls.\n",
     "Top-level `await` and async functions are supported. Tool calls return a Promise: await each call whose completion matters and run independent calls concurrently with `Promise.allSettled`.\n",
     "Always return an explicit result, e.g. `return { state: ... }`; omitting `return` does not make the final expression the result.\n",
-    "`fetch` is unavailable in ox; use the catalog's `webfetch` tool for HTTP requests. Imports, direct filesystem access, and timers are unavailable: there is no `setTimeout` or sleep. All other external access goes through `tools`.\n",
-    "Inside `execute`, the only callable tools are those explicitly listed in the Code Mode catalog instructions. Ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime.\n",
-    "Calling a tool outside the Code Mode catalog is rejected before execution; call it directly instead.\n",
-    "Call tools through `tools` using only exact paths and signatures from the catalog: `tools.name(...)` or `tools[\"name\"](...)`. Keep those paths static; do not infer, normalize, or build tool names dynamically. Pending calls are interrupted when execution ends.",
+    "The sandbox has no imports, direct filesystem access, `fetch`, timers or sleep. External access goes through `tools`; use `webfetch` for HTTP only if listed.\n",
+    "Scripts may call only tools in the Code Mode catalog (none if absent). Unlisted calls are rejected before execution; use other advertised tools directly.\n",
+    "Use `tools.name(args)` or `tools[\"name\"](args)` with exact, static names (never inferred, normalized or built dynamically) and arguments matching each tool's schema in this request. Pending calls are interrupted when execution ends.",
 );
 
 pub struct ExecuteTool;
@@ -100,13 +105,8 @@ impl Tool for ExecuteTool {
             };
             // The session's live toolset is the authority; derive paths once at
             // this call boundary and never keep a second cached tool list.
-            let allowed: BTreeSet<String> = ctx
-                .registry
-                .definitions()
-                .into_iter()
-                .map(|definition| definition.function.name)
-                .filter(|name| !is_codemode_denied(name))
-                .collect();
+            let allowed: BTreeSet<String> =
+                scriptable_names(&ctx.registry).map(str::to_owned).collect();
             let handle = tokio::runtime::Handle::current();
             let ids = CallIds {
                 session_id: ctx.session_id.clone(),

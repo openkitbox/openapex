@@ -1,3 +1,7 @@
+//! Unlike the reference, ox defines coverage once in the historian role prompt.
+//! Prefix and repair instructions refer back to it so an unfinished chunk can
+//! make progress without weakening the stricter checkpoint slice contract.
+
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -8,9 +12,11 @@ use ox_schema::message::Message;
 
 use super::chunk::ChunkBlock;
 
-/// The historian SYSTEM prompt, byte-identical to the reference's vendored copy
-/// (`historian_prompt.rs::HISTORIAN_SYSTEM_PROMPT`). Sent role-scoped as the
-/// request's system message, never concatenated into the user prompt.
+#[cfg(test)]
+mod tests;
+
+/// Shared historian role prompt: a system message for flat folds and checkpoint
+/// slices, or the start of the task instruction after a live prefix.
 pub const HISTORIAN_SYSTEM_PROMPT: &str = include_str!("../testdata/historian-system-prompt.txt");
 
 /// Permanent seed floor — calibration examples every run receives
@@ -63,12 +69,12 @@ const PREFIX_INPUT_STATEMENT: &str = "The conversation above is the segment to f
 /// request's head boundary, which may sit below `chunk.start_ordinal` because
 /// already-folded rows are part of the live conversation too), and citing one of
 /// those rows is a range validation rejects.
-const PREFIX_ORDINAL_INDEX_RULE: &str = "Each line above is one block of the conversation to fold, written `[first-last] role` with absolute raw message ordinals, and the blocks are listed in order. Earlier messages above may already be folded and are deliberately not listed: these ordinals are the only ones this fold covers, so a `<compartment start=\"FIRST\" end=\"LAST\">` must begin and end on ordinals these lines show. FIRST and LAST must each be one single ordinal, never a first-last range: a compartment covering all of block [16087-16160] has start=\"16087\" and end=\"16160\", not start=\"16087-16160\". The compartments must follow one another in this order, and together they must cover every line with no gap and no overlap.";
+const PREFIX_ORDINAL_INDEX_RULE: &str = "Each line above is one block of the conversation to fold, written `[first-last] role` with absolute raw message ordinals, and the blocks are listed in order. Earlier messages may already be folded and are deliberately not listed. A `<compartment start=\"FIRST\" end=\"LAST\">` must begin and end on ordinals these lines show. FIRST and LAST must each be one single ordinal, never a first-last range: a compartment covering all of block [16087-16160] has start=\"16087\" and end=\"16160\", not start=\"16087-16160\". Apply `### Coverage` to these listed ordinals only.";
 /// The output envelope the prefix shape's instruction restates. The system
 /// prompt's `## Output` section stays the authority for shape and detail; this
 /// only names the elements an answer must contain, so the tail ask cannot drift
 /// from the contract [`historian_validate`] enforces.
-const PREFIX_OUTPUT_CONTRACT: &str = "Answer with the historian XML described under `## Output` in your system prompt, and nothing else: an `<output>` element holding `<compartments>` of `<compartment start=\"FIRST\" end=\"LAST\" title=\"...\" episode_type=\"...\" importance=\"N\">` blocks, each with its `<p1>`, `<p2>`, `<p3>` and `<p4>` tiers in that order, then the `<facts>` categories the toggles above allow, and finally `<meta>` with `<messages_processed>` (plus `<unprocessed_from>` when the range ends mid-topic). No prose before or after the XML.";
+const PREFIX_OUTPUT_CONTRACT: &str = "Answer with the historian XML described under `## Output` above, and nothing else: an `<output>` element holding `<compartments>` of `<compartment start=\"FIRST\" end=\"LAST\" title=\"...\" episode_type=\"...\" importance=\"N\">` blocks, each with its `<p1>`, `<p2>`, `<p3>` and `<p4>` tiers in that order, then the `<facts>` categories the toggles above allow, and finally `<meta>` with `<messages_processed>` and, if required, `<unprocessed_from>`. No prose before or after the XML.";
 
 const REFERENCE_SEEDS_JSON: &str = include_str!("../testdata/reference-seeds.json");
 static REFERENCE_SEEDS: std::sync::OnceLock<Vec<ReferenceSeed>> = std::sync::OnceLock::new();
@@ -841,8 +847,7 @@ pub fn build_historian_repair_prompt(
         "Your previous XML response was invalid and cannot be persisted.",
         validation_line.as_str(),
         "Return a corrected full XML response for the same existing state and new messages.",
-        "Do not skip any displayed raw ordinal or displayed raw range, even if the message looks trivial.",
-        "Every displayed message range must belong to exactly one compartment unless it is intentionally left in one trailing suffix marked by <unprocessed_from>.",
+        "Follow the historian's `### Coverage` rules for the processed range, unfinished work and <unprocessed_from>.",
         "",
         "Previous invalid XML:",
         previous_output,

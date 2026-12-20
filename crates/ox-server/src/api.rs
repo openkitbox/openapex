@@ -22,6 +22,8 @@ use ox_engine::runner::{Live, Runner, Services};
 use ox_llm::model_catalog::ModelCatalog;
 use ox_schema::id::now_millis;
 
+pub(crate) use automation::{change_status, first_due, info_to_value};
+
 use crate::rpc::bridge::InProcessRequest;
 
 mod attachment;

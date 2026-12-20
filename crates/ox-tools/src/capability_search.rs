@@ -8,6 +8,9 @@
 //! scored token overlap over id/name/description — the catalog is small
 //! enough that no index is warranted.
 
+#[cfg(test)]
+mod tests;
+
 use serde_json::Value;
 
 use crate::contract::{Tool, ToolContext, ToolOutput};
@@ -35,7 +38,7 @@ impl Tool for CapabilitySearchTool {
     fn definition(&self) -> ToolDef {
         ToolDef::function(
             "capability_search",
-            "Find installed skills or registered tools for a described capability. Optimizes for \
+            "Find skills eligible for automatic use or registered tools for a described capability. Optimizes for \
              recall: returns the best matches with their ids, names, and descriptions, so the \
              next step is a `skill` call for a skill or a direct call for a tool.\n\n\
              When to use: a task might match an installed skill or a registered tool but its id \
@@ -94,55 +97,35 @@ fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
         .filter(|token| token.len() >= 3)
         .collect();
 
-    let skills = super::skills::discover(&ctx.directory);
-    // One candidate list over both catalogs: skills from the discovery
-    // roots, tools live from the registry the call runs in.
-    struct Match {
-        /// `skill` or `tool` — rendered per entry so the model knows whether
-        /// the next step is a `skill` call or a direct tool call.
+    let skills = super::skills::list(&ctx.directory);
+    let tools = ctx.registry.catalog();
+    struct Match<'a> {
         kind: &'static str,
-        title: String,
-        /// Tie-break key (skill id / tool name) so equal scores stay
-        /// deterministic.
-        sort_key: String,
-        description: String,
+        id: &'a str,
+        name: Option<&'a str>,
+        description: &'a str,
         score: usize,
     }
 
-    let mut matches: Vec<Match> = skills
-        .iter()
-        .map(|skill| Match {
+    let skill_matches = skills.iter().map(|skill| {
+        let description = skill.description.as_deref().unwrap_or_default();
+        Match {
             kind: "skill",
-            title: format!("{} ({})", skill.id, skill.name),
-            sort_key: skill.id.clone(),
-            description: skill
-                .description
-                .clone()
-                .unwrap_or_else(|| "(no description)".to_owned()),
-            score: score(
-                &skill.id,
-                Some(&skill.name),
-                skill.description.as_deref().unwrap_or_default(),
-                &tokens,
-            ),
-        })
-        .chain(
-            ctx.registry
-                .catalog()
-                .into_iter()
-                .map(|(name, description)| {
-                    // Tools have no separate display name: the registry key scores
-                    // as both id and name.
-                    let score = score(&name, None, &description, &tokens);
-                    Match {
-                        kind: "tool",
-                        title: name.clone(),
-                        sort_key: name,
-                        description,
-                        score,
-                    }
-                }),
-        )
+            id: &skill.id,
+            name: Some(&skill.name),
+            description,
+            score: score(&skill.id, Some(&skill.name), description, &tokens),
+        }
+    });
+    let tool_matches = tools.iter().map(|(name, description)| Match {
+        kind: "tool",
+        id: name,
+        name: None,
+        description,
+        score: score(name, None, description, &tokens),
+    });
+    let mut matches: Vec<_> = skill_matches
+        .chain(tool_matches)
         .filter(|matched| matched.score > 0)
         .collect();
 
@@ -150,7 +133,7 @@ fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
         return ok_text(format!(
             "No skills or tools matched `{query}`.{}",
             if skills.is_empty() {
-                " No skills are installed.".to_owned()
+                " No skills are listed for automatic use.".to_owned()
             } else {
                 format!(
                     " Available skills: {}.",
@@ -168,17 +151,22 @@ fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
         b.score
             .cmp(&a.score)
             .then_with(|| a.kind.cmp(b.kind))
-            .then_with(|| a.sort_key.cmp(&b.sort_key))
+            .then_with(|| a.id.cmp(b.id))
     });
 
-    let mut text = format!("Capabilities matching `{query}`:\n");
-    for matched in matches.into_iter().take(limit) {
-        text.push_str(&format!(
-            "- {}: {} [score {}] — {}\n",
-            matched.kind, matched.title, matched.score, matched.description
-        ));
+    use std::fmt::Write;
+    let mut text = format!("Capabilities matching `{query}`:");
+    matches.truncate(limit);
+    for matched in matches {
+        write!(text, "\n- {}: {}", matched.kind, matched.id).expect("writing to a String");
+        if let Some(name) = matched.name {
+            write!(text, " ({name})").expect("writing to a String");
+        }
+        write!(text, " [score {}] — {}", matched.score, matched.description)
+            .expect("writing to a String");
     }
-    ok_text(text.trim_end().to_owned())
+    text.truncate(text.trim_end().len());
+    ok_text(text)
 }
 
 /// A candidate's relevance to the query: exact-id hits dominate, then
@@ -186,7 +174,8 @@ fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
 /// (`None`): the registry key scores as both id and name.
 fn score(id: &str, name: Option<&str>, description: &str, tokens: &[String]) -> usize {
     let id = id.to_lowercase();
-    let name = name.map(str::to_lowercase).unwrap_or_else(|| id.clone());
+    let name = name.map(str::to_lowercase);
+    let name = name.as_deref().unwrap_or(&id);
     let description = description.to_lowercase();
     let mut score = 0;
     for token in tokens {

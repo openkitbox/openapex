@@ -4,7 +4,7 @@ use crate::mctx::memory;
 use ox_db::Db;
 
 use super::manifest::{
-    ApplyReport, archive_regex, attr_of, complete_manifest_body, directive_shaped_project_rule,
+    self, ApplyReport, Archive, attr_of, complete_manifest_body, directive_shaped_project_rule,
     keep_batch_id, merge_regex,
 };
 use super::schedule::Fingerprint;
@@ -122,7 +122,7 @@ pub(super) fn render_curate_prompt(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct CurateManifest {
     merges: Vec<CurateMerge>,
-    archives: Vec<CurateArchive>,
+    archives: Vec<Archive>,
 }
 
 /// One `<merge>`: the ids to collapse, the consolidated text, and the category
@@ -134,20 +134,16 @@ struct CurateMerge {
     content: String,
 }
 
-/// One `<archive>`: the id and the reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CurateArchive {
-    id: String,
-    reason: String,
-}
-
 /// Parse a `<curate>` manifest with the same fail-closed rules as `verify`.
 pub(super) fn parse_curate_manifest(
     text: &str,
     scope: &[&memory::StoredMemory],
 ) -> Result<CurateManifest, String> {
     let body = complete_manifest_body(text, "curate")?;
-    let mut manifest = CurateManifest::default();
+    let mut manifest = CurateManifest {
+        archives: manifest::parse_archives(&body)?,
+        ..CurateManifest::default()
+    };
     for captures in merge_regex().captures_iter(&body) {
         let attrs = captures.get(1).map_or("", |m| m.as_str());
         let raw_ids = attr_of(attrs, "ids").ok_or("curate manifest <merge> is missing ids")?;
@@ -171,14 +167,6 @@ pub(super) fn parse_curate_manifest(
             ids,
             category: attr_of(attrs, "category"),
             content: captures.get(2).map_or("", |m| m.as_str()).trim().to_owned(),
-        });
-    }
-    for captures in archive_regex().captures_iter(&body) {
-        let attrs = captures.get(1).map_or("", |m| m.as_str());
-        let id = attr_of(attrs, "id").ok_or("curate manifest <archive> is missing an id")?;
-        manifest.archives.push(CurateArchive {
-            id,
-            reason: attr_of(attrs, "reason").unwrap_or_default(),
         });
     }
 
@@ -319,14 +307,14 @@ pub(super) async fn apply_curate_manifest(
             report.refused += 1;
             continue;
         }
-        let reason = if archive.reason.trim().is_empty() {
-            "curate: redundant"
-        } else {
-            archive.reason.trim()
-        };
-        if !memory::archive_memories(db, project, std::slice::from_ref(&archive.id), Some(reason))
-            .await?
-            .is_empty()
+        if !memory::archive_memories(
+            db,
+            project,
+            std::slice::from_ref(&archive.id),
+            Some(&archive.reason),
+        )
+        .await?
+        .is_empty()
         {
             report.archived += 1;
         }

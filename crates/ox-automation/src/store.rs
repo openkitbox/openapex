@@ -8,9 +8,10 @@
 use anyhow::{Result, ensure};
 use ox_db::Db;
 use ox_db::turso::Row;
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::types::{Action, Info, Outcome, Status, TimeInfo, Trigger};
+use crate::types::{Action, Info, Outcome, Status, Target, TimeInfo, Trigger};
 
 /// Borrowed handle to the automation tables.
 #[derive(Clone, Copy)]
@@ -261,6 +262,35 @@ impl<'a> AutomationStore<'a> {
     }
 }
 
+// Earlier writes wrapped prompt targets in a Session or Subagent tag. Only
+// accept that representation when reading the database, never on the wire.
+fn stored_action(raw: &str) -> serde_json::Result<Action> {
+    #[derive(Deserialize)]
+    #[serde(remote = "Target", deny_unknown_fields)]
+    enum LegacyTarget {
+        Session { session: String },
+        Subagent { subagent: String },
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+    enum LegacyAction {
+        Prompt {
+            prompt: String,
+            #[serde(with = "LegacyTarget")]
+            to: Target,
+        },
+    }
+
+    serde_json::from_str(raw).or_else(|error| {
+        let LegacyAction::Prompt { prompt, to } = serde_json::from_str(raw).map_err(|_| error)?;
+        Ok(Action::Prompt {
+            prompt,
+            to: Some(to),
+        })
+    })
+}
+
 fn row_to_info(row: &Row) -> Result<Info> {
     // Positions follow COLUMNS exactly: id, project, session, directory, name,
     // trigger, tz, action, status, next_due, expires, runs, last_run,
@@ -288,7 +318,7 @@ fn row_to_info(row: &Row) -> Result<Info> {
         directory: row.get(3)?,
         trigger: serde_json::from_str::<Trigger>(&raw_trigger)?,
         tz: row.get(6)?,
-        action: serde_json::from_str::<Action>(&raw_action)?,
+        action: stored_action(&raw_action)?,
         expires_at: row.get(10)?,
         status,
         next_due_at: row.get(9)?,

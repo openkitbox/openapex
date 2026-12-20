@@ -559,6 +559,11 @@ impl ToolRegistry {
         self.tools.is_empty()
     }
 
+    /// Borrow registered names in wire order without rebuilding definitions.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.tools.keys().map(String::as_str)
+    }
+
     /// The OpenAI `tools` array in name order.
     pub fn definitions(&self) -> Vec<ToolDef> {
         self.tools.values().map(|tool| tool.definition()).collect()

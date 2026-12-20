@@ -28,7 +28,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use ox_core::config::{McpConfig, McpServerConfig, McpTimeout};
-use ox_tools::contract::Tool;
+use ox_tools::contract::{Tool, ToolRegistry};
 
 use client::Client;
 use transport::{CallError, Rpc};
@@ -88,8 +88,7 @@ pub struct Hub {
     servers: RwLock<BTreeMap<String, Status>>,
     metadata: RwLock<BTreeMap<String, ConnectionMetadata>>,
     /// Live connections, kept alive independently of their tools: a server
-    /// that exposes no tools must not be torn down (its resources and
-    /// instructions are still part of the session).
+    /// that exposes no tools can still provide resources and events.
     connections: RwLock<BTreeMap<String, Arc<dyn Rpc>>>,
     resources: RwLock<Vec<ResourceInfo>>,
     templates: RwLock<Vec<TemplateInfo>>,
@@ -119,16 +118,9 @@ struct ConnectionMetadata {
     catalog: Duration,
 }
 
-/// Appended after the upstream-rendered `<mcp_instructions>` block: upstream
-/// `mcp/instructions.ts:22` names each server's tools per server ("through
-/// `execute` under `tools[\"<server>\"]`"), but that is the codemode bridge —
-/// ox registers MCP tools directly under their qualified `<server>_<tool>`
-/// names (`crate::tool::qualified_name`) and lists those same names in the
-/// Code Mode catalog, where they are callable inside `execute`. The line is
-/// the ox adaptation of upstream's naming guidance; the upstream bytes before
-/// it are untouched (batch I, recorded as a deviation in
-/// `tests/fixtures/prompt/PROVENANCE.md`).
-const TOOL_NAMING_LINE: &str = "MCP tools are registered directly under their `<server>_<tool>` names (sanitized server name, underscore, sanitized tool name) and are also available in the `execute` catalog by the same name.";
+/// Unlike upstream's per-server bridge, ox publishes qualified tool names.
+const TOOL_NAMING_LINE: &str =
+    "Use the exact `<server>_<tool>` names from the MCP tool definitions.";
 
 impl Hub {
     /// A hub with no servers, whose transport cleanup belongs to
@@ -378,23 +370,26 @@ impl Hub {
         ))
     }
 
-    /// `<mcp_instructions>` for the system prompt; `None` when no server
-    /// supplied instructions, so the zero-server prompt stays byte-identical.
-    /// The upstream block bytes are a strict prefix; [`TOOL_NAMING_LINE`]
-    /// follows as the one documented deviation, adding the direct qualified
-    /// name and the Code Mode catalog name for each MCP tool.
-    pub fn instructions_block(&self) -> Option<String> {
+    /// Only servers with a registered tool visible to this agent contribute
+    /// instructions. Registration records account for collisions and sanitization.
+    #[must_use]
+    pub fn instructions_block(&self, visible: &ToolRegistry) -> Option<String> {
         let metadata = sync::read(&self.metadata);
-        let instructions = metadata.iter().filter_map(|(name, connection)| {
-            connection
-                .instructions
-                .as_deref()
-                .map(|text| (name.as_str(), text))
-        });
-        let mut block = String::from("<mcp_instructions>");
-        let mut found = false;
-        for (name, text) in instructions {
-            found = true;
+        let registered = sync::read(&self.tool_names);
+        let mut block = String::new();
+        for (name, connection) in metadata.iter() {
+            let Some(text) = connection.instructions.as_deref() else {
+                continue;
+            };
+            let Some(names) = registered.get(name) else {
+                continue;
+            };
+            if !names.iter().any(|tool| visible.get(tool).is_some()) {
+                continue;
+            }
+            if block.is_empty() {
+                block.push_str("<mcp_instructions>");
+            }
             block.push_str(&format!("\n  <server name=\"{}\">\n", escape(name)));
             for line in text.lines() {
                 block.push_str("    ");
@@ -403,7 +398,7 @@ impl Hub {
             }
             block.push_str("  </server>");
         }
-        if !found {
+        if block.is_empty() {
             return None;
         }
         block.push_str("\n</mcp_instructions>");

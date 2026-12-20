@@ -62,3 +62,10 @@
   - 可忽略：parity（测试工具）、auth/login（凭据即 `ox.toml`）、upgrade/uninstall、debug heap-dump、`--standalone`、`--no-plugins`。
 - 证据文件：`~/.ox/tmp/parity-2026-12-13/{old.json,new.json,diff.txt,server-gaps.md,cli-rs-gaps.md}`。
 - 未核实项：终端族是否经隐藏路径被调用（`persistent_pty_remove` 全局无命中）；`ToolState.Running.data` 是否进渲染；ox `session/{id}/shell` 的 409 触发条件未逐 handler 核对；上游 `serve/uninstall/plugin` 子命令是 `delegate::forward` 到 TS 二进制（`cli/src/commands/serve.rs:10`），其真实行为未核对；未跑任何服务冒烟，结论均来自源码与生成客户端对照。
+
+## 2026-12-20 — command.list / session.command
+
+- upstream_head（Cargo.lock 对应 TUI）：ceec970db4dec5aea54def2dd3781f237eefa47d；ox 基线：95b3b4e221148fa520fb301ac12d9170cab27081。
+- 缺口 | 上游 file:line | ox file:line | 用户可见 | 体量 | 决策
+- 命令名多一个斜杠 | packages/protocol/openapi.json:11054,2253；packages/cli-rs/crates/tui/src/prompt/autocomplete/mod.rs:1278、submit.rs:116、dialogs/automations/mod.rs:29,103 | crates/ox-server/src/api/compat.rs:142、session/control.rs:488（修改前） | //automation，创建入口不识别 | 小 | 目录和提交共享裸名 automation；仅入站兼容旧 /automation，不改 /automations。
+- 本地模拟 HTTP 回归先复现 //automation，改后 GET 目录名称拼接为 /automation 且 POST 原名返回 204。未验证运行中 TUI。

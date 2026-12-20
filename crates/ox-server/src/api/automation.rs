@@ -23,6 +23,9 @@ use super::compat::{directory_of, envelope};
 use super::state;
 use crate::project::resolve_project;
 
+#[cfg(test)]
+mod tests;
+
 /// Mount the six upstream automation routes under `/api/experimental`.
 pub(crate) fn mount(api: Router) -> Router {
     api.push(
@@ -39,12 +42,14 @@ pub(crate) fn mount(api: Router) -> Router {
     )
 }
 
-/// The upstream `/automation` command template, ported verbatim from
-/// `packages/core/src/plugin/command/automation.txt` (reference @ 4d5965762).
+/// Adapted from `packages/core/src/plugin/command/automation.txt` (4d5965762)
+/// for direct tool calls and distinct listing and change responses.
 pub(crate) const AUTOMATION_COMMAND_PROMPT: &str = "Manage this project's automations.\n\n\
 Request: $ARGUMENTS\n\n\
-Use the `automation` tools: `tools.automation_create` to add one, and `automation_list`, `automation_pause`, `automation_resume` or `automation_delete` to manage them (find ids with `automation_list`). Their descriptions explain triggers and actions. If the request is empty, list the automations with their name, trigger, status and next run.\n\n\
-Reply in one line: what changed and when it runs.";
+Call the automation tools directly. For an empty request or a listing, call `automation_list` only. \
+Show each automation's name, trigger, status and next run if known. Say if the list is empty.\n\n\
+To make changes, use `automation_create`, `automation_pause`, `automation_resume` or `automation_delete`. \
+Find IDs with `automation_list`. Report what changed and the next run, if any, in one line.";
 
 /// Public snapshot in upstream wire spelling. The domain type spells the
 /// expiry `expiresAt`; upstream's `Automation.Info` exposes it as `expires`.
@@ -164,27 +169,42 @@ fn parse_time(input: &str, zone: &str, now: i64) -> Result<i64> {
     Ok(timestamp.as_millisecond())
 }
 
-fn first_due(trigger: &Trigger, action: &Action, zone: &str, now: i64) -> Result<Option<i64>> {
-    match trigger {
-        Trigger::At { at, .. } => Ok(Some(parse_time(at, zone, now)?)),
-        Trigger::Every { every, .. } => {
-            let interval = parse_duration(every)?;
-            // Upstream's minimum interval: prompts are human-scale, code and
-            // shell actions may tick every 15 seconds.
-            let minimum = if matches!(action, Action::Prompt { .. }) {
-                60_000
-            } else {
-                15_000
-            };
-            ensure!(
-                interval >= minimum,
-                "trigger.every is below the {minimum}ms minimum"
-            );
-            Ok(Some(now.saturating_add(interval)))
-        }
-        Trigger::Cron { cron, .. } => Cron::parse(cron)?.next_after(now, zone),
-        Trigger::Event { .. } => Ok(None),
-    }
+fn http_interval(every: &str, action: &Action) -> Result<i64> {
+    let interval = parse_duration(every)?;
+    // Upstream's minimum interval: prompts are human-scale, code and
+    // shell actions may tick every 15 seconds.
+    let minimum = if matches!(action, Action::Prompt { .. }) {
+        60_000
+    } else {
+        15_000
+    };
+    ensure!(
+        interval >= minimum,
+        "trigger.every is below the {minimum}ms minimum"
+    );
+    Ok(interval)
+}
+
+/// Compute the initial deadline for both creation paths. The two input
+/// formats differ only in how an interval is parsed and validated.
+pub(crate) fn first_due(
+    trigger: &Trigger,
+    zone: &str,
+    now: i64,
+    expires_at: Option<i64>,
+    interval: impl FnOnce(&str) -> Result<i64>,
+) -> Result<Option<i64>> {
+    let due = match trigger {
+        Trigger::At { at, .. } => Some(parse_time(at, zone, now)?),
+        Trigger::Every { every, .. } => Some(now.saturating_add(interval(every)?)),
+        Trigger::Cron { cron, .. } => Cron::parse(cron)?.next_after(now, zone)?,
+        Trigger::Event { .. } => None,
+    };
+    ensure!(
+        expires_at.is_none_or(|expiry| due.unwrap_or(now) <= expiry),
+        "The automation expires before it first runs"
+    );
+    Ok(due)
 }
 
 fn action_kind(action: &Action) -> &'static str {
@@ -253,16 +273,14 @@ async fn build_info(
         }
     }
 
-    let next_due_at = first_due(&body.trigger, &body.action, zone, now)?;
     let expires_at = body
         .expires
         .as_deref()
         .map(|expires| parse_time(expires, zone, now))
         .transpose()?;
-    ensure!(
-        expires_at.is_none_or(|expiry| next_due_at.unwrap_or(now) <= expiry),
-        "The automation expires before it first runs"
-    );
+    let next_due_at = first_due(&body.trigger, zone, now, expires_at, |every| {
+        http_interval(every, &body.action)
+    })?;
     Ok(Info {
         id: id::id("aut"),
         name: body.name,
@@ -402,6 +420,18 @@ pub(crate) async fn get(req: &mut Request, depot: &mut Depot, res: &mut Response
     }
 }
 
+/// Both callers check project ownership before applying this guarded update.
+pub(crate) async fn change_status(db: &Db, info: &Info, status: Status) -> Result<Option<Value>> {
+    let store = AutomationStore::new(db);
+    if !store
+        .set_status(&info.id, status, id::now_millis(), info.run_count)
+        .await?
+    {
+        return Ok(None);
+    }
+    Ok(store.get(&info.id).await?.as_ref().map(info_to_value))
+}
+
 async fn set_status(req: &mut Request, depot: &mut Depot, res: &mut Response, status: Status) {
     let Some(app) = state(depot, res) else { return };
     if !enabled(app) {
@@ -429,28 +459,8 @@ async fn set_status(req: &mut Request, depot: &mut Depot, res: &mut Response, st
             return;
         }
     };
-    let store = AutomationStore::new(&app.db);
-    let changed = match store
-        .set_status(&id, status, id::now_millis(), info.run_count)
-        .await
-    {
-        Ok(changed) => changed,
-        Err(error) => {
-            api_error(
-                res,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                &error.to_string(),
-            );
-            return;
-        }
-    };
-    if !changed {
-        not_found(res, &id);
-        return;
-    }
-    match store.get(&id).await {
-        Ok(Some(info)) => res.render(Json(envelope(&directory, info_to_value(&info)))),
+    match change_status(&app.db, &info, status).await {
+        Ok(Some(snapshot)) => res.render(Json(envelope(&directory, snapshot))),
         Ok(None) => not_found(res, &id),
         Err(error) => {
             api_error(

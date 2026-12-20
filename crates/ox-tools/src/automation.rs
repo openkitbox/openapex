@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use crate::contract::{Tool, ToolContext, ToolOutput};
 use ox_schema::wire::ToolDef;
 
+#[cfg(test)]
+mod tests;
+
 /// One caller-scoped automation operation. Every method receives the calling
 /// session id; the host must derive the project from it and reject a cross-
 /// project id rather than letting one session manage another project's jobs.
@@ -109,9 +112,24 @@ impl Operation {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "trigger": { "type": "object" },
-                    "action": { "type": "object" },
-                    "expires": { "type": "string" }
+                    "trigger": {
+                        "type": "object",
+                        "description": "Set type and the matching nonempty strings. \
+                            type=at: at (timestamp); type=every: every (e.g. 30m); \
+                            type=cron: cron and tz (five fields and IANA zone); \
+                            type=event: server and event (MCP; optional args). \
+                            tz is optional for at and every."
+                    },
+                    "action": {
+                        "type": "object",
+                        "description": "Set type and the matching nonempty string. \
+                            type=prompt: prompt (optional to object with either session ID in session or agent name in subagent); \
+                            type=code: code (JavaScript; optional args); type=shell: command."
+                    },
+                    "expires": {
+                        "type": "string",
+                        "description": "RFC 3339 timestamp or duration such as 30m, 2h or 1d."
+                    }
                 },
                 "required": ["name", "trigger", "action"]
             }),

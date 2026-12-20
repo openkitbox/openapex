@@ -34,6 +34,7 @@
 //! replaces only its stable prefix: `recent` protects pending prompts, while
 //! everything newer stays raw. Only the strict cut serializes its entire tail.
 
+mod prompt;
 mod segments;
 
 use std::borrow::Cow;
@@ -45,7 +46,7 @@ use ox_db::Db;
 use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest, UserContent, UserPart};
 use ox_schema::event::SessionEventData;
 use ox_schema::id::now_millis;
-use ox_schema::message::{Compaction, CompactionReason, Message, TimeCreated};
+use ox_schema::message::{CompactionReason, Message, TimeCreated};
 use ox_schema::support::{ModelRef, Record, SessionError};
 use tokio_util::sync::CancellationToken;
 
@@ -62,11 +63,7 @@ use super::unknown_error;
 use super::wire_prefix::WireLayout;
 use crate::mctx::attachment_ref;
 use crate::mctx::historian::{HISTORIAN_COMPLETION_TIMEOUT, PrefixRequest, prefixed_request};
-
-/// The compaction request's system prompt. Upstream routes the summarization
-/// through a dedicated `compaction` agent whose system prompt is exactly
-/// this scoping: summarize, don't continue.
-pub(crate) const COMPACTION_SYSTEM: &str = "You summarize conversations so another agent can resume the work. Summarize only; do not continue the task.";
+use prompt::COMPACTION_SYSTEM;
 
 /// Marker a completed checkpoint carries so a Responses chain can tell that
 /// its raw items were deliberately dropped instead of merely lost.
@@ -87,58 +84,6 @@ pub fn responses_compaction_marker() -> Record {
 /// Media cannot be estimated by the local budget, so compaction requests
 /// carry a text stand-in instead of the original image data.
 const IMAGE_PLACEHOLDER: &str = "[image omitted for compaction]";
-
-/// Upstream `buildPrompt(false)` (compaction.ts:145), one deliberate deviation:
-/// the first-time summary instruction appended as the final user message. The
-/// reply is clamped to a caller-supplied output budget exactly like the update
-/// instruction, so the prompt says so.
-pub(crate) const SUMMARY_PROMPT: &str = "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\n\nOutput budget: the caller enforces a token budget on this reply and truncates it at a line boundary when it exceeds one. A summary shorter than the budget is correct: drop whole trailing sections (Relevant Files, Important Context) before shortening the ones that matter.\n\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\n\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\n<template>\n## Objective\n- [one or two brief sentences describing what the user is trying to accomplish]\n\n## Requirements\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \"(none)\"]\n\n## Decisions\n- [decisions already made and why, or \"(none)\"]\n\n## Work State\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\n### Completed\n- [goals that have been completed; otherwise \"(none)\"]\n\n### Active\n- [goals currently being worked on; otherwise \"(none)\"]\n\n### Blocked\n- [anything blocking progress, and why; otherwise \"(none)\"]\n\n## Next Move\n1. [ordered list of next actions, or \"(none)\"]\n\n## Relevant Files\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \"(none)\".\n- `[file or directory path]`: [brief reason it matters]\n\n## Important Context\n- [facts the next agent cannot continue without and cannot easily find on its own; or \"(none)\"]\n</template>\n\nRules:\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\n- Preserve every `[attachment ref=...]` placeholder verbatim; do not drop, shorten, or invent these references.\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\n- Do not mention the summary process or that context was compacted.\n\nDo not continue the task or call tools.\n\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.";
-/// Upstream `buildPrompt(true)` (compaction.ts:214-230, shared 201-207): the
-/// checkpoint-update instruction used when the transcript already contains a
-/// `<conversation-checkpoint>` — the previous summary is the baseline to update,
-/// and newer history always takes precedence. The wording is upstream's except
-/// for the deviation below.
-///
-/// One deliberate deviation: upstream never bounds the reply, and a checkpoint
-/// that only ever absorbs text grows without limit. The reply therefore gets an
-/// explicit output budget the caller supplies and enforces, and dropping older
-/// detail — whole sections from the end — to fit it is stated as correct.
-pub(crate) const UPDATE_PROMPT: &str = "Update the existing checkpoint in the conversation above into one consolidated summary.\n\nNewer history always takes precedence over the existing checkpoint. You may drop previous information: remove anything newer history contradicts, supersedes, resolves or makes stale, and remove anything that does not fit the output budget below. A checkpoint that is shorter than the previous one is correct whenever that is what the budget requires.\n\nIncorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.\n\nOutput budget: the caller gives every checkpoint request a token budget and truncates your reply at a line boundary when it exceeds that budget. Your response MUST fit within the budget the caller supplied. Dropping older detail to fit is the correct trade: keep the newest Objective, Work State and Next Move, and drop whole trailing sections (Relevant Files, Important Context) rather than shortening the sections that matter.\n\nReturn only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, or `<recent-context>` wrapper tags from the previous checkpoint.\n\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\n\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\n<template>\n## Objective\n- [one or two brief sentences describing what the user is trying to accomplish]\n\n## Requirements\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \"(none)\"]\n\n## Decisions\n- [decisions already made and why, or \"(none)\"]\n\n## Work State\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\n### Completed\n- [goals that have been completed; otherwise \"(none)\"]\n\n### Active\n- [goals currently being worked on; otherwise \"(none)\"]\n\n### Blocked\n- [anything blocking progress, and why; otherwise \"(none)\"]\n\n## Next Move\n1. [ordered list of next actions, or \"(none)\"]\n\n## Relevant Files\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \"(none)\".\n- `[file or directory path]`: [brief reason it matters]\n\n## Important Context\n- [facts the next agent cannot continue without and cannot easily find on its own; or \"(none)\"]\n</template>\n\nRules:\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\n- Preserve every `[attachment ref=...]` placeholder verbatim; do not drop, shorten, or invent these references.\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\n- Do not mention the summary process or that context was compacted.\n\nDo not continue the task or call tools.\n\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.";
-
-/// Pick the summary instruction for this transcript: first-time template for
-/// fresh history, update template once a checkpoint is present (plan
-/// 2026-10-24-ox-prompt-uplift Task 4; upstream buildPrompt's two variants).
-fn summary_prompt_for(transcript: &[ChatMessage]) -> &'static str {
-    let has_checkpoint = transcript.iter().any(|message| {
-        matches!(message, ChatMessage::User { content }
-            if content.as_str().starts_with("<conversation-checkpoint>"))
-    });
-    if has_checkpoint {
-        UPDATE_PROMPT
-    } else {
-        SUMMARY_PROMPT
-    }
-}
-
-/// The same choice from the unrendered rows, so the cache-safe path renders
-/// the transcript exactly once. The builder drops rows before the latest
-/// completed checkpoint, so only rows at or after that boundary can put a
-/// checkpoint in the request — the same rows this check inspects.
-#[must_use]
-fn summary_prompt_for_rows(rows: &[Message]) -> &'static str {
-    let boundary = super::step::compaction_boundary(rows.iter());
-    let has_checkpoint = rows.iter().skip(boundary).any(|message| {
-        matches!(
-            message,
-            Message::Compaction(message) if matches!(&message.compaction, Compaction::Completed(_))
-        )
-    });
-    if has_checkpoint {
-        UPDATE_PROMPT
-    } else {
-        SUMMARY_PROMPT
-    }
-}
 
 /// The post-compaction checkpoint user message (upstream
 /// `to-llm-message.ts` `compaction` arm), so tests and the context mapping
@@ -399,10 +344,11 @@ async fn apply_compaction_budget(
     ladder: &mut OverflowLadder,
     ratio: f64,
     refresh_budget: std::time::Duration,
+    checkpoint_tokens: Option<usize>,
 ) -> anyhow::Result<()> {
     refresh_for_summary(catalog, refresh_budget).await?;
     let limits = catalog.runtime_limits_for(Some(provider), &request.model)?;
-    admit(request, limits, ratio)?;
+    admit(request, limits, ratio, checkpoint_tokens)?;
     if ladder.base_max_tokens.is_none() && ladder.shrink_step == 0 {
         ladder.base_max_tokens = request.max_tokens;
     }
@@ -413,6 +359,7 @@ fn admit(
     request: &mut ChatRequest,
     limits: ox_llm::model_catalog::RuntimeLimits,
     ratio: f64,
+    checkpoint_tokens: Option<usize>,
 ) -> Result<()> {
     if limits.stale {
         return Err(AdmissionFailure::Refresh.into());
@@ -432,6 +379,10 @@ fn admit(
         .min();
     if let Some(reserve) = summary_reserve(window, requested) {
         request.max_tokens = Some(reserve);
+        // The session clamp limits what survives publication, not the route's
+        // reasoning/output reservation. A retry may lower the latter further.
+        let target = checkpoint_tokens.map_or(reserve, |tokens| reserve.min(tokens as u64));
+        prompt::set_target(request, target)?;
     }
     // Unlike a live turn we need the full reserved reply, not whatever
     // positive room is left. Measure after installing the cap (wire bytes).
@@ -495,7 +446,7 @@ fn drop_media_before_admission(request: &mut ChatRequest) {
 /// system prompt, no tools) + the summary instruction as the last user
 /// turn. Upstream `summarize`: `prepared.request` + `Message.user(prompt)`.
 fn summarization_request(model: &ModelRef, mut messages: Vec<ChatMessage>) -> ChatRequest {
-    let prompt = summary_prompt_for(&messages);
+    let prompt = prompt::for_transcript(&messages);
     // Replace only the renderer's static layer. Historical system rows are
     // transcript data, not a second copy of the live instructions.
     if let Some(ChatMessage::System { content }) = messages.first_mut() {
@@ -509,97 +460,6 @@ fn summarization_request(model: &ModelRef, mut messages: Vec<ChatMessage>) -> Ch
     let mut request = ChatRequest::new(model.id.clone(), messages);
     request.apply_reasoning_effort(model.variant.as_deref());
     request
-}
-
-/// Upstream `NUDGE` (compaction.ts): the one re-ask sent when the reply
-/// skips the summary template.
-const NUDGE: &str = "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template.";
-
-fn append_nudge(request: &mut ChatRequest) {
-    request.messages.push(ChatMessage::User {
-        content: NUDGE.to_owned().into(),
-    });
-}
-
-/// One real template section, not a list of headings or a clamp marker.
-fn filled(summary: &str) -> bool {
-    let mut section = false;
-    for line in summary.lines().map(str::trim) {
-        if line.starts_with("##") || line.starts_with("# ") {
-            section = SUMMARY_PROMPT.lines().any(|heading| heading == line);
-        } else if section && summary_content(line) {
-            return true;
-        }
-    }
-    false
-}
-
-fn summary_wrapper(tag: &str) -> bool {
-    let name = tag.trim_matches('/').trim();
-    [
-        "template",
-        "summary",
-        "conversation-checkpoint",
-        "recent-context",
-    ]
-    .iter()
-    .any(|known| name.eq_ignore_ascii_case(known))
-}
-
-/// Peel only edge decorations for validation. Each step shortens the borrowed
-/// slice; a dot inside a version or decimal is not a list delimiter.
-fn summary_body(mut body: &str) -> &str {
-    while let Some((rest, tag)) = body.strip_suffix('>').and_then(|s| s.rsplit_once('<'))
-        && summary_wrapper(tag)
-    {
-        body = rest.trim_end();
-    }
-    loop {
-        if let Some((tag, rest)) = body.strip_prefix('<').and_then(|s| s.split_once('>'))
-            && summary_wrapper(tag)
-        {
-            body = rest.trim_start();
-            continue;
-        }
-        let suffix = body.trim_start_matches(|c: char| c.is_ascii_digit());
-        let item = if suffix.len() < body.len() {
-            suffix.strip_prefix(['.', ')'])
-        } else {
-            body.strip_prefix(['-', '*', '+'])
-        };
-        if let Some(rest) = item
-            && (rest.is_empty()
-                || rest.starts_with(char::is_whitespace)
-                || rest.starts_with(['<', '[', '(']))
-        {
-            body = rest.trim_start();
-        } else {
-            return body;
-        }
-    }
-}
-
-fn summary_content(line: &str) -> bool {
-    let body = summary_body(line);
-    if body == TRUNCATION_MARKER.trim()
-        || body.starts_with("```")
-        || body.starts_with("~~~")
-        || !body.chars().any(char::is_alphanumeric)
-    {
-        return false;
-    }
-    let bare = body.trim_matches(['(', ')', '[', ']', '*', ' ']);
-    if ["none", "n/a", "empty", "无", "暂无", "placeholder"]
-        .iter()
-        .any(|word| bare.eq_ignore_ascii_case(word))
-    {
-        return false;
-    }
-    ![SUMMARY_PROMPT, UPDATE_PROMPT].iter().any(|prompt| {
-        prompt
-            .lines()
-            .any(|hint| hint == line || hint == body || hint.strip_prefix("- ") == Some(body))
-    })
 }
 
 /// Stream one summarization request to completion, publishing
@@ -739,7 +599,7 @@ pub(crate) async fn compact(
     let run = tokio::select! {
         biased;
         () = token.cancelled() => Err(interrupted()),
-        run = summarize(ctx, &model, &session_model) => run,
+        run = summarize(ctx, &model, &session_model, budget.tokens) => run,
     };
     let outcome = publish_outcome(ctx, reason, input_id, model, budget, run, token).await;
     if should_recover(&outcome, token) {
@@ -773,10 +633,11 @@ fn should_recover(outcome: &Result<String, SessionError>, cancel: &CancellationT
 /// re-asking once when the reply skipped the summary template. Pure
 /// orchestration over the read side — no lifecycle event, no row writes;
 /// the reply still streams as ephemeral `compaction.delta` events.
-pub(crate) async fn summarize(
+async fn summarize(
     ctx: &DrainCtx,
     model: &ModelRef,
     session_model: &ModelRef,
+    checkpoint_tokens: usize,
 ) -> std::result::Result<String, SessionError> {
     let run = SummaryRun::new(SummarySender {
         ctx,
@@ -861,7 +722,7 @@ pub(crate) async fn summarize(
                 recall: recall.as_deref(),
                 tools: &tools,
                 role_prompt: COMPACTION_SYSTEM,
-                instruction: summary_prompt_for_rows(&rows),
+                instruction: &prompt::for_rows(&rows),
                 reasoning_effort: model.variant.as_deref(),
             },
             &ctx.session_id,
@@ -878,6 +739,7 @@ pub(crate) async fn summarize(
         bounded_reply(
             request,
             SummaryWire {
+                checkpoint_tokens: Some(checkpoint_tokens),
                 kind: RequestKind::CompactionPrefixed,
                 layout,
             },
@@ -894,17 +756,8 @@ pub(crate) async fn summarize(
             None,
             &rows,
         );
-        let layout = WireLayout::flat_hidden(request.messages.len());
-        bounded_reply(
-            request,
-            SummaryWire {
-                kind: RequestKind::CompactionFlat,
-                layout,
-            },
-            true,
-            &run,
-        )
-        .await
+        let wire = SummaryWire::flat(&request, Some(checkpoint_tokens));
+        bounded_reply(request, wire, true, &run).await
     }
 }
 
@@ -928,6 +781,8 @@ enum SummaryShape {
 /// count and prefix indices therefore stay valid for every retry.
 #[derive(Debug, Clone, Copy)]
 struct SummaryWire {
+    /// Intermediate segments have no checkpoint clamp, only the route reserve.
+    checkpoint_tokens: Option<usize>,
     kind: RequestKind,
     layout: WireLayout,
 }
@@ -960,8 +815,9 @@ fn prepare_first_attempt(request: &mut ChatRequest, shape: SummaryShape) {
 }
 
 impl SummaryWire {
-    fn flat(request: &ChatRequest) -> Self {
+    fn flat(request: &ChatRequest, checkpoint_tokens: Option<usize>) -> Self {
         Self {
+            checkpoint_tokens,
             kind: RequestKind::CompactionFlat,
             layout: WireLayout::flat_hidden(request.messages.len()),
         }
@@ -1008,7 +864,7 @@ impl<A: AskSummary> SummaryRun<A> {
                     continue;
                 }
                 Err(error) => return Err(error),
-                Ok(summary) if filled(&summary) => return Ok(summary),
+                Ok(summary) if prompt::filled(&summary) => return Ok(summary),
                 Ok(summary) if nudged => {
                     return Err(SessionError {
                         kind: "compaction.failed".to_owned(),
@@ -1023,7 +879,7 @@ impl<A: AskSummary> SummaryRun<A> {
                     });
                 }
                 Ok(_) => {
-                    append_nudge(request);
+                    prompt::append_nudge(request).map_err(admission_error)?;
                     nudged = true;
                 }
             }
@@ -1125,7 +981,7 @@ async fn bounded_reply(
         request.tools = Default::default();
         request.tool_choice = Default::default();
         set_body(&mut request, body);
-        let flat = SummaryWire::flat(&request);
+        let flat = SummaryWire::flat(&request, wire.checkpoint_tokens);
         match ask.ask(&mut request, flat, emit).await {
             Err(error) if error.kind == TOO_LARGE => body = take_body(&mut request, flat)?,
             result => return result,
@@ -1138,7 +994,7 @@ async fn bounded_reply(
             return Err(unknown_error("Compaction segments did not shrink"));
         }
         set_body(&mut request, vec![ChatMessage::user(merged)]);
-        let flat = SummaryWire::flat(&request);
+        let flat = SummaryWire::flat(&request, wire.checkpoint_tokens);
         match ask.ask(&mut request, flat, emit).await {
             Err(error) if error.kind == TOO_LARGE => body = take_body(&mut request, flat)?,
             result => return result,
@@ -1163,7 +1019,7 @@ fn take_body(
 }
 
 fn set_body(request: &mut ChatRequest, mut body: Vec<ChatMessage>) {
-    let prompt = summary_prompt_for(&body);
+    let prompt = prompt::for_transcript(&body);
     body.insert(0, ChatMessage::system(COMPACTION_SYSTEM));
     body.push(ChatMessage::user(prompt));
     request.messages = body;
@@ -1198,7 +1054,7 @@ async fn reduce_body(
                 return Ok(summaries);
             };
             set_body(request, next);
-            let wire = SummaryWire::flat(request);
+            let wire = SummaryWire::flat(request, None);
             if !try_segment(request, wire, &mut summaries, ask).await? {
                 body = take_body(request, wire)?;
                 break;
@@ -1235,7 +1091,7 @@ async fn reduce_text(
             ChatMessage::user(piece)
         };
         set_body(request, vec![message]);
-        let wire = SummaryWire::flat(request);
+        let wire = SummaryWire::flat(request, None);
         if try_segment(request, wire, summaries, ask).await? {
             text = rest;
         } else if piece.chars().nth(1).is_none() {
@@ -1363,6 +1219,7 @@ async fn stream_admitted(
             ladder,
             ratio,
             CATALOG_WAIT,
+            wire.checkpoint_tokens,
         )
         .await
         {
@@ -1541,6 +1398,7 @@ async fn summarize_transcript(
     model: &ModelRef,
     rows: &[Message],
     run: &SummaryRun<SummarySender<'_>>,
+    checkpoint_tokens: usize,
 ) -> std::result::Result<String, SessionError> {
     let system_static = ctx.system_static();
     let instructions = summary_instructions(ctx)
@@ -1559,7 +1417,7 @@ async fn summarize_transcript(
             recall: None,
             tools: &tools,
             role_prompt: COMPACTION_SYSTEM,
-            instruction: summary_prompt_for_rows(rows),
+            instruction: &prompt::for_rows(rows),
             reasoning_effort: model.variant.as_deref(),
         },
         &ctx.session_id,
@@ -1568,6 +1426,7 @@ async fn summarize_transcript(
     bounded_reply(
         request,
         SummaryWire {
+            checkpoint_tokens: Some(checkpoint_tokens),
             kind: RequestKind::CompactionGlobal,
             layout,
         },
@@ -1615,9 +1474,7 @@ fn segment_details(segments: &[(i64, i64, String)]) -> String {
 /// needs more than one chunk (plan W3): every [`chunk_rows`] segment is
 /// summarized by the same hidden completion the flat path pays
 /// ([`summarize_transcript`]), then one final completion consolidates the
-/// segment summaries into the checkpoint under [`SUMMARY_PROMPT`] — the
-/// first-time instruction including its output-budget paragraph, not upstream's
-/// text verbatim.
+/// segment summaries into the checkpoint under the first-time instruction.
 /// Only that consolidation is published — see [`segment_details`] for why the
 /// segments stay internal. Atomic: any segment failing fails the whole
 /// summarization, so no partial text ever reaches a checkpoint. A single chunk
@@ -1628,22 +1485,29 @@ async fn summarize_hierarchical(
     model: &ModelRef,
     rows: Vec<(i64, serde_json::Value)>,
     count_tokens: &(impl Fn(&str) -> usize + Sync),
+    checkpoint_tokens: usize,
 ) -> std::result::Result<String, SessionError> {
     let run = SummaryRun::new(SummarySender {
         ctx,
         provider: &model.provider_id,
         quiet: true,
     });
-    let (input, segment_count) =
-        match segments::summarize(&run, model, &ctx.session_id, rows, count_tokens).await? {
-            segments::Output::Single(summary) => return Ok(summary),
-            segments::Output::Consolidate { input, count } => (input, count),
-        };
+    let (input, segment_count) = match segments::summarize(
+        &run,
+        model,
+        &ctx.session_id,
+        rows,
+        count_tokens,
+        checkpoint_tokens,
+    )
+    .await?
+    {
+        segments::Output::Single(summary) => return Ok(summary),
+        segments::Output::Consolidate { input, count } => (input, count),
+    };
     let segment_tokens = count_tokens(&input);
-    // The global pass: the segment summaries are the transcript. The blocking
-    // path picks UPDATE_PROMPT when its rows carry a completed checkpoint;
-    // these segment rows are plain text with no checkpoint, so the final
-    // consolidation asks the first-time SUMMARY_PROMPT.
+    // The plain segment summaries contain no checkpoint row, so the global
+    // pass uses the first-time template with the final checkpoint target.
     // No head preview exists on this background path, so the prefix ends at
     // system[1]. The segment text rides as one synthetic user row — the
     // builder renders it as the region before the instruction tail, with the
@@ -1658,7 +1522,7 @@ async fn summarize_hierarchical(
         text: input,
         description: None,
     }];
-    let global = summarize_transcript(ctx, model, &region, &run).await?;
+    let global = summarize_transcript(ctx, model, &region, &run, checkpoint_tokens).await?;
     // The consolidation is the checkpoint. The segment count is the one number
     // that says whether the fold's input range was right: an incremental fold
     // sees one or two segments, and a rising count means it is re-reading rows
@@ -1719,7 +1583,7 @@ async fn publish_outcome(
 ) -> std::result::Result<String, SessionError> {
     let run = run.and_then(|summary| {
         let summary = budget.clamp(summary);
-        filled(&summary)
+        prompt::filled(&summary)
             .then_some(summary)
             .ok_or_else(|| unknown_error("No summary content fits the fold budget"))
     });
@@ -2344,16 +2208,6 @@ fn pending_recent_renders_user_files_with_placeholders() {
         !recent.text.contains("QUJDREVGRw=="),
         "payload must not enter recent"
     );
-}
-
-#[test]
-fn summary_prompts_preserve_attachment_placeholders() {
-    for prompt in [SUMMARY_PROMPT, UPDATE_PROMPT] {
-        assert!(
-            prompt.contains("`[attachment ref=...]` placeholder verbatim"),
-            "summary prompt must tell the model to preserve attachment refs"
-        );
-    }
 }
 
 #[tokio::test]
@@ -3182,13 +3036,14 @@ async fn template_fold(
         }
     }
     let recent = pending_recent(&rows, count_tokens)?;
+    let checkpoint_tokens = summary_token_budget(&budget);
     let summary = generate_summary(
         HISTORIAN_COMPLETION_TIMEOUT.saturating_sub(started_at.elapsed()),
-        summarize_hierarchical(ctx, &model, rows, count_tokens),
+        summarize_hierarchical(ctx, &model, rows, count_tokens, checkpoint_tokens),
     )
     .await?;
-    let summary = clamp_summary(summary, summary_token_budget(&budget), count_tokens);
-    if !filled(&summary) {
+    let summary = clamp_summary(summary, checkpoint_tokens, count_tokens);
+    if !prompt::filled(&summary) {
         return Err(SummaryFailure("no summary content fits the fold budget").into());
     }
     // A late user may steer or supersede legacy pending text. Only the

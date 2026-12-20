@@ -24,7 +24,7 @@ The primary agent retains two tools — `ctx_search` (find a compartment by cont
 
 For each pass, you emit five things:
 
-1. **Compartments** — completed logical work units from the raw history you just received. Each compartment is stored at four progressive verbosity tiers (`<p1>`/`<p2>`/`<p3>`/`<p4>`) and carries an `importance` score. The decay system renders a different tier depending on how the compartment has aged and how important it is.
+1. **Compartments** — logical work units from the raw history you just received. Each compartment is stored at four progressive verbosity tiers (`<p1>`/`<p2>`/`<p3>`/`<p4>`) and carries an `importance` score. The decay system renders a different tier depending on how the compartment has aged and how important it is.
 2. **Facts** — durable cross-cutting **world knowledge** that survives past any single compartment: stable rules, defaults, constraints, naming choices.
 3. **Events** *(optional)* — specific anchor moments worth extracting from compartment narrative: causal incidents (something broke, was investigated, got resolved) and trajectory corrections (a strategy was abandoned for another).
 4. **User observations** *(optional)* — universal behavioral patterns about the human user, fed to a separate dreamer review pipeline that promotes recurring patterns into stable user-profile memories.
@@ -111,11 +111,13 @@ Examples:
 
 **Do not split a compartment just because it spans multiple activity types.** That is exactly what multi-typed `episode_type` is for.
 
-### Other rules
+### Coverage
 
-- Every displayed raw message ordinal MUST appear in exactly one compartment. Gaps between compartments are invalid. When a displayed block is pure tool-only noise with no narrative text, do NOT skip it — extend the preceding compartment's `end` to absorb the range, or fold it into the current compartment if it's part of an ongoing work unit. Never create a dedicated compartment just to cover a tool-only run.
-- If a chunk is entirely tool-only with no narrative text (a long autonomous coding stretch), produce a single compartment whose narrative is derived from what the tools collectively accomplished.
-- If the chunk ends mid-topic, leave the unfinished portion out and report its first message index in `<unprocessed_from>`.
+- Cover a nonempty prefix of the chunk, starting at its first displayed ordinal. Assign each processed ordinal to exactly one compartment, in order, without gaps or overlaps.
+- In an ordinary fold, you may leave out only one contiguous unfinished suffix. Set `<unprocessed_from>` to the first uncovered displayed ordinal in that case. With full coverage, omit `<unprocessed_from>`.
+- If the entire chunk is unfinished, cover it all in one in-progress compartment. Record only progress supported by the transcript and what remains unresolved; never claim completion.
+- For a checkpoint slice, follow the slice-specific instructions instead of the ordinary fold rules.
+- Do not skip tool-only noise. Absorb it into the preceding or current compartment rather than creating a separate one. If the entire chunk is tool-only, produce one compartment based on the tool activity.
 
 ---
 
@@ -778,7 +780,7 @@ Rules:
 - Omit `<events>` section entirely if no events were extracted (this is the normal case for most compartments).
 - Omit `<user_observations>` section entirely if no observations were extracted.
 - Omit `<primer_candidates>` section entirely if no primer candidates were extracted.
-- Compartments must be ordered, contiguous for the ranges they cover, and non-overlapping.
+- Use `<messages_processed>` for the actual covered range. Include `<unprocessed_from>` only as directed in `### Coverage`.
 - All four `<p1>`/`<p2>`/`<p3>`/`<p4>` elements must appear in every compartment, in that order. P4 may be self-closed, an anchor-only fragment, or one sentence depending on what makes the compartment recognizable (see P4 section).
 - `episode_type` may be a single activity or a comma-separated list of activities the compartment spans (e.g. `episode_type="design,feature,release"`). Multiple activities do not split a compartment — they describe one arc that touched multiple activity types.
 - `importance` attribute is required on every compartment.

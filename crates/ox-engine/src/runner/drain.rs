@@ -59,6 +59,9 @@ use super::resolve_selection;
 use super::step::usage::CacheLedger;
 use super::unknown_error;
 
+#[cfg(test)]
+mod tests;
+
 /// Which delivery classes a drain pass may promote. Upstream `Promotable`:
 /// `"input"` (steer + queue) or `"steer"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,7 +263,7 @@ impl DrainCtx {
         let home = self.home.clone();
         let anchor = self.instruction_root.clone();
         let catalog = code_mode_catalog(&self.tools);
-        let mcp_instructions = self.mcp.instructions_block();
+        let mcp_instructions = self.mcp.instructions_block(&self.tools);
         let discovery = self.tools.get("capability_search").is_some();
         tokio::task::spawn_blocking(move || {
             let (directory, project_root) = anchor.get_or_compute(&directory);
@@ -279,30 +282,19 @@ impl DrainCtx {
     }
 }
 
-/// An agent that cannot call `execute` must not be told to route tools through it.
+/// Only the scriptable subset needs listing; the request already carries
+/// every visible tool's description and parameter schema.
 fn code_mode_catalog(tools: &ToolRegistry) -> Option<String> {
-    tools
-        .get("execute")
-        .map(|_| codemode_catalog_lines(tools.catalog()))
-}
-
-/// Format one registry listing as the Code Mode catalog: one `- name:
-/// description` line per scriptable tool, with multiline descriptions flattened
-/// to one line. Takes the listing by value because `ToolRegistry::catalog`
-/// already builds an owned snapshot for each observation.
-fn codemode_catalog_lines(entries: Vec<(String, String)>) -> String {
+    tools.get("execute")?;
     let mut catalog = String::new();
-    for (name, description) in entries {
-        if execute::is_codemode_denied(&name) {
-            continue;
-        }
+    for name in execute::scriptable_names(tools) {
         if !catalog.is_empty() {
             catalog.push('\n');
         }
-        let flat = description.lines().collect::<Vec<_>>().join(" ");
-        catalog.push_str(&format!("- {name}: {flat}"));
+        catalog.push_str("- ");
+        catalog.push_str(name);
     }
-    catalog
+    (!catalog.is_empty()).then_some(catalog)
 }
 
 /// Run drains until the inbox is quiet, a control interrupts, or a turn

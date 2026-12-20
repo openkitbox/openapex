@@ -4,6 +4,9 @@ use regex::Regex;
 
 use crate::mctx::memory::CATEGORIES;
 
+#[cfg(test)]
+mod tests;
+
 // ---------------------------------------------------------------------------
 // Applied-manifest report
 // ---------------------------------------------------------------------------
@@ -129,14 +132,28 @@ fn curate_root_regex() -> Regex {
 
 /// The `name="value"` attributes of one element's attribute string.
 pub(super) fn attr_of(attrs: &str, name: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE
-        .get_or_init(|| Regex::new(r#"(\w+)\s*=\s*"([^"]*)""#).expect("xml attr regex"))
-        .clone();
-    re.captures_iter(attrs)
-        .find(|captures| captures.get(1).is_some_and(|key| key.as_str() == name))
-        .and_then(|captures| captures.get(2))
-        .map(|value| value.as_str().to_owned())
+    attr_value(attrs, name).map(str::to_owned)
+}
+
+fn attr_value<'a>(mut attrs: &'a str, name: &str) -> Option<&'a str> {
+    // Consume each quoted value in full, including single-quoted metadata.
+    // Never search inside a value for what looks like another attribute.
+    loop {
+        let (key, rest) = attrs.split_once('=')?;
+        let rest = rest.trim_start();
+        let quote = rest.chars().next()?;
+        if !matches!(quote, '"' | '\'') {
+            return None;
+        }
+        let (value, tail) = rest.strip_prefix(quote)?.split_once(quote)?;
+        if key.trim() == name {
+            return (quote == '"').then_some(value);
+        }
+        if !tail.starts_with(char::is_whitespace) {
+            return None;
+        }
+        attrs = tail;
+    }
 }
 
 pub(super) fn verified_regex() -> Regex {
@@ -154,10 +171,37 @@ pub(super) fn update_regex() -> Regex {
     .clone()
 }
 
-pub(super) fn archive_regex() -> Regex {
+/// Both tasks must reject the entire manifest before any write if a model
+/// omits its evidence. A nonblank reason does not prove the claim is true.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Archive {
+    pub(super) id: String,
+    pub(super) reason: String,
+}
+
+pub(super) fn parse_archives(body: &str) -> Result<Vec<Archive>, String> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<archive\b([^>]*)>").expect("archive element regex"))
-        .clone()
+    let re = RE
+        .get_or_init(|| {
+            // Code evidence can contain `>` inside a quoted attribute (e.g. `->`).
+            Regex::new(r#"(?is)<archive\b((?:"[^"<]*"|'[^'<]*'|[^>])*)>"#)
+                .expect("archive element regex")
+        })
+        .clone();
+    let mut archives = Vec::new();
+    for captures in re.captures_iter(body) {
+        let attrs = captures.get(1).map_or("", |m| m.as_str());
+        let id = attr_of(attrs, "id").ok_or("manifest <archive> is missing an id")?;
+        let reason = attr_value(attrs, "reason")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("manifest <archive> for #{id} needs a nonblank reason"))?;
+        archives.push(Archive {
+            id,
+            reason: reason.to_owned(),
+        });
+    }
+    Ok(archives)
 }
 
 pub(super) fn skip_regex() -> Regex {
