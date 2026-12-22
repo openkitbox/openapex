@@ -279,25 +279,36 @@ fn clamp_summary(summary: String, budget_tokens: usize, count: &dyn Fn(&str) -> 
     clamped
 }
 
-/// A checkpoint summary's output ceiling and the estimator it is written in,
-/// carried as one value so the clamp can be applied where the final text is
-/// known — after every merge — without threading two more arguments through the
-/// callers.
-#[derive(Clone, Copy)]
-struct SummaryBudget<'est> {
-    /// Tokens the persisted summary may spend.
-    tokens: usize,
-    /// The calibrated counter those tokens are measured with. `Send + Sync`
-    /// because a fold's budget is held across its awaits inside a spawned task.
-    count: &'est (dyn Fn(&str) -> usize + Send + Sync),
+fn summary_budget(
+    ctx: &DrainCtx,
+    session: &ModelRef,
+    static_len: usize,
+) -> (Budget, impl Fn(&str) -> usize + Send + Sync + use<>) {
+    let ratio = crate::mctx::calibration::ratio_for(
+        &ctx.calibrations,
+        &ctx.session_id,
+        &session.provider_id,
+        &session.id,
+    );
+    (
+        ctx.budget_for(session, static_len),
+        crate::mctx::tokens::counter_fn(ratio),
+    )
 }
 
-impl SummaryBudget<'_> {
-    /// Clamp a finished summary to the budget ([`clamp_summary`]).
-    #[must_use]
-    fn clamp(&self, summary: String) -> String {
-        clamp_summary(summary, self.tokens, self.count)
-    }
+async fn checkpoint_summary(
+    budget: Budget,
+    count: &(impl Fn(&str) -> usize + Sync),
+    generate: impl AsyncFnOnce(usize) -> Result<String, SessionError>,
+) -> Result<String, SessionError> {
+    let tokens = summary_token_budget(&budget);
+    let summary = clamp_summary(generate(tokens).await?, tokens, count);
+    prompt::filled(&summary)
+        .then_some(summary)
+        .ok_or_else(|| SessionError {
+            kind: "compaction.empty-budget".into(),
+            ..unknown_error("No summary content fits the fold budget")
+        })
 }
 
 /// A prefixed summary that carries media cannot pass the local hidden-completion
@@ -543,48 +554,68 @@ async fn stream_summary(
     Ok(completion.text)
 }
 
-/// Run one compaction to completion: resolve the compaction model, publish
-/// `compaction.started` (the projector appends the `running` row — also the
-/// in-flight marker for background folds), stream the summarization request, then
-/// settle the row through `publish_outcome`. Returns the summary on success;
-/// the failure error after publishing `compaction.failed` otherwise.
-///
-/// `turn` is the model snapshot of the turn this compaction runs inside (`None`
-/// for a compaction that stands on its own). The compaction role outranks it —
-/// an operator policy, not a per-turn downgrade — and both outrank the session
-/// model. The chosen model drives the request, its size budget and the row's
-/// recorded model; the session's own model is never rewritten.
 pub(crate) async fn compact(
     ctx: &DrainCtx,
     token: &CancellationToken,
     reason: CompactionReason,
     input_id: Option<String>,
     turn: Option<&ModelRef>,
-) -> std::result::Result<String, SessionError> {
-    guard_compaction_for(&ctx.db, &ctx.session_id, reason).await?;
-    let (_, session_model) =
-        resolve_selection(&ctx.db, &ctx.session_id, &ctx.config, &ctx.model_catalog)
-            .await
-            .map_err(|error| unknown_error(error.to_string()))?;
-    // The summary lands in the session model's requests, so the ceiling and the
-    // count that measures it both come from that same model — resolved here,
-    // once, before the compaction role consumes `session_model`. Seed/load the
-    // frozen instruction baseline before measuring, as the live step does, so
-    // the frozen byte count matches live.
-    summary_instructions(ctx)
-        .await
-        .map_err(|error| unknown_error(error.to_string()))?;
-    let system_static = ctx.system_static();
-    let count_tokens = crate::mctx::tokens::counter_fn(crate::mctx::calibration::ratio_for(
-        &ctx.calibrations,
-        &ctx.session_id,
-        &session_model.provider_id,
-        &session_model.id,
-    ));
-    let budget = SummaryBudget {
-        tokens: summary_token_budget(&ctx.budget_for(&session_model, system_static.len())),
-        count: &count_tokens,
+) {
+    let Some(guard) = FoldGuard::claim(ctx) else {
+        return;
     };
+    let session_model = match resolve_selection(
+        &ctx.db,
+        &ctx.session_id,
+        &ctx.config,
+        &ctx.model_catalog,
+    )
+    .await
+    {
+        Ok((_, model)) => model,
+        Err(error) => {
+            tracing::warn!(session = %ctx.session_id, %error, "compaction model selection failed");
+            return;
+        }
+    };
+    let job = Job::Visible {
+        reason,
+        input_id,
+        turn,
+        token,
+        session_model: &session_model,
+    };
+    let (result, _) = guard.execute(ctx, job).await;
+    if result == BudgetFold::Failed && !token.is_cancelled() {
+        guard.spawn(
+            ctx,
+            FoldTrigger::Recovery(session_model),
+            Some(token.clone()),
+        );
+    }
+}
+
+async fn run_visible(
+    ctx: &DrainCtx,
+    token: &CancellationToken,
+    reason: CompactionReason,
+    input_id: Option<String>,
+    turn: Option<&ModelRef>,
+    session_model: &ModelRef,
+) -> Result<BudgetFold, SessionError> {
+    guard_compaction_for(&ctx.db, &ctx.session_id, reason).await?;
+    if turn.is_none() && super::acp::resolve_acp_target(ctx, session_model).is_some() {
+        let _ = ctx
+            .bus
+            .publish(SessionEventData::SessionSynthetic {
+                session_id: ctx.session_id.clone(),
+                text: "Compaction is managed directly by the external ACP agent.".to_owned(),
+                description: Some("ACP compaction notice".to_owned()),
+                metadata: None,
+            })
+            .await;
+        return Ok(BudgetFold::Skipped);
+    }
     let model = super::model_roles::compaction_model(
         &ctx.config,
         &ctx.model_catalog,
@@ -593,23 +624,12 @@ pub(crate) async fn compact(
     );
 
     publish_started(ctx, reason, input_id.clone()).await?;
-    // An interrupt cancels the summarization here, inside `compact`, so the
-    // `running` row opened above still settles (as failed/interrupted)
-    // through `publish_outcome` instead of dangling until the next start.
     let run = tokio::select! {
         biased;
         () = token.cancelled() => Err(interrupted()),
-        run = summarize(ctx, &model, &session_model, budget.tokens) => run,
+        run = summarize(ctx, &model, session_model) => run,
     };
-    let outcome = publish_outcome(ctx, reason, input_id, model, budget, run, token).await;
-    if should_recover(&outcome, token) {
-        // The running row is settled by `publish_outcome` before this point,
-        // so a recovery fold can land a quiet checkpoint without racing the
-        // failed lifecycle. The low usage that blocked the blocking path is
-        // exactly why the recovery fold must bypass the usage gate.
-        spawn_recovery_fold(ctx, token);
-    }
-    outcome
+    publish_outcome(ctx, reason, input_id, model, run, token).await
 }
 
 fn interrupted() -> SessionError {
@@ -621,13 +641,6 @@ fn interrupted() -> SessionError {
     }
 }
 
-fn should_recover(outcome: &Result<String, SessionError>, cancel: &CancellationToken) -> bool {
-    !cancel.is_cancelled()
-        && outcome
-            .as_ref()
-            .is_err_and(|error| error.kind != "compaction.interrupted")
-}
-
 /// The read side of one compaction (upstream `summarize`): load the
 /// transcript, build the summarization request and stream it to completion,
 /// re-asking once when the reply skipped the summary template. Pure
@@ -637,7 +650,6 @@ async fn summarize(
     ctx: &DrainCtx,
     model: &ModelRef,
     session_model: &ModelRef,
-    checkpoint_tokens: usize,
 ) -> std::result::Result<String, SessionError> {
     let run = SummaryRun::new(SummarySender {
         ctx,
@@ -661,7 +673,7 @@ async fn summarize(
     // derived from the session model and the live static layer even when the
     // summary itself runs on a different compaction model, so the preview head
     // and floor match the live session.
-    let budget = ctx.budget_for(session_model, system_static.len());
+    let (budget, count) = summary_budget(ctx, session_model, system_static.len());
     let head = super::step::mctx_head_preview(ctx, budget, session_model).await;
     let rows = if ctx.config.magic_context.enabled {
         // Apply the same preview drops the committed pass would apply, so the
@@ -678,7 +690,7 @@ async fn summarize(
         super::step::load_history_after(&ctx.db, &ctx.session_id, head.floor).await
     }
     .map_err(|error| unknown_error(error.to_string()))?;
-    if same_model {
+    let (request, mut wire) = if same_model {
         // Reproduce the live request's in-memory transforms read-only: observe
         // the instruction sources after the rows are loaded (the baseline was
         // already ensured before budgeting), preview the same update delta the
@@ -736,17 +748,14 @@ async fn summarize(
             &[head.m0.as_deref(), head.m1.as_deref()],
             context_update.as_ref().map(|plan| plan.text.as_str()),
         );
-        bounded_reply(
+        (
             request,
             SummaryWire {
-                checkpoint_tokens: Some(checkpoint_tokens),
+                checkpoint_tokens: None,
                 kind: RequestKind::CompactionPrefixed,
                 layout,
             },
-            true,
-            &run,
         )
-        .await
     } else {
         let request = build_flat_summary_request(
             model,
@@ -756,9 +765,14 @@ async fn summarize(
             None,
             &rows,
         );
-        let wire = SummaryWire::flat(&request, Some(checkpoint_tokens));
+        let wire = SummaryWire::flat(&request, None);
+        (request, wire)
+    };
+    checkpoint_summary(budget, &count, async |tokens| {
+        wire.checkpoint_tokens = Some(tokens);
         bounded_reply(request, wire, true, &run).await
-    }
+    })
+    .await
 }
 
 /// How a summarization request relates to the live session prefix.
@@ -1561,32 +1575,14 @@ pub(crate) async fn publish_started(
     Ok(())
 }
 
-/// The lifecycle tail of one compaction: the summarized outcome settles the
-/// running row — `session.compaction.ended {text}` flips it to `completed`,
-/// `session.compaction.failed` to `failed`. A successful update is already
-/// consolidated; only the session budget still applies.
-///
-/// `budget` carries both halves of the comparison from the *session* model:
-/// the ceiling is the session's [`Budget`] — the summary is consumed inside the
-/// session model's requests, so a `roles.compaction` model with a larger window
-/// must not license a checkpoint the session's own request cannot afford — and
-/// the counter is the session model's calibrated estimator, the same one the
-/// background fold measures with. Callers derive both from that one model.
 async fn publish_outcome(
     ctx: &DrainCtx,
     reason: CompactionReason,
     input_id: Option<String>,
     model: ModelRef,
-    budget: SummaryBudget<'_>,
-    run: std::result::Result<String, SessionError>,
+    run: Result<String, SessionError>,
     cancel: &CancellationToken,
-) -> std::result::Result<String, SessionError> {
-    let run = run.and_then(|summary| {
-        let summary = budget.clamp(summary);
-        prompt::filled(&summary)
-            .then_some(summary)
-            .ok_or_else(|| unknown_error("No summary content fits the fold budget"))
-    });
+) -> Result<BudgetFold, SessionError> {
     // Settle exactly once; never cancel the durable publication itself.
     let run = if cancel.is_cancelled() {
         Err(interrupted())
@@ -1602,14 +1598,14 @@ async fn publish_outcome(
                     model: Some(model),
                     provider_state: Some(responses_compaction_marker()),
                     provider_context: None,
-                    text: summary.clone(),
+                    text: summary,
                     recent: String::new(),
                     cost: None,
                     tokens: None,
                 })
                 .await
                 .map_err(|publish| unknown_error(publish.to_string()))?;
-            Ok(summary)
+            Ok(BudgetFold::Published)
         }
         Err(error) => {
             ctx.bus
@@ -1623,7 +1619,12 @@ async fn publish_outcome(
                 })
                 .await
                 .map_err(|publish| unknown_error(publish.to_string()))?;
-            Err(error)
+            tracing::warn!(session = %ctx.session_id, error = %error.message, "compaction failed");
+            Ok(if error.kind == "compaction.interrupted" {
+                BudgetFold::Cancelled
+            } else {
+                BudgetFold::Failed
+            })
         }
     }
 }
@@ -1655,7 +1656,7 @@ enum FoldTrigger {
         pressure: i64,
     },
     TurnEnd,
-    Recovery,
+    Recovery(ModelRef),
     Budget(ModelRef),
 }
 
@@ -2469,69 +2470,95 @@ pub(super) fn spawn_turn_end_fold(ctx: &DrainCtx) {
     spawn_fold(ctx, FoldTrigger::TurnEnd, None);
 }
 
-/// Land a quiet checkpoint after a failed blocking compaction. The fold is
-/// detached and single-flight for the same reason as the pressure path; the
-/// caller's failed row is already settled before the fold reads its input, so
-/// it falls inside the window rather than landing past it.
-fn spawn_recovery_fold(ctx: &DrainCtx, cancel: &CancellationToken) {
-    spawn_fold(ctx, FoldTrigger::Recovery, Some(cancel.clone()));
+fn spawn_fold(ctx: &DrainCtx, trigger: FoldTrigger, cancel: Option<CancellationToken>) {
+    if let Some(guard) = FoldGuard::claim(ctx) {
+        guard.spawn(ctx, trigger, cancel);
+    }
 }
 
-fn spawn_fold(ctx: &DrainCtx, trigger: FoldTrigger, cancel: Option<CancellationToken>) {
-    if !claim_fold_slot(&ctx.fold_in_flight) {
-        tracing::debug!(session = %ctx.session_id, "background fold already in flight");
-        return;
+enum Job<'a> {
+    Visible {
+        reason: CompactionReason,
+        input_id: Option<String>,
+        turn: Option<&'a ModelRef>,
+        token: &'a CancellationToken,
+        session_model: &'a ModelRef,
+    },
+    Quiet(FoldTrigger, Option<&'a CancellationToken>),
+}
+
+impl FoldGuard {
+    fn claim(ctx: &DrainCtx) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        ctx.fold_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(Self {
+            flag: ctx.fold_in_flight.clone(),
+            done: ctx.fold_done.clone(),
+        })
     }
-    let tasks = ctx.tasks.clone();
-    let flag = std::sync::Arc::clone(&ctx.fold_in_flight);
-    let done = std::sync::Arc::clone(&ctx.fold_done);
-    let ctx = ctx.clone();
-    if let Err(error) = tasks.spawn_auxiliary(async move {
-        // Released on every exit path — including a panic unwind — so a dead
-        // fold can never wedge the gate shut.
-        let guard = FoldGuard {
-            flag: &ctx.fold_in_flight,
-            done: &ctx.fold_done,
+
+    fn spawn(self, ctx: &DrainCtx, trigger: FoldTrigger, cancel: Option<CancellationToken>) {
+        let tasks = ctx.tasks.clone();
+        let ctx = ctx.clone();
+        if let Err(error) = tasks.spawn_auxiliary(async move {
+            let (_, backlog) = self
+                .execute(&ctx, Job::Quiet(trigger, cancel.as_ref()))
+                .await;
+            drop(self);
+            if let Some(work) = backlog {
+                historian_trigger::archive(
+                    &ctx,
+                    work.budget,
+                    work.floor,
+                    &work.session_model,
+                    historian_trigger::Archive::Backlog {
+                        before: work.before,
+                        pressure: work.pressure,
+                    },
+                )
+                .await;
+            }
+        }) {
+            tracing::debug!(%error, "fold registration closed");
+        }
+    }
+
+    async fn execute(
+        &self,
+        ctx: &DrainCtx,
+        job: Job<'_>,
+    ) -> (BudgetFold, Option<Box<ArchiveBacklog>>) {
+        let (trigger, cancel) = match job {
+            Job::Visible {
+                reason,
+                input_id,
+                turn,
+                token,
+                session_model,
+            } => {
+                return (
+                    match run_visible(ctx, token, reason, input_id, turn, session_model).await {
+                        Ok(result) => result,
+                        Err(error) => {
+                            tracing::warn!(session = %ctx.session_id, error = %error.message, "compaction failed");
+                            BudgetFold::Skipped
+                        }
+                    },
+                    None,
+                );
+            }
+            Job::Quiet(trigger, cancel) => (trigger, cancel),
         };
-        let mut outcome = run_background_fold(&ctx, trigger, cancel.as_ref()).await;
+        let mut outcome = run_background_fold(ctx, trigger, cancel).await;
         let backlog = match &mut outcome {
             Ok(Some(stats)) => stats.backlog.take(),
             _ => None,
         };
-        let _ = log_background_fold(&ctx, outcome).await;
-        drop(guard);
-        if let Some(work) = backlog {
-            historian_trigger::archive(
-                &ctx,
-                work.budget,
-                work.floor,
-                &work.session_model,
-                historian_trigger::Archive::Backlog {
-                    before: work.before,
-                    pressure: work.pressure,
-                },
-            )
-            .await;
-        }
-    }) {
-        // The task never ran, so its guard never existed: release the slot here
-        // rather than leaving it claimed forever, and wake an overflow that
-        // waited for this fold.
-        flag.store(false, std::sync::atomic::Ordering::Release);
-        done.notify_one();
-        tracing::debug!(%error, "fold registration closed");
+        let result = log_background_fold(ctx, outcome).await;
+        (result, backlog)
     }
-}
-
-/// Try to claim the session's one fold slot. The flag is the only authority.
-fn claim_fold_slot(flag: &std::sync::atomic::AtomicBool) -> bool {
-    flag.compare_exchange(
-        false,
-        true,
-        std::sync::atomic::Ordering::AcqRel,
-        std::sync::atomic::Ordering::Acquire,
-    )
-    .is_ok()
 }
 
 /// What one budget fold actually did. The overflow path reports this instead
@@ -2593,7 +2620,7 @@ pub(crate) async fn fold_for_budget(
     if token.is_cancelled() {
         return BudgetFold::Cancelled;
     }
-    if !claim_fold_slot(&ctx.fold_in_flight) {
+    let Some(guard) = FoldGuard::claim(ctx) else {
         tracing::debug!(name: "ox.fold.wait", session = %ctx.session_id, "waiting for in-flight fold before rebuilding request");
         // MC's completion_wait_budget gives the owner a minute to settle.
         // Here one deadline covers the whole model chain, not one per try.
@@ -2604,19 +2631,16 @@ pub(crate) async fn fold_for_budget(
             HISTORIAN_COMPLETION_TIMEOUT + std::time::Duration::from_secs(60),
         )
         .await;
-    }
-    let guard = FoldGuard {
-        flag: &ctx.fold_in_flight,
-        done: &ctx.fold_done,
     };
-    let result = run_background_fold(ctx, FoldTrigger::Budget(model.clone()), Some(token)).await;
-    let outcome = log_background_fold(ctx, result).await;
-    drop(guard);
-    outcome
+    guard
+        .execute(
+            ctx,
+            Job::Quiet(FoldTrigger::Budget(model.clone()), Some(token)),
+        )
+        .await
+        .0
 }
 
-/// The fold's only failure surfaces are the log and a `SessionSynthetic`
-/// notice: no `compaction.failed` event and no failed compaction message.
 async fn log_background_fold(ctx: &DrainCtx, result: Result<Option<FoldStats>>) -> BudgetFold {
     match result {
         Ok(Some(stats)) => {
@@ -2695,15 +2719,15 @@ pub(crate) fn overflow_failure_message(outcome: BudgetFold, error: &str) -> Stri
 
 /// Releases the in-flight slot when the fold ends — unwinding included — and
 /// wakes an overflow waiting on that fold.
-struct FoldGuard<'a> {
-    flag: &'a std::sync::atomic::AtomicBool,
-    done: &'a tokio::sync::Notify,
+struct FoldGuard {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: std::sync::Arc<tokio::sync::Notify>,
 }
 
-impl Drop for FoldGuard<'_> {
+impl Drop for FoldGuard {
     fn drop(&mut self) {
         self.flag.store(false, std::sync::atomic::Ordering::Release);
-        self.done.notify_one();
+        self.done.notify_waiters();
     }
 }
 
@@ -2786,10 +2810,7 @@ async fn prepare_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Option<Fol
             None => (-1, None, -1),
         }
     };
-    if latest <= checkpoint
-        || (!matches!(trigger, FoldTrigger::Recovery)
-            && has_running_compaction(&ctx.db, &ctx.session_id).await?)
-    {
+    if latest <= checkpoint || has_running_compaction(&ctx.db, &ctx.session_id).await? {
         return Ok(None);
     }
     let floor = if ctx.config.magic_context.enabled {
@@ -2828,13 +2849,7 @@ async fn prepare_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Option<Fol
             };
             (model, Some(report.input))
         }
-        FoldTrigger::Budget(model) => (model, None),
-        FoldTrigger::Recovery => (
-            resolve_selection(&ctx.db, &ctx.session_id, &ctx.config, &ctx.model_catalog)
-                .await?
-                .1,
-            None,
-        ),
+        FoldTrigger::Budget(model) | FoldTrigger::Recovery(model) => (model, None),
     };
     // A stale window would erase the pressure threshold and silently skip
     // the fold before it reaches request admission. Resolve the model and
@@ -2842,20 +2857,12 @@ async fn prepare_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Option<Fol
     refresh_for_summary(&ctx.model_catalog, CATALOG_WAIT)
         .await
         .map_err(|error| summary_failure(admission_error(error)))?;
-    let budget = ctx.budget_for(&session_model, ctx.system_static().len());
+    let (budget, count_tokens) = summary_budget(ctx, &session_model, ctx.system_static().len());
     if !pressure_allows_fold(&budget, pressure)? {
         return Ok(None);
     }
     let model =
         super::model_roles::compression_model(&ctx.config, &ctx.model_catalog, &session_model)?;
-    // The cut and the template use the same calibrated counter.
-    let ratio = crate::mctx::calibration::ratio_for(
-        &ctx.calibrations,
-        &ctx.session_id,
-        &session_model.provider_id,
-        &session_model.id,
-    );
-    let count_tokens = crate::mctx::tokens::counter_fn(ratio);
     let mut covered = floor;
     if ctx.config.magic_context.enabled {
         let compartments = crate::mctx::compartments::load(&ctx.db, &ctx.session_id).await?;
@@ -2977,6 +2984,7 @@ async fn generate_summary(
 
 fn summary_failure(error: SessionError) -> SummaryFailure {
     SummaryFailure(match error.kind.as_str() {
+        "compaction.empty-budget" => "no summary content fits the fold budget",
         "compaction.provider" => "summary provider failed",
         "compaction.overflow" => "summary provider rejected the input size",
         "compaction.output-limit" => "summary exceeded its output byte budget",
@@ -3036,16 +3044,13 @@ async fn template_fold(
         }
     }
     let recent = pending_recent(&rows, count_tokens)?;
-    let checkpoint_tokens = summary_token_budget(&budget);
     let summary = generate_summary(
         HISTORIAN_COMPLETION_TIMEOUT.saturating_sub(started_at.elapsed()),
-        summarize_hierarchical(ctx, &model, rows, count_tokens, checkpoint_tokens),
+        checkpoint_summary(budget, count_tokens, async |tokens| {
+            summarize_hierarchical(ctx, &model, rows, count_tokens, tokens).await
+        }),
     )
     .await?;
-    let summary = clamp_summary(summary, checkpoint_tokens, count_tokens);
-    if !prompt::filled(&summary) {
-        return Err(SummaryFailure("no summary content fits the fold budget").into());
-    }
     // A late user may steer or supersede legacy pending text. Only the
     // publication transaction can rule that out, including while queued.
     if !matches!(recent.boundary, PendingBoundary::Known(_)) {

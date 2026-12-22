@@ -372,46 +372,14 @@ pub(crate) async fn drain(
                 if let Err(error) = deliver(ctx, &next.id).await {
                     return DrainOutcome::Failed(unknown_error(error.to_string()));
                 }
-                // Single flight (plan D3): an in-flight fold owns the
-                // session's one compaction slot. Skipping (not queueing)
-                // keeps two running rows from ever crossing — the fold will
-                // land the checkpoint in seconds anyway.
-                if ctx
-                    .fold_in_flight
-                    .load(std::sync::atomic::Ordering::Acquire)
-                {
-                    tracing::info!(
-                        session = %ctx.session_id,
-                        "manual compaction skipped: a background fold is running"
-                    );
-                } else if let Ok((_, session_model)) =
-                    resolve_selection(&ctx.db, &ctx.session_id, &ctx.config, &ctx.model_catalog)
-                        .await
-                    && super::acp::resolve_acp_target(ctx, &session_model).is_some()
-                {
-                    let _ = ctx
-                        .bus
-                        .publish(SessionEventData::SessionSynthetic {
-                            session_id: ctx.session_id.clone(),
-                            text: "Compaction is managed directly by the external ACP agent."
-                                .to_owned(),
-                            description: Some("ACP compaction notice".to_owned()),
-                            metadata: None,
-                        })
-                        .await;
-                } else if let Err(error) = compaction::compact(
+                compaction::compact(
                     ctx,
                     token,
                     CompactionReason::Manual,
                     Some(next.id.clone()),
-                    // A manual compaction is its own control, not part of a
-                    // turn: no snapshot to inherit, so the role decides.
                     None,
                 )
-                .await
-                {
-                    tracing::warn!(session = %ctx.session_id, error = %error.message, "compaction failed");
-                }
+                .await;
                 entering = true;
                 continuing = false;
             }
@@ -893,17 +861,14 @@ async fn deliver_pending_steers(
     if matches!(head.item, Item::Compaction { .. }) {
         let inbox_id = head.id.clone();
         deliver(ctx, &inbox_id).await?;
-        if let Err(error) = compaction::compact(
+        compaction::compact(
             ctx,
             token,
             CompactionReason::Manual,
             Some(inbox_id),
             Some(turn),
         )
-        .await
-        {
-            tracing::warn!(session = %ctx.session_id, error = %error.message, "mid-turn compaction failed");
-        }
+        .await;
         return Ok(());
     }
     deliver_up_to_control(ctx, steers).await?;

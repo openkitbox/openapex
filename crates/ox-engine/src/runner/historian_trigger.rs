@@ -47,7 +47,7 @@
 //! re-asked the identical rejected document forever — and remembering the failed
 //! ceiling itself still re-asked that document once per event. A published fold
 //! clears the entry; a rejection already down at one block — the smallest legal
-//! document — warns once per event instead.
+//! document — suppresses only the same rejected input and model.
 //!
 //! A checkpoint whose slice validation fails has no smaller document to fall
 //! back to: unlike a fold it cannot shrink, so the next event would re-ask the
@@ -135,14 +135,38 @@ fn halved_ceiling(blocks: usize) -> Option<usize> {
 /// restarted every event at `usize::MAX` blocks, re-derived the very chunk the
 /// model had just rejected, and never advanced coverage: a session whose
 /// document cannot validate looped forever on the same range. One entry per
-/// session — the block ceiling the next event starts under — is the whole state.
-pub(super) type LadderStore =
-    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>;
+/// session remembers the next ceiling and at most one rejected block.
+pub(super) type LadderStore = Arc<std::sync::Mutex<std::collections::HashMap<String, Ladder>>>;
+
+pub(crate) struct Ladder {
+    ceiling: usize,
+    rejected: Option<RejectedBlock>,
+}
+
+#[derive(PartialEq)]
+struct RejectedBlock {
+    covered: std::ops::RangeInclusive<i64>,
+    digest: [u8; 32],
+    model: ModelRef,
+}
+
+impl RejectedBlock {
+    fn new(chunk: &historian::Chunk, model: &ModelRef) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            covered: chunk.covered.clone(),
+            digest: Sha256::digest(chunk.text.as_bytes()).into(),
+            model: model.clone(),
+        }
+    }
+}
 
 /// The block ceiling a session's next pressure event starts from; `None` when
 /// the session has not failed a fold since its last published one.
 fn ladder_ceiling(store: &LadderStore, session_id: &str) -> Option<usize> {
-    super::lock(store).get(session_id).copied()
+    super::lock(store)
+        .get(session_id)
+        .map(|entry| entry.ceiling)
 }
 
 /// Record that a fold cut under `blocks` blocks did not validate, and return the
@@ -156,9 +180,20 @@ fn ladder_ceiling(store: &LadderStore, session_id: &str) -> Option<usize> {
 /// event. The step is floored at one: one block is the smallest legal document,
 /// so a chunker asked for zero would fold nothing at all and the session would
 /// loop without a signal.
-fn ladder_failed(store: &LadderStore, session_id: &str, blocks: usize) -> usize {
+fn ladder_failed(
+    store: &LadderStore,
+    session_id: &str,
+    blocks: usize,
+    rejected: Option<RejectedBlock>,
+) -> usize {
     let reached = halved_ceiling(blocks).unwrap_or(1);
-    super::lock(store).insert(session_id.to_owned(), reached);
+    super::lock(store).insert(
+        session_id.to_owned(),
+        Ladder {
+            ceiling: reached,
+            rejected,
+        },
+    );
     reached
 }
 
@@ -541,18 +576,29 @@ pub(super) enum Archive {
     Backlog { before: i64, pressure: i64 },
 }
 
+async fn refresh_for_archive(catalog: &ox_llm::model_catalog::ModelCatalog) -> Result<()> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        catalog.refresh_if_stale(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("historian catalog refresh timed out"))?
+    .map_err(|_| anyhow::anyhow!("historian catalog refresh failed"))
+}
+
 pub(super) async fn archive(
     ctx: &DrainCtx,
-    budget: Budget,
+    mut budget: Budget,
     floor: i64,
     session_model: &ModelRef,
     archive: Archive,
 ) {
     let session_id = &ctx.session_id;
     let bus = &ctx.bus;
-    // Detached archives may outlive the snapshot the live step saw. Refresh
-    // off the critical path; every actual send still refuses stale metadata.
-    ctx.refresh_catalog();
+    if let Err(error) = refresh_for_archive(&ctx.model_catalog).await {
+        tracing::warn!(%session_id, %error, "historian archive deferred");
+        return;
+    }
     let model = match compression_model(&ctx.config, &ctx.model_catalog, session_model) {
         Ok(model) => model,
         Err(error) => {
@@ -560,6 +606,15 @@ pub(super) async fn archive(
             return;
         }
     };
+    budget.historian_chunk = crate::mctx::budget_for(
+        &ctx.config,
+        &ctx.model_catalog,
+        &session_model.provider_id,
+        &session_model.id,
+        Some(&model),
+        0,
+    )
+    .historian_chunk;
     let project = ctx.directory.to_string_lossy();
     let (prefix, backlog) = match archive {
         Archive::Live(live) => (Some(live), None),
@@ -1234,6 +1289,15 @@ impl Firing<'_> {
                 }
                 break;
             };
+            let single = (chunk.blocks.len() == 1).then(|| RejectedBlock::new(&chunk, self.model));
+            if let Some(key) = &single
+                && super::lock(self.ladder)
+                    .get(session_id)
+                    .and_then(|entry| entry.rejected.as_ref())
+                    == Some(key)
+            {
+                break;
+            }
             let executed = match self.execute(&chunk, trigger, event_floor).await {
                 Ok(Some(executed)) => executed,
                 Ok(None) => {
@@ -1279,8 +1343,12 @@ impl Firing<'_> {
                     // block is the one shape that cannot converge by shrinking —
                     // the next event would start on the same document again.
                     if rejected {
-                        let next_ceiling =
-                            ladder_failed(self.ladder, session_id, chunk.blocks.len());
+                        let next_ceiling = ladder_failed(
+                            self.ladder,
+                            session_id,
+                            chunk.blocks.len(),
+                            single.filter(|_| !oversized),
+                        );
                         if oversized {
                             tracing::debug!(
                                 session = %session_id,
@@ -1495,6 +1563,7 @@ impl Firing<'_> {
             region = region.len(),
             "historian chunk"
         );
+        refresh_for_archive(catalog).await?;
         let Some(outcome) = historian::run(&run_ctx, &plan).await? else {
             // Another run holds the claim; it will publish, and the next pass
             // picks the compartments up.
@@ -1533,7 +1602,7 @@ impl Firing<'_> {
         // Refresh stale metadata before slice admission: it rechecks freshness
         // and every routed candidate, and a refresh failure must surface before
         // a run is claimed.
-        self.catalog.refresh_if_stale().await?;
+        refresh_for_archive(self.catalog).await?;
         let model = self.model;
         let prompt = historian::CompartmentPromptInputs {
             seed_examples: "",
@@ -1646,4 +1715,136 @@ struct Published {
     covered: String,
     /// Compartments the event published.
     compartments: usize,
+}
+
+#[tokio::test]
+async fn repeated_single_block_rejection_only_skips_identical_requests() -> Result<()> {
+    use ox_llm::chat_completions::ChatCompletionsClient;
+    use ox_llm::model_catalog::ModelCatalog;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let chat: Arc<dyn Chat> = Arc::new(ChatCompletionsClient::new(
+        format!("http://{}", listener.local_addr()?),
+        None,
+    )?);
+    let mut config = Config::default();
+    for provider in ["p", "q"] {
+        config.llm.providers.insert(
+            provider.into(),
+            serde_json::from_value(
+                json!({"base_url":format!("http://{}", listener.local_addr()?)}),
+            )?,
+        );
+    }
+    let catalog = ModelCatalog::new(&config.llm);
+    let probes = Arc::new(AtomicUsize::new(0));
+    let discoveries = probes.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).await?;
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if socket.read_line(&mut line).await? == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>()?;
+                }
+            }
+            socket.read_exact(&mut vec![0; length]).await?;
+            if request.starts_with("GET ") {
+                discoveries.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"data":[{"id":"model","context_length":128000}]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await?;
+                continue;
+            }
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                socket
+                    .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
+                continue;
+            }
+            let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"invalid\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let db = Db::open_in_memory().await?;
+    let conn = db.acquire().await?;
+    conn.execute("INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('s','p','s','/test','1',1,1)", ()).await?;
+    let row =
+        |text: &str| json!({"time":{"created":1},"skill":"s","name":"n","text":text}).to_string();
+    conn.execute("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('a','s','skill',1,1,1,?1)", [row("first input")]).await?;
+    drop(conn);
+    refresh_for_archive(&catalog).await?;
+    let model = ModelRef {
+        provider_id: "p".into(),
+        id: "model".into(),
+        variant: None,
+    };
+    let other = ModelRef {
+        provider_id: "q".into(),
+        ..model.clone()
+    };
+    let mut budget = Budget::derive(&config.magic_context, None, Some(128000));
+    budget.trigger = 1;
+    let mut firing = Firing {
+        db: &db,
+        config: &config,
+        chat: &chat,
+        catalog: &catalog,
+        calibrations: &Default::default(),
+        model: &model,
+        budget,
+        session_id: "s",
+        project: "/test",
+        ratio: 1.0,
+        ladder: &Default::default(),
+        checkpoint_failures: &Default::default(),
+        reasoning_effort: None,
+        prefix: None,
+    };
+    let backlog = Some((3, 100000));
+    for expected in [1, 4, 4, 4] {
+        firing.run(0, backlog).await?;
+        assert_eq!(calls.load(Ordering::SeqCst), expected);
+    }
+    db.acquire()
+        .await?
+        .execute(
+            "UPDATE session_message SET data=?1 WHERE id='a'",
+            [row("other input")],
+        )
+        .await?;
+    firing.run(0, backlog).await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
+    firing.model = &other;
+    firing.run(0, backlog).await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 10);
+    db.acquire()
+        .await?
+        .execute("UPDATE session_message SET seq=2 WHERE id='a'", ())
+        .await?;
+    firing.run(1, backlog).await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 13);
+    assert_eq!(probes.load(Ordering::SeqCst), 2);
+    server.abort();
+    Ok(())
 }

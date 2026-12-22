@@ -405,12 +405,12 @@ impl Dreamer {
     }
 
     async fn complete_chain(&self, system: &str, user_prompt: &str) -> Result<String, TaskFailure> {
-        let chain = ModelChain::resolve(&self.config, &self.catalog, None).map_err(|error| {
-            TaskFailure {
+        let models = crate::runner::model_roles::dreamer_models(&self.config, &self.catalog)
+            .map_err(|error| TaskFailure {
                 class: FailureClass::NoModels,
                 message: error.root_cause().to_string(),
-            }
-        })?;
+            })?;
+        let chain = ModelChain::from_primary(&models.primary, models.fallback.as_ref());
         let mut model = chain.primary();
         let text = loop {
             let request = dreamer_request(model, system, user_prompt);

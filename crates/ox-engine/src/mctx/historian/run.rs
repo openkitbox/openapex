@@ -92,49 +92,14 @@ pub struct RunCtx<'a, 'historian> {
 /// the previous model is retried once on the current one when they differ.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ModelChain<'a> {
-    primary: std::borrow::Cow<'a, ox_schema::support::ModelRef>,
-    fallback: Option<std::borrow::Cow<'a, ox_schema::support::ModelRef>>,
+    primary: &'a ox_schema::support::ModelRef,
+    fallback: Option<&'a ox_schema::support::ModelRef>,
 }
 
 impl<'a> ModelChain<'a> {
-    /// Resolve a chain for a caller that has no model of its own (the dreamer
-    /// path). A missing session model falls back to the catalogue default here;
-    /// the compression path uses [`Self::from_primary`] instead.
-    pub(crate) fn resolve(
-        config: &Config,
-        catalog: &ox_llm::model_catalog::ModelCatalog,
-        session_model: Option<&'a ox_schema::support::ModelRef>,
-    ) -> Result<Self> {
-        let primary = historian_model(config, catalog)?;
-        let fallback = match session_model {
-            Some(model) => Some(std::borrow::Cow::Borrowed(model)),
-            None => catalog.default_entry(&config.llm).map(|entry| {
-                std::borrow::Cow::Owned(ox_schema::support::ModelRef {
-                    id: entry.id,
-                    provider_id: entry.provider,
-                    variant: None,
-                })
-            }),
-        };
-        Ok(Self::new(std::borrow::Cow::Owned(primary), fallback))
-    }
-
-    /// Chain for a compression run: start on the model the caller resolved and
-    /// keep the session model as the one transport fallback when it differs.
-    /// No catalogue lookup and no default-model fallback on this path.
     pub(crate) fn from_primary(
         primary: &'a ox_schema::support::ModelRef,
-        session_model: Option<&'a ox_schema::support::ModelRef>,
-    ) -> Self {
-        Self::new(
-            std::borrow::Cow::Borrowed(primary),
-            session_model.map(std::borrow::Cow::Borrowed),
-        )
-    }
-
-    fn new(
-        primary: std::borrow::Cow<'a, ox_schema::support::ModelRef>,
-        fallback: Option<std::borrow::Cow<'a, ox_schema::support::ModelRef>>,
+        fallback: Option<&'a ox_schema::support::ModelRef>,
     ) -> Self {
         let fallback = fallback
             .filter(|model| model.provider_id != primary.provider_id || model.id != primary.id);
@@ -143,7 +108,7 @@ impl<'a> ModelChain<'a> {
 
     /// The model a completion starts with.
     pub(crate) fn primary(&self) -> &ox_schema::support::ModelRef {
-        &self.primary
+        self.primary
     }
 
     /// The model to try after `current` failed before producing output:
@@ -156,7 +121,7 @@ impl<'a> ModelChain<'a> {
         if current.provider_id != self.primary.provider_id || current.id != self.primary.id {
             return None;
         }
-        self.fallback.as_deref()
+        self.fallback
     }
 }
 
@@ -1443,48 +1408,4 @@ pub struct SideChannels {
     pub facts: Vec<historian_validate::FactCandidate>,
     /// `<events>` entries, as parsed.
     pub events: Vec<historian_validate::ParsedEvent>,
-}
-
-/// The model the historian completion routes to. A bare `historian_model`
-/// reference resolves its provider from the model catalogue; a qualified
-/// `provider/id` must name the same catalogue entry. An unset reference falls
-/// back to ox's default model resolution. A reference that matches no catalogue
-/// entry is an error, not a placeholder identity.
-///
-/// `pub(crate)` because the dreamer runs its hidden completions through the
-/// same resolution and transport via [`completion::collect_text`].
-pub(crate) fn historian_model(
-    config: &Config,
-    catalog: &ox_llm::model_catalog::ModelCatalog,
-) -> Result<ox_schema::support::ModelRef> {
-    if let Some(qualified) = &config.magic_context.historian_model {
-        let (provider, id) = qualified
-            .split_once('/')
-            .map_or((None, qualified.as_str()), |(provider, id)| {
-                (Some(provider), id)
-            });
-        let entries = catalog.cached();
-        let Some(entry) = entries.iter().find(|entry| {
-            entry.id == id && provider.is_none_or(|selected| entry.provider == selected)
-        }) else {
-            anyhow::bail!(
-                "magic_context.historian_model `{qualified}` does not match a model in the catalogue"
-            );
-        };
-        return Ok(ox_schema::support::ModelRef {
-            id: entry.id.clone(),
-            provider_id: entry.provider.clone(),
-            variant: None,
-        });
-    }
-    match catalog.default_entry(&config.llm) {
-        Some(entry) => Ok(ox_schema::support::ModelRef {
-            id: entry.id,
-            provider_id: entry.provider,
-            variant: None,
-        }),
-        None => anyhow::bail!(
-            "no model configured for the historian completion: set magic_context.historian_model or a default model"
-        ),
-    }
 }

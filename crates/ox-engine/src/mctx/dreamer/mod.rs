@@ -103,10 +103,8 @@
 //!   `dreamer.md` ("Failure records": `provider_timeout`, `provider_error`,
 //!   `empty_completion`, `no_models`, `child_aborted`, `parse_failed`,
 //!   `unknown`), reduced to [`FailureClass`].
-//! - **Transport** — the hidden sub-completion is
-//!   [`crate::mctx::historian`]'s pair (`historian_model` + `collect_completion`)
-//!   on ox's existing Chat Completions client; no second transport is added. The
-//!   reference's dreamer also shares the historian's provider-output path.
+//! - **Transport** — hidden completions share the historian's model policy,
+//!   fallback chain and Chat Completions client.
 //!
 //! # Deviations from the reference (documented, not accidental)
 //!

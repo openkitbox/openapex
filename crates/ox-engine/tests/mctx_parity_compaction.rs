@@ -207,7 +207,9 @@ impl Mock {
 
     fn reply(&self, body: &str) -> String {
         if is_summary_request(body) {
-            if body.contains("provider-fault") {
+            if body.contains("provider-fault")
+                || (body.contains("fail-first-summary") && self.fold_calls() == 0)
+            {
                 return "data: {\"error\":{\"message\":\"private-provider-body\"}}\n\n".into();
             }
             if body.contains("oversize-summary") {
@@ -1363,6 +1365,102 @@ async fn high_water_reads(fixture: &Fixture, prompt: &str) -> Runner {
         assert!(!request.contains("read-two-done") && !request.contains(LATEST));
     }
     runner
+}
+
+async fn dispatch_manual(fixture: &Fixture, runner: &Runner) {
+    fixture
+        .bus
+        .publish(SessionEventData::InboxEnqueued {
+            session_id: SESSION.into(),
+            inbox_id: "manual-race".into(),
+            item: Item::Compaction {
+                payload: ox_schema::inbox::CompactionPayload {},
+                delivery: Delivery::Steer,
+            },
+        })
+        .await
+        .expect("enqueue manual compaction");
+    runner
+        .dispatch(SESSION, "manual-race")
+        .await
+        .expect("dispatch manual compaction");
+}
+
+#[tokio::test]
+async fn manual_failure_hands_off_once_but_interrupt_never_recovers() {
+    for interrupt in [false, true] {
+        let fixture = Fixture::new(true, &[]).await;
+        let runner = fixture.runner(ToolRegistry::new());
+        bounded(async {
+            fixture
+                .turn_with_text(1, "user-marker-1 fail-first-summary".into())
+                .await;
+            fixture.mock.summary.arm();
+            dispatch_manual(&fixture, &runner).await;
+            fixture.mock.summary.arrived.notified().await;
+            if interrupt {
+                assert!(runner.interrupt(SESSION));
+            }
+            fixture.mock.summary.release.notify_one();
+            runner.wait_idle(SESSION).await;
+            if !interrupt {
+                while !fixture
+                    .bus
+                    .event_log(SESSION, -1, 512)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.kind == "session.compaction.ended")
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+            runner.join().await.unwrap();
+        })
+        .await;
+        assert_eq!(fixture.mock.fold_calls(), if interrupt { 1 } else { 2 });
+        let events = fixture.bus.event_log(SESSION, -1, 512).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "session.compaction.ended")
+                .count(),
+            usize::from(!interrupt)
+        );
+        for kind in ["session.compaction.started", "session.compaction.failed"] {
+            assert_eq!(events.iter().filter(|event| event.kind == kind).count(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mid_turn_manual_compaction_cannot_duplicate_a_blocked_fold() {
+    let fixture = Fixture::new(true, &[42]).await;
+    bounded(async {
+        let padding = format!("{}\n", "z".repeat(1000)).repeat(11);
+        let runner = read_runner_with_padding(&fixture, &padding);
+        let mock = &fixture.mock;
+        mock.summary.arm();
+        mock.main.arm();
+        fixture
+            .dispatch(&runner, 42, "user-marker-42 high-water export".into(), None)
+            .await;
+        mock.main.arrived.notified().await;
+        mock.main.arm();
+        mock.main.release.notify_one();
+        mock.main.arrived.notified().await;
+        mock.summary.arrived.notified().await;
+        dispatch_manual(&fixture, &runner).await;
+        let (_guard, waiting) = observe_fold_wait();
+        mock.main.release.notify_one();
+        waiting.notified().await;
+        assert_eq!(mock.fold_calls(), 1);
+        mock.summary.release.notify_one();
+        runner.wait_idle(SESSION).await;
+        runner.join().await.unwrap();
+        assert_eq!(mock.fold_calls(), 1);
+    })
+    .await;
 }
 
 #[tokio::test]
