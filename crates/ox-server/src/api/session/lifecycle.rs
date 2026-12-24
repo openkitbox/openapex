@@ -418,7 +418,7 @@ pub(crate) async fn remove(req: &mut Request, depot: &mut Depot, res: &mut Respo
 /// the first event-store error; sessions already deleted stay deleted and the
 /// root is still present, so a retry finishes the job. Shared by the HTTP
 /// handler and any internal caller that must delete exactly as the API does.
-pub(crate) async fn delete_session_tree(app: &crate::api::AppState, root: &str) -> Result<()> {
+pub async fn delete_session_tree(app: &crate::api::AppState, root: &str) -> Result<()> {
     let mut order = collect_descendants(&app.db, root).await?;
     order.reverse();
     order.push(root.to_owned());

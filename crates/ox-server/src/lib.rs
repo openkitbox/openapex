@@ -440,6 +440,19 @@ impl RpcListener {
     }
 }
 
+/// Optional companion listener (such as `ox-alma`) started once `AppState` is
+/// composed and awaited during graceful shutdown.
+pub type CompanionFinish = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Factory that binds and starts a companion listener against a live `AppState`.
+pub type CompanionStarter = Box<
+    dyn FnOnce(
+            AppState,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<CompanionFinish>> + Send>,
+        > + Send,
+>;
+
 /// Open the DB, build the router and serve on `config.listen` and the unix
 /// socket.
 pub async fn run(config: Config) -> Result<()> {
@@ -450,19 +463,40 @@ pub async fn run(config: Config) -> Result<()> {
 /// second server fails before it opens the database; the lock is held until
 /// serving ends. In idle mode only the unix socket is bound.
 pub async fn run_with(config: Config, opts: ServeOptions) -> Result<()> {
+    run_with_companion(config, opts, None).await
+}
+
+/// [`run_with`] plus an optional companion listener that shares the same
+/// composed [`AppState`] and graceful shutdown lifecycle.
+pub async fn run_with_companion(
+    config: Config,
+    opts: ServeOptions,
+    companion: Option<CompanionStarter>,
+) -> Result<()> {
     let _lock = instance::InstanceLock::acquire(&opts.lock_path)?;
     let uds = instance::bind_unix(&opts.socket_path).await?;
     let outcome = async {
         if opts.exit_when_idle {
             let (state, router) = compose(config).await?;
             let rpc = RpcListener::start(&state, &opts.rpc_socket_path).await?;
+            let finish_companion = match companion {
+                Some(start) => Some(start(state.clone()).await?),
+                None => None,
+            };
             let outcome = serve_with(uds, state, router, Some(opts.grace), Signals::Handle).await;
+            if let Some(finish) = finish_companion {
+                finish.await;
+            }
             rpc.finish().await;
             outcome
         } else {
             let tcp = TcpListener::new(config.listen.clone()).try_bind().await?;
             let (state, router) = compose(config).await?;
             let rpc = RpcListener::start(&state, &opts.rpc_socket_path).await?;
+            let finish_companion = match companion {
+                Some(start) => Some(start(state.clone()).await?),
+                None => None,
+            };
             let outcome = serve_with(
                 JoinedAcceptor::new(tcp, uds),
                 state,
@@ -471,6 +505,9 @@ pub async fn run_with(config: Config, opts: ServeOptions) -> Result<()> {
                 Signals::Handle,
             )
             .await;
+            if let Some(finish) = finish_companion {
+                finish.await;
+            }
             rpc.finish().await;
             outcome
         }
@@ -529,10 +566,21 @@ where
 /// ownership loss follows normal graceful shutdown rather than leaving a
 /// detached task behind.
 pub async fn run_service(
+    config: Config,
+    service_config: service::ServiceConfig,
+    registration_path: PathBuf,
+    idle: Option<Duration>,
+) -> Result<()> {
+    run_service_with_companion(config, service_config, registration_path, idle, None).await
+}
+
+/// [`run_service`] plus an optional companion listener sharing [`AppState`].
+pub async fn run_service_with_companion(
     mut config: Config,
     service_config: service::ServiceConfig,
     registration_path: PathBuf,
     idle: Option<Duration>,
+    companion: Option<CompanionStarter>,
 ) -> Result<()> {
     let opts = ServeOptions::default();
     let _lock = instance::InstanceLock::acquire(&opts.lock_path)?;
@@ -569,6 +617,10 @@ pub async fn run_service(
                 }
             };
         let rpc = RpcListener::start(&state, &opts.rpc_socket_path).await?;
+        let finish_companion = match companion {
+            Some(start) => Some(start(state.clone()).await?),
+            None => None,
+        };
         let runtime = Arc::clone(&state.runtime);
         let stop = runtime.stop().clone();
         let runtime_for_watch = Arc::clone(&runtime);
@@ -591,6 +643,9 @@ pub async fn run_service(
         let serve = async { serve_with(acceptor, state, router, plan.idle, Signals::Handle).await };
         let outcome =
             run_after_registration(adoption, serve, || registration_guard.release()).await;
+        if let Some(finish) = finish_companion {
+            finish.await;
+        }
         rpc.finish().await;
         outcome
     }

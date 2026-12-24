@@ -22,7 +22,18 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
 /// Environment variable overrides.
 pub const ENV_DB_PATH: &str = "OX_DB_PATH";
 pub const ENV_LISTEN: &str = "OX_LISTEN";
+pub const ENV_ALMA_LISTEN: &str = "OX_ALMA_LISTEN";
 pub const ENV_SUBAGENT_DEPTH: &str = "OX_SUBAGENT_DEPTH";
+
+/// Optional Alma protocol compatibility listener (`[alma]` section).
+/// Disabled by default (`listen = None`), so existing ox instances are untouched.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AlmaConfig {
+    /// TCP bind address for the Alma-compatible server (e.g. `"127.0.0.1:23001"`).
+    #[serde(default)]
+    pub listen: Option<String>,
+}
 
 fn default_listen() -> String {
     DEFAULT_LISTEN.to_owned()
@@ -775,6 +786,9 @@ pub struct Config {
     /// the session model.
     #[serde(default)]
     pub roles: RolesConfig,
+    /// Optional Alma protocol compatibility server (`[alma]` section).
+    #[serde(default)]
+    pub alma: AlmaConfig,
 }
 
 fn default_event_heartbeat_ms() -> u64 {
@@ -800,6 +814,7 @@ impl Default for Config {
             turn: TurnConfig::default(),
             permissions: PermissionsConfig::default(),
             roles: RolesConfig::default(),
+            alma: AlmaConfig::default(),
         }
     }
 }
@@ -1054,6 +1069,10 @@ impl Config {
         if let Ok(listen) = std::env::var(ENV_LISTEN) {
             config.listen = listen;
         }
+        if let Ok(alma_listen) = std::env::var(ENV_ALMA_LISTEN) {
+            let trimmed = alma_listen.trim();
+            config.alma.listen = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
         if let Ok(raw) = std::env::var(ENV_SUBAGENT_DEPTH) {
             match raw.trim().parse::<usize>() {
                 Ok(depth) => config.subagent.depth = depth,
@@ -1134,6 +1153,10 @@ impl Config {
         if self.magic_context != running.magic_context {
             self.magic_context.clone_from(&running.magic_context);
             rejected.push("magic_context");
+        }
+        if self.alma != running.alma {
+            self.alma.clone_from(&running.alma);
+            rejected.push("alma");
         }
         rejected
     }

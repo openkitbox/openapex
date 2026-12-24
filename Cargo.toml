@@ -2,6 +2,7 @@
 members = [
   "crates/ox-acp",
   "crates/ox-acp-client",
+  "crates/ox-alma",
   "crates/ox-automation",
   "crates/ox-client",
   "crates/ox-codemode",
@@ -39,6 +40,7 @@ jiff = "1.0"
 libc = "0.2"
 ox-acp = { path = "crates/ox-acp" }
 ox-acp-client = { path = "crates/ox-acp-client" }
+ox-alma = { path = "crates/ox-alma" }
 ox-automation = { path = "crates/ox-automation" }
 ox-client = { path = "crates/ox-client" }
 ox-context = { path = "crates/ox-context" }
@@ -98,6 +100,7 @@ libc.workspace = true
 # The façade re-exports every crate so `ox::…` stays one import path for
 # tests and the binary; the binary itself needs only a few of these.
 ox-acp.workspace = true
+ox-alma.workspace = true
 ox-core.workspace = true
 ox-db.workspace = true
 ox-engine.workspace = true

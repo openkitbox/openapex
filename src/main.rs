@@ -51,6 +51,7 @@ struct LogOutputs {
     exit_when_idle: bool,
     service: bool,
     home: Option<PathBuf>,
+    alma_listen: Option<String>,
 }
 
 /// What the command line asks `ox` to run.
@@ -111,6 +112,16 @@ where
                 let path = PathBuf::from(path.as_ref());
                 anyhow::ensure!(path.is_absolute(), "--home requires an absolute path");
                 outputs.home = Some(path);
+            }
+            "--alma-listen" => {
+                let addr = args
+                    .next()
+                    .context("--alma-listen needs a host:port argument")?;
+                anyhow::ensure!(
+                    !addr.as_ref().starts_with('-'),
+                    "--alma-listen needs a host:port argument"
+                );
+                outputs.alma_listen = Some(addr.as_ref().to_owned());
             }
             "--exit-when-idle" => outputs.exit_when_idle = true,
             "--service" => outputs.service = true,
@@ -224,6 +235,20 @@ fn serve_options(outputs: &LogOutputs) -> ox::ServeOptions {
         exit_when_idle: outputs.exit_when_idle,
         ..ox::ServeOptions::default()
     }
+}
+
+fn alma_companion_starter(listen: String) -> ox::CompanionStarter {
+    Box::new(move |app_state| {
+        Box::pin(async move {
+            let settings_path = ox_schema::paths::ox_home().join("alma-settings.json");
+            let listener =
+                ox::alma::AlmaListener::start(&listen, app_state, Some(settings_path)).await?;
+            let finish: ox::CompanionFinish = Box::pin(async move {
+                listener.finish().await;
+            });
+            Ok(finish)
+        })
+    })
 }
 
 fn main() -> Result<()> {
@@ -356,25 +381,37 @@ async fn run_command(command: Command) -> Result<()> {
         Command::Serve(outputs) => {
             init_tracing(&outputs, false)?;
             let mut config = load_config()?;
+            if let Some(addr) = &outputs.alma_listen {
+                config.alma.listen = Some(addr.clone());
+            }
             if outputs.home.is_some() {
                 config.db_path = ox_schema::paths::ox_home().join("ox.db");
                 config.listen = "127.0.0.1:0".to_owned();
             }
+            let companion = config.alma.listen.clone().map(alma_companion_starter);
             if outputs.service {
                 let (service, paths) = load_service()?;
                 let idle = outputs
                     .exit_when_idle
                     .then_some(ox::ServeOptions::default().grace);
-                return ox::run_service(config, service, paths.registration_path, idle).await;
+                return ox::run_service_with_companion(
+                    config,
+                    service,
+                    paths.registration_path,
+                    idle,
+                    companion,
+                )
+                .await;
             }
             tracing::info!(
                 listen = %config.listen,
+                alma_listen = ?config.alma.listen,
                 db = %config.db_path.display(),
                 providers = config.llm.providers.len(),
                 models = config.llm.models.len(),
                 "starting ox"
             );
-            ox::run_with(config, serve_options(&outputs)).await
+            ox::run_with_companion(config, serve_options(&outputs), companion).await
         }
     }
 }

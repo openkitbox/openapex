@@ -3111,6 +3111,7 @@ dependencies = [
  "anyhow",
  "libc",
  "ox-acp",
+ "ox-alma",
  "ox-client",
  "ox-core",
  "ox-db",
@@ -3166,6 +3167,35 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "ox-alma"
+version = "0.1.3"
+dependencies = [
+ "anyhow",
+ "dashmap",
+ "futures-util",
+ "jiff 1.1.1",
+ "libc",
+ "ox-core",
+ "ox-db",
+ "ox-engine",
+ "ox-llm",
+ "ox-mcp",
+ "ox-schema",
+ "ox-server",
+ "ox-tools",
+ "reqwest",
+ "salvo",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "toml",
  "tracing",
 ]
 
@@ -4466,10 +4496,22 @@ version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a964f16a9450514076d33787e505e1f47d7e6ad69ba151cbc6d96052cbcee45"
 dependencies = [
+ "salvo-cors",
  "salvo-otel",
  "salvo-proxy",
  "salvo_core",
  "salvo_extra",
+]
+
+[[package]]
+name = "salvo-cors"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b2cd4fd52723e92e1b397df85db9abec31699dc772ab2db7e4f1e107a3acb62"
+dependencies = [
+ "bytes",
+ "salvo_core",
+ "tracing",
 ]
 
 [[package]]
@@ -4576,12 +4618,15 @@ version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7808a1a670b1dc3b54aa04247b8453e271a036371f0336b46fba657469e0d2dd"
 dependencies = [
+ "base64 0.23.1",
  "futures-util",
+ "hyper",
  "pin-project",
  "salvo_core",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
 ]
 
