@@ -816,10 +816,23 @@ impl Runner {
         Ok(generated)
     }
 
-    /// Cancel the session's in-flight busy period. Returns whether one was
-    /// running (idle interruption is a no-op, matching upstream).
+    /// Cancel the session's in-flight busy period and quietly stop any
+    /// in-flight subagent descendants it delegated.
     #[must_use]
     pub fn interrupt(&self, session_id: &str) -> bool {
+        let self_interrupted = self.interrupt_session(session_id);
+        let children_interrupted = self
+            .inner
+            .live
+            .current()
+            .tools
+            .subagent_handle
+            .as_ref()
+            .is_some_and(|handle| handle.cancel_children_quiet(session_id));
+        self_interrupted || children_interrupted
+    }
+
+    fn interrupt_session(&self, session_id: &str) -> bool {
         let Some(handle) = self
             .inner
             .sessions
@@ -1516,7 +1529,7 @@ impl ox_tools::subagent::SubagentSpawner for WeakRunner {
     }
     fn interrupt(&self, session_id: &str) -> bool {
         self.runner()
-            .is_ok_and(|runner| runner.interrupt(session_id))
+            .is_ok_and(|runner| runner.interrupt_session(session_id))
     }
     /// Reclaim through the live runner. After shutdown there is nothing to
     /// reclaim per round: the shell domain's own shutdown stops every group.
@@ -1595,7 +1608,7 @@ impl ox_tools::subagent::SubagentSpawner for Runner {
     }
 
     fn interrupt(&self, session_id: &str) -> bool {
-        Runner::interrupt(self, session_id)
+        Runner::interrupt_session(self, session_id)
     }
 
     /// Stop the child's background shells, then settle the job rows of the runs

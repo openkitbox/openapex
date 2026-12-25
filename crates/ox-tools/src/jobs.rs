@@ -6,6 +6,7 @@
 //! registry guards never cross an await.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -34,9 +35,7 @@ impl JobStatus {
             _ => return None,
         })
     }
-}
 
-impl JobStatus {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -183,6 +182,8 @@ pub struct Jobs {
 }
 
 pub type JobObserver = Arc<dyn Fn(&JobSnapshot) + Send + Sync + 'static>;
+/// Cancellation callback receiving `quiet` (`true` suppresses parent wakeup notices).
+pub type CancelWithMode = Arc<dyn Fn(bool) -> bool + Send + Sync>;
 
 struct Persistence {
     sender: mpsc::UnboundedSender<PersistCommand>,
@@ -213,7 +214,7 @@ struct State {
     durable: HashMap<String, JobSnapshot>,
     /// Session parent links used by the synchronous job-list snapshot filter.
     session_parents: HashMap<String, String>,
-    cancel: HashMap<String, Arc<dyn Fn() -> bool + Send + Sync>>,
+    cancel: HashMap<String, CancelWithMode>,
 }
 
 struct Entry {
@@ -323,7 +324,7 @@ impl Jobs {
         metadata: Option<Value>,
         directory: Option<String>,
     ) -> JobGeneration {
-        let mut state = self.lock();
+        let state = self.lock();
         if let Some(job) = state.durable.get(id)
             && job.status != JobStatus::Running
             && job.metadata.get("execution_owned") == Some(&Value::Bool(true))
@@ -336,24 +337,9 @@ impl Jobs {
             };
         }
         let generation = state.durable.get(id).map_or(0, |job| job.generation + 1);
-        let snapshot = JobSnapshot {
-            id: id.to_owned(),
-            session_id: session_id.to_owned(),
-            kind: kind.to_owned(),
-            title: title.to_owned(),
-            status: JobStatus::Running,
-            started: chrono_millis(),
-            completed: None,
-            metadata: metadata_with_directory(metadata, directory.as_deref()),
-            directory,
-            generation,
-        };
-        state.durable.insert(id.to_owned(), snapshot.clone());
-        trim_durable_jobs(&mut state.durable);
-        drop(state);
-        self.persist_upsert(&snapshot);
-        self.observe(&snapshot);
-        JobGeneration { generation }
+        let snapshot =
+            running_snapshot(id, session_id, kind, title, metadata, directory, generation);
+        self.insert_running_locked(state, snapshot)
     }
 
     /// Register a running job without replacing a terminal row created by an
@@ -378,31 +364,14 @@ impl Jobs {
         metadata: Option<Value>,
         directory: Option<String>,
     ) -> JobGeneration {
-        let mut state = self.lock();
+        let state = self.lock();
         if let Some(job) = state.durable.get(id) {
             return JobGeneration {
                 generation: job.generation,
             };
         }
-        let generation = 0;
-        let snapshot = JobSnapshot {
-            id: id.to_owned(),
-            session_id: session_id.to_owned(),
-            kind: kind.to_owned(),
-            title: title.to_owned(),
-            status: JobStatus::Running,
-            started: chrono_millis(),
-            completed: None,
-            metadata: metadata_with_directory(metadata, directory.as_deref()),
-            directory,
-            generation,
-        };
-        state.durable.insert(id.to_owned(), snapshot.clone());
-        trim_durable_jobs(&mut state.durable);
-        drop(state);
-        self.persist_upsert(&snapshot);
-        self.observe(&snapshot);
-        JobGeneration { generation }
+        let snapshot = running_snapshot(id, session_id, kind, title, metadata, directory, 0);
+        self.insert_running_locked(state, snapshot)
     }
 
     /// Ensure a completion callback has a durable row before settling it. This
@@ -428,26 +397,16 @@ impl Jobs {
         metadata: Option<Value>,
         directory: Option<String>,
     ) -> JobGeneration {
-        let mut state = self.lock();
-        if let Some(job) = state.durable.get(id) {
-            return JobGeneration {
-                generation: job.generation,
-            };
-        }
-        let generation = 0;
-        let snapshot = JobSnapshot {
-            id: id.to_owned(),
-            session_id: session_id.to_owned(),
-            kind: kind.to_owned(),
-            title: title.to_owned(),
-            status: JobStatus::Running,
-            started: chrono_millis(),
-            completed: None,
-            metadata: metadata_with_directory(metadata, directory.as_deref()),
-            directory,
-            generation,
-        };
-        state.durable.insert(id.to_owned(), snapshot.clone());
+        self.register_running_at(id, session_id, kind, title, metadata, directory)
+    }
+
+    fn insert_running_locked(
+        &self,
+        mut state: std::sync::MutexGuard<'_, State>,
+        snapshot: JobSnapshot,
+    ) -> JobGeneration {
+        let generation = snapshot.generation;
+        state.durable.insert(snapshot.id.clone(), snapshot.clone());
         trim_durable_jobs(&mut state.durable);
         drop(state);
         self.persist_upsert(&snapshot);
@@ -457,6 +416,20 @@ impl Jobs {
 
     /// Settle a row only when its generation is still current.
     pub fn complete(&self, id: &str, generation: i64, status: JobStatus, error: Option<&str>) {
+        self.complete_with_quiet(id, generation, status, error, false);
+    }
+
+    /// Settle a row only when its generation is still current, recording
+    /// `metadata.quiet = true` when settled silently so startup backfill skips
+    /// replaying a notice that was suppressed.
+    pub fn complete_with_quiet(
+        &self,
+        id: &str,
+        generation: i64,
+        status: JobStatus,
+        error: Option<&str>,
+        quiet: bool,
+    ) {
         let mut state = self.lock();
         let Some(job) = state.durable.get_mut(id) else {
             return;
@@ -466,10 +439,13 @@ impl Jobs {
         }
         job.status = status;
         job.completed = Some(chrono_millis());
-        if let Some(error) = error
-            && let Some(object) = job.metadata.as_object_mut()
-        {
-            object.insert("error".to_owned(), Value::String(error.to_owned()));
+        if let Some(object) = job.metadata.as_object_mut() {
+            if let Some(error) = error {
+                object.insert("error".to_owned(), Value::String(error.to_owned()));
+            }
+            if quiet {
+                object.insert("quiet".to_owned(), Value::Bool(true));
+            }
         }
         let snapshot = job.clone();
         state.cancel.remove(id);
@@ -505,19 +481,10 @@ impl Jobs {
         self.persistence_owner.seal_and_join().await
     }
 
-    /// Flush queued durable writes and refresh the process-local mirror from
-    /// the database. API reads use this boundary so an in-memory snapshot can
-    /// never outrun (or contradict) the authoritative job table.
-    pub async fn durable_snapshot(
-        &self,
-        filter: JobFilter<'_>,
-    ) -> anyhow::Result<Vec<JobSnapshot>> {
-        let db = self
-            .durable
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("durable job database is not attached"))?;
+    /// Ensure all queued durable snapshots have been committed to SQLite.
+    ///
+    /// No-op when no database persistence worker is attached.
+    pub async fn flush(&self) -> anyhow::Result<()> {
         let persistence = self
             .persistence
             .lock()
@@ -533,6 +500,23 @@ impl Jobs {
                 .await
                 .map_err(|_| anyhow::anyhow!("job persistence barrier stopped"))??;
         }
+        Ok(())
+    }
+
+    /// Flush queued durable writes and refresh the process-local mirror from
+    /// the database. API reads use this boundary so an in-memory snapshot can
+    /// never outrun (or contradict) the authoritative job table.
+    pub async fn durable_snapshot(
+        &self,
+        filter: JobFilter<'_>,
+    ) -> anyhow::Result<Vec<JobSnapshot>> {
+        let db = self
+            .durable
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("durable job database is not attached"))?;
+        self.flush().await?;
         let loaded = load_rows(&db).await?;
         let mut state = self.lock();
         state
@@ -553,13 +537,28 @@ impl Jobs {
     /// Attach the process-specific cancellation action without exposing its
     /// execution map to HTTP callers.
     pub fn register_cancel(&self, id: &str, cancel: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.register_cancel_with_mode(id, Arc::new(move |_quiet| cancel()));
+    }
+
+    /// Attach a mode-aware cancellation action receiving `quiet`.
+    pub fn register_cancel_with_mode(&self, id: &str, cancel: CancelWithMode) {
         self.lock().cancel.insert(id.to_owned(), cancel);
     }
 
-    /// Request cancellation of a currently running job. The callback is called
-    /// after releasing the registry lock; terminal settlement remains owned by
-    /// the shell/subagent lifecycle.
+    /// Request cancellation of a currently running job (`quiet = false`). The
+    /// callback is called after releasing the registry lock; terminal
+    /// settlement remains owned by the shell/subagent lifecycle.
     pub fn cancel(&self, id: &str) -> bool {
+        self.cancel_with_mode(id, false)
+    }
+
+    /// Request silent cancellation of a currently running job (`quiet = true`).
+    /// The callback is invoked after releasing the registry lock.
+    pub fn cancel_quiet(&self, id: &str) -> bool {
+        self.cancel_with_mode(id, true)
+    }
+
+    fn cancel_with_mode(&self, id: &str, quiet: bool) -> bool {
         let action = {
             let state = self.lock();
             if state
@@ -571,7 +570,20 @@ impl Jobs {
             }
             state.cancel.get(id).cloned()
         };
-        action.is_some_and(|action| action())
+        action.is_some_and(|action| action(quiet))
+    }
+
+    /// Return every known session id recorded in `session_parents` that
+    /// descends from `ancestor`.
+    #[must_use]
+    pub(crate) fn descendant_sessions(&self, ancestor: &str) -> HashSet<String> {
+        let state = self.lock();
+        state
+            .session_parents
+            .keys()
+            .filter(|session_id| is_descendant(&state.session_parents, session_id, ancestor))
+            .cloned()
+            .collect()
     }
 
     /// Return a bounded, process-local snapshot. Durable recovery is loaded by
@@ -763,6 +775,29 @@ impl Jobs {
     }
 }
 
+fn running_snapshot(
+    id: &str,
+    session_id: &str,
+    kind: &str,
+    title: &str,
+    metadata: Option<Value>,
+    directory: Option<String>,
+    generation: i64,
+) -> JobSnapshot {
+    JobSnapshot {
+        id: id.to_owned(),
+        session_id: session_id.to_owned(),
+        kind: kind.to_owned(),
+        title: title.to_owned(),
+        status: JobStatus::Running,
+        started: chrono_millis(),
+        completed: None,
+        metadata: metadata_with_directory(metadata, directory.as_deref()),
+        directory,
+        generation,
+    }
+}
+
 fn chrono_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -771,25 +806,17 @@ fn chrono_millis() -> i64 {
 
 async fn load_rows(db: &Db) -> anyhow::Result<Vec<JobSnapshot>> {
     let conn = db.acquire().await?;
-    let mut loaded = load_running_rows(&conn).await?;
-    loaded.extend(load_terminal_rows(&conn).await?);
-    Ok(loaded)
-}
-
-async fn load_running_rows(conn: &ox_db::turso::Connection) -> anyhow::Result<Vec<JobSnapshot>> {
-    let mut stmt = conn
+    let mut running = conn
         .prepare("SELECT id, session_id, kind, title, status, started, completed, metadata, generation FROM job WHERE status = 'running' ORDER BY started")
         .await?;
-    let mut rows = stmt.query(()).await?;
-    decode_rows(&mut rows).await
-}
-
-async fn load_terminal_rows(conn: &ox_db::turso::Connection) -> anyhow::Result<Vec<JobSnapshot>> {
-    let mut stmt = conn
+    let mut loaded = decode_rows(&mut running.query(()).await?).await?;
+    let mut terminal = conn
         .prepare("SELECT id, session_id, kind, title, status, started, completed, metadata, generation FROM job WHERE status <> 'running' ORDER BY started DESC LIMIT ?1")
         .await?;
-    let mut rows = stmt.query((MAX_RETAINED_TERMINAL_JOBS as i64,)).await?;
-    decode_rows(&mut rows).await
+    loaded.extend(
+        decode_rows(&mut terminal.query((MAX_RETAINED_TERMINAL_JOBS as i64,)).await?).await?,
+    );
+    Ok(loaded)
 }
 
 async fn decode_rows(rows: &mut ox_db::turso::Rows) -> anyhow::Result<Vec<JobSnapshot>> {
@@ -894,16 +921,15 @@ fn trim_session_parents(parents: &mut HashMap<String, String>) {
     }
 }
 fn is_descendant(parents: &HashMap<String, String>, session_id: &str, ancestor: &str) -> bool {
-    let mut current = session_id.to_owned();
-    let mut visited = std::collections::HashSet::new();
-    while let Some(parent) = parents.get(&current) {
-        if !visited.insert(current.clone()) {
-            return false;
-        }
+    let (mut current, mut visited) = (session_id, HashSet::new());
+    while session_id != ancestor
+        && let Some(parent) = parents.get(current)
+        && visited.insert(current)
+    {
         if parent == ancestor {
             return true;
         }
-        current.clone_from(parent);
+        current = parent;
     }
     false
 }
@@ -946,3 +972,6 @@ impl Drop for BlockGuard {
         self.jobs.release(self);
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -23,67 +23,78 @@ pub(crate) async fn recent_turns(
     let mut rows = stmt.query((session_id, limit)).await?;
     let mut messages = Vec::new();
     while let Some(row) = rows.next().await? {
-        let id: String = row.get(0)?;
         let kind: String = row.get(1)?;
-        let data: String = row.get(2)?;
-        let mut value: Value =
-            serde_json::from_str(&data).context("decode session_message.data")?;
-        Message::merge_row_columns(&id, &kind, &mut value);
-        messages.push(decode_row_owned(value)?);
+        messages.push(decode_message_row(&row, &kind)?);
     }
     Ok(messages)
 }
 
-/// The two rows a settled subagent is judged by: its newest idle row and its
-/// newest final-reply assistant row (per [`ox_tools::subagent::is_final_reply`]).
-/// Either may be absent.
+/// The two rows a settled subagent is judged by: its newest `idle` row and the
+/// newest final-reply `assistant` row (per [`ox_tools::subagent::is_final_reply`])
+/// within that round. Either may be absent.
 ///
-/// Rows stream newest first and every other row is dropped as soon as it is
-/// decoded, so the read holds at most two messages however long the child ran.
-/// Loading the whole child transcript here cost a full-transcript read per
-/// finished subagent, and children settling together held several transcripts
-/// at once. The answer equals scanning the full transcript from the end, which
-/// is what the settle path did before.
+/// Streams `assistant`, `idle`, and `user` newest first (`synthetic` rows are
+/// excluded, and `user` rows project `''` instead of `data` to avoid copying
+/// large payloads). Rows newer than the latest `idle` are ignored once `idle`
+/// is found, and scanning stops at the round's `user` or prior `idle` boundary.
 pub(crate) async fn settled_tail(db: &ox_db::Db, session_id: &str) -> Result<Vec<Message>> {
     let conn = db.acquire().await?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, type, data FROM session_message
-             WHERE session_id = ?1 AND type IN ('assistant', 'idle', 'synthetic')
+            "SELECT id, type, CASE WHEN type = 'user' THEN '' ELSE data END
+             FROM session_message
+             WHERE session_id = ?1 AND type IN ('assistant', 'idle', 'user')
              ORDER BY seq DESC",
         )
         .await?;
     let mut rows = stmt.query([session_id]).await?;
     let mut idle: Option<Message> = None;
     let mut reply: Option<Message> = None;
+    let mut unsettled_reply: Option<Message> = None;
+    let mut unsettled_bounded = false;
     while let Some(row) = rows.next().await? {
         let kind: String = row.get(1)?;
-        let wanted = match kind.as_str() {
-            "idle" => idle.is_none(),
-            _ => reply.is_none(),
-        };
-        if !wanted {
+        if idle.is_none() {
+            match kind.as_str() {
+                "idle" => idle = Some(decode_message_row(&row, &kind)?),
+                "user" => unsettled_bounded = true,
+                "assistant" if !unsettled_bounded && unsettled_reply.is_none() => {
+                    let message = decode_message_row(&row, &kind)?;
+                    if ox_tools::subagent::is_final_reply(&message) {
+                        unsettled_reply = Some(message);
+                    }
+                }
+                _ => {}
+            }
             continue;
         }
-        let id: String = row.get(0)?;
-        let data: String = row.get(2)?;
-        let mut value: Value =
-            serde_json::from_str(&data).context("decode session_message.data")?;
-        Message::merge_row_columns(&id, &kind, &mut value);
-        let message = decode_row_owned(value)?;
-        if matches!(message, Message::Idle { .. }) {
-            idle = Some(message);
-        } else if ox_tools::subagent::is_final_reply(&message) {
-            reply = Some(message);
-        }
-        if idle.is_some() && reply.is_some() {
-            break;
+        match kind.as_str() {
+            "idle" | "user" => break,
+            "assistant" => {
+                let message = decode_message_row(&row, &kind)?;
+                if ox_tools::subagent::is_final_reply(&message) {
+                    reply = Some(message);
+                    break;
+                }
+            }
+            _ => {}
         }
     }
-    // At most one of each kind, and both settle-path readers search by kind
-    // (`child_outcome` the idle row, `final_text` the reply), so the order
-    // of the two does not matter to either.
-    Ok(reply.into_iter().chain(idle).collect())
+    let final_reply = if idle.is_some() {
+        reply
+    } else {
+        unsettled_reply
+    };
+    let tail: Vec<Message> = final_reply.into_iter().chain(idle).collect();
+    Ok(tail)
+}
+
+fn decode_message_row(row: &ox_db::turso::Row, kind: &str) -> Result<Message> {
+    let id: String = row.get(0)?;
+    let data: String = row.get(2)?;
+    let mut value: Value = serde_json::from_str(&data).context("decode session_message.data")?;
+    Message::merge_row_columns(&id, kind, &mut value);
+    decode_row_owned(value)
 }
 
 /// Load a session transcript above `floor`: rows with a greater ordinal. The
@@ -355,166 +366,6 @@ pub(crate) fn decode_row_owned(mut value: Value) -> Result<Message> {
     Ok(Message::from_merged_row(value)?)
 }
 
-#[cfg(test)]
-async fn late_assistant() -> Result<ox_db::Db> {
-    use serde_json::json;
-    let db = ox_db::Db::open_in_memory().await?;
-    let conn = db.acquire().await?;
-    conn.execute("INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('s','p','s','/test','1',1,1)", ()).await?;
-    // As after fork/import: StepEnded moved the assistant past the fold,
-    // and the session's request origin was not copied.
-    let checkpoint = json!({
-        "time":{"created":3},"reason":"idle","status":"completed","summary":"folded","recent":"",
-        "providerState":{"ox.fold.covered-through.v1":1,"ox.responses.compacted.v1":true}
-    });
-    let assistant = json!({
-        "time":{"created":2,"completed":4},"agent":"apex","model":{"id":"m","providerID":"p"},
-        "content":[],"tokens":{"input":95000,"output":1,"reasoning":0},
-        "providerState":{(ox_llm::responses::REPLAY_KEY):{
-            "provider":"p","endpoint":"url","protocol_marker":"responses","model":"m",
-            "items":[{"id":"native"}],"input_fingerprint":"hash","input_len":1
-        }}
-    });
-    conn.execute(
-        "INSERT INTO session_message (id,session_id,type,seq,time_created,time_updated,data) VALUES
-        ('u','s','user',1,1,1,'{}'),('c','s','compaction',3,3,3,?1),('a','s','assistant',4,2,4,?2)",
-        (checkpoint.to_string(), assistant.to_string()),
-    )
-    .await?;
-    drop(conn);
-    Ok(db)
-}
-
-#[tokio::test]
-async fn late_assistant_usage_requires_origin_for_a_marked_prefix() -> Result<()> {
-    use crate::mctx::budget::{self, InputOrigin};
-    let db = late_assistant().await?;
-    let checkpoint = Some((1, "c"));
-    assert_eq!(budget::live_report(&db, "s", 0, checkpoint).await?, None);
-    assert_eq!(budget::live_report(&db, "s", 1, None).await?, None);
-    InputOrigin {
-        assistant: "a",
-        floor: 0,
-        checkpoint: Some("c"),
-    }
-    .record(&db, "s")
-    .await?;
-    let report = budget::live_report(&db, "s", 0, checkpoint).await?;
-    assert_eq!(report.map(|report| report.input), Some(95_000));
-    Ok(())
-}
-
-#[tokio::test]
-async fn late_assistant_replay_requires_the_rendered_prefix() -> Result<()> {
-    use super::context::{responses_compacted, responses_replay_state};
-    use crate::mctx::budget::InputOrigin;
-    let db = late_assistant().await?;
-    let mut origin = InputOrigin {
-        assistant: "a",
-        floor: 0,
-        checkpoint: None,
-    };
-    for checkpoint in [None, Some("previous"), Some("c")] {
-        if checkpoint.is_some() {
-            origin.checkpoint = checkpoint;
-            origin.record(&db, "s").await?;
-        }
-        let messages = load_history_after(&db, "s", 0).await?;
-        assert!(
-            responses_compacted(&messages),
-            "keep the chained-mode barrier"
-        );
-        assert_eq!(
-            responses_replay_state(&messages).is_some(),
-            checkpoint == Some("c"),
-            "replay must match the rendered prefix, got origin {checkpoint:?}"
-        );
-    }
-    // The head absorbed the checkpoint. A fresh response on that head
-    // has no visible checkpoint id, but still has a recorded floor.
-    assert!(responses_replay_state(&load_history_after(&db, "s", 1).await?).is_none());
-    origin.floor = 1;
-    origin.checkpoint = None;
-    origin.record(&db, "s").await?;
-    assert!(responses_replay_state(&load_history_after(&db, "s", 1).await?).is_some());
-    Ok(())
-}
-
-#[tokio::test]
-async fn projected_tail_matches_live_preview_and_leaves_archive_physical() -> Result<()> {
-    let db = ox_db::Db::open_in_memory().await?;
-    let conn = db.acquire().await?;
-    conn.execute("INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('s','p','s','/test','1',1,1)", ()).await?;
-    for (seq, marker) in [
-        (1, None),
-        (3, None),
-        (5, None),
-        (6, Some(1)),
-        (7, Some(3)),
-        (9, None),
-    ] {
-        if seq == 6 {
-            // A tag minted before the first fold still addresses its original row.
-            load_overlaid_tail(&db, "s", 0).await?;
-        }
-        let (kind, data) = match marker {
-            Some(covered) => (
-                "compaction",
-                serde_json::json!({"time":{"created":1},"reason":"idle","status":"completed","summary":"folded","recent":"","providerState":{"ox.fold.covered-through.v1":covered}}),
-            ),
-            None if seq == 5 => (
-                "assistant",
-                serde_json::json!({
-                    "time":{"created":1},"agent":"apex","model":{"id":"m","providerID":"p"},
-                    "content":[],"providerState":{(ox_llm::responses::REPLAY_KEY):"stale"}
-                }),
-            ),
-            None => (
-                "user",
-                serde_json::json!({"time":{"created":1},"text":format!("user{seq}")}),
-            ),
-        };
-        conn.execute("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?1,'s',?2,?3,1,1,?4)", (format!("m{seq}"),kind,seq,data.to_string())).await?;
-    }
-    drop(conn);
-    let live = load_overlaid_tail_with_ordinals(&db, "s", 0).await?;
-    assert_eq!(
-        live.iter()
-            .map(|(seq, m)| (*seq, m.id()))
-            .collect::<Vec<_>>(),
-        [(3, "m7"), (5, "m5"), (9, "m9")]
-    );
-    let preview = preview_overlaid_tail(&db, "s", 0, &[]).await?;
-    assert!(
-        preview.iter().eq(live.iter().map(|(_, m)| m)),
-        "live and preview must apply the same tags and order"
-    );
-    assert!(
-        matches!(crate::mctx::tagger::recover(&db, "s", 1).await?,
-        Some(crate::mctx::tagger::Recovered::Found { content, .. }) if content == "user1"),
-        "ctx_expand must still reach the covered raw prompt"
-    );
-    let above = load_history_after(&db, "s", 3).await?;
-    assert_eq!(
-        above.iter().map(Message::id).collect::<Vec<_>>(),
-        ["m5", "m9"]
-    );
-    let raw = rows_after_with_seq(&db, "s", 0).await?;
-    assert_eq!(
-        raw.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-        [1, 3, 5, 6, 7, 9]
-    );
-    assert_eq!(
-        raw[2].1["providerState"][ox_llm::responses::REPLAY_KEY],
-        "stale"
-    );
-    assert!(
-        matches!(&above[0], Message::Assistant(item) if item.provider_state.as_ref().is_none_or(|state| !state.contains_key(ox_llm::responses::REPLAY_KEY))),
-        "native chaining must not cross the checkpoint"
-    );
-    Ok(())
-}
-
 /// Older rows may omit cache counters. Reject positional arrays before
 /// serde can decode them as structs unseen by the named-field usage reader.
 fn normalize_usage(tokens: Option<&mut Value>) -> Result<()> {
@@ -539,3 +390,6 @@ fn normalize_usage(tokens: Option<&mut Value>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

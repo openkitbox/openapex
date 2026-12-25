@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use ox_tools::agent::Mode;
 use serde_json::Value;
 
 use super::shell;
@@ -32,7 +33,7 @@ pub fn extract(tool: &str, input: &Value, directory: &Path, is_mcp: bool) -> Opt
         "read" => Some(path_call("read", input, directory)),
         "glob" | "grep" => Some(field_call("read", input, "pattern", &["*"])),
         "webfetch" => Some(field_call("webfetch", input, "url", &["*"])),
-        "subagent" => Some(field_call("subagent", input, "agent", &["*"])),
+        "subagent" => Some(subagent_call(input)),
         "skill" => Some(skill_call(input)),
         "question" | "todowrite" | "todo" | "capability_search" | "automation" => None,
         _ => Some(fail_closed()),
@@ -80,6 +81,29 @@ fn field_call(action: &'static str, input: &Value, key: &str, save: &[&str]) -> 
             save: save.iter().map(|pattern| (*pattern).to_owned()).collect(),
         },
         _ => fail_closed(),
+    }
+}
+
+fn subagent_call(input: &Value) -> Extraction {
+    if input.get("read_only").is_some() {
+        return fail_closed();
+    }
+    let Some(trimmed) = input
+        .get("agent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|agent| !agent.is_empty())
+    else {
+        return fail_closed();
+    };
+    let resource = match ox_tools::agent::get_ignore_ascii_case(trimmed) {
+        Some(agent) if agent.mode == Mode::Subagent => agent.id.to_owned(),
+        _ => trimmed.to_owned(),
+    };
+    Extraction {
+        action: "subagent",
+        resources: vec![resource],
+        save: vec!["*".to_owned()],
     }
 }
 
@@ -149,3 +173,6 @@ fn resource_of(directory: &Path, path: &str) -> String {
     };
     ox_tools::resource_of(directory, &joined)
 }
+
+#[cfg(test)]
+mod tests;

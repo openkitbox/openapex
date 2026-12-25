@@ -330,6 +330,18 @@ pub fn get(id: &str) -> Option<&'static Agent> {
     AGENTS.iter().find(|agent| agent.id == id)
 }
 
+/// Look up a built-in agent ignoring outer whitespace and ASCII case.
+///
+/// Single producer for user- and model-supplied agent name normalization; the
+/// returned record always carries the canonical lowercase [`Agent::id`].
+#[must_use]
+pub fn get_ignore_ascii_case(id: &str) -> Option<&'static Agent> {
+    let trimmed = id.trim();
+    AGENTS
+        .iter()
+        .find(|agent| agent.id.eq_ignore_ascii_case(trimmed))
+}
+
 /// The static rules for an agent id, or a deny-all rule set for an unknown id.
 /// This is the single source consumed by both `agent.list` and the engine.
 #[must_use]
@@ -360,3 +372,6 @@ pub fn read_only() -> &'static Agent {
 fn builtin(id: &str) -> &'static Agent {
     get(id).expect("the built-in agent table always contains its named ids")
 }
+
+#[cfg(test)]
+mod tests;

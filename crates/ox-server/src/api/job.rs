@@ -66,6 +66,12 @@ pub(crate) async fn cancel(req: &mut Request, depot: &mut Depot, res: &mut Respo
         res.status_code(StatusCode::BAD_REQUEST);
         return;
     };
-    let _ = app.services().tools.jobs.cancel(&id);
+    let quiet = req.query::<bool>("quiet").unwrap_or(false);
+    let jobs = &app.services().tools.jobs;
+    let _ = if quiet {
+        jobs.cancel_quiet(&id)
+    } else {
+        jobs.cancel(&id)
+    };
     res.status_code(StatusCode::NO_CONTENT);
 }
