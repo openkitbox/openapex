@@ -12,7 +12,6 @@ use ox_schema::support::{FinishReason, ModelRef, SessionError, SnapshotId, Token
 use super::super::compaction;
 use super::super::compression::FoldRecovery;
 use super::super::drain::DrainCtx;
-use super::super::output_budget::ToolView;
 use super::super::request_budget::NeedsCompaction;
 use super::super::retry::{self, RetryKind};
 use super::error::{
@@ -73,9 +72,6 @@ pub(crate) struct StepParams<'a> {
     /// The turn's last step: tools stay in the request (cache prefix) but
     /// are disabled, and any call the model still makes is rejected.
     pub final_step: bool,
-    /// Tool-result view for this step's outbound request; the drain switches
-    /// to relief once an overflow has triggered its one fold.
-    pub tool_view: ToolView,
     /// Tree captured before the first attempt's tools ran; published with
     /// `step.started` and the anchor for the end capture's file list.
     /// `None` outside a git worktree or when capture failed (best effort).
@@ -260,7 +256,7 @@ pub(crate) async fn run(
         // snapshot and any in-memory no-output continuation.
         let admitted = match prepared.take() {
             Some(retry) if !retry.refresh_on_retry => {
-                retry.readmit(ctx, params, &mut schedule, &mut prior)
+                retry.readmit(ctx, params, &mut schedule, &mut prior).await
             }
             stale => {
                 if let Some(request) = stale {

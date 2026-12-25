@@ -6,15 +6,19 @@
 //! model can still reach any byte through history / `ctx_search` — the budget
 //! trades nothing but this request's bytes (head + marker + tail).
 //!
-//! Normal requests use [`ToolView::Full`]: the single-output cut is byte-stable
-//! across requests, and a rendered tool result is never rewritten by a later
-//! request. The aggregate total budget below is enabled only in
-//! [`ToolView::Relief`], after an overflow. The full text stays in
+//! Normal requests keep rendered bytes stable across steps for KV prompt-cache
+//! reuse. The aggregate total budget below activates either proactively when
+//! live input reaches [`RELIEF_WATERMARK_PCT`] and a sweep can reclaim at least
+//! [`RELIEF_MIN_RECLAIM_BYTES`], or after a pre-output overflow. Once active,
+//! the persisted projection snapshot replays byte-identically on subsequent
+//! requests until another watermark sweep monotonically folds newly accumulated
+//! outputs or a compaction boundary resets the window. The full text stays in
 //! `session_message`; the summary stage tiers old outputs separately in
 //! `fold_input`.
 //!
 //! The cut itself is [`ox_core::text::bound_head_tail`]; what lives here is the
-//! tool-output rule: the budget numbers and the marker the model reads.
+//! tool-output rule: the budget numbers, the proactive watermark policy, and
+//! the marker the model reads.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -22,11 +26,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::Context as _;
+use ox_context::budget::Budget;
 use ox_core::text;
 use ox_db::Db;
 use ox_llm::chat_completions::wire::{ChatMessage, UserContent};
 use ox_schema::id::now_millis;
+use ox_schema::support::tool_view_relief_key;
 use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+mod tests;
 
 /// Task-1 data: p99 = 21.5 KiB, only 0.49% of prod outputs exceed 32 KiB.
 pub(crate) const TOOL_OUTPUT_CAP_BYTES: usize = 32 * 1024;
@@ -34,6 +43,13 @@ pub(crate) const TOOL_OUTPUT_CAP_BYTES: usize = 32 * 1024;
 /// cannot fill the window with outputs alone. A constant, not a config knob:
 /// the budget is a wire invariant, the same for every session.
 pub(crate) const TOOL_OUTPUT_TOTAL_BUDGET_BYTES: usize = 128 * 1024;
+/// Effective-window usage percentage at which admission checks whether an
+/// aggregate tool-output sweep can reclaim enough space ahead of the 80% fold
+/// threshold. A wire invariant, not a config knob.
+pub(crate) const RELIEF_WATERMARK_PCT: u64 = 60;
+/// Minimum reclaimed bytes required before a proactive sweep mutates the live
+/// request and writes a new snapshot, avoiding cache busts for minor savings.
+pub(crate) const RELIEF_MIN_RECLAIM_BYTES: usize = 32 * 1024;
 const HEAD_BYTES: usize = 16 * 1024;
 
 /// Replacement for an old completed result once the aggregate budget is spent.
@@ -45,18 +61,25 @@ pub(crate) const AGGREGATE_MARKER: &str = concat!(
     "full output stored in session history, ctx_search source=transcript]\"}"
 );
 
-/// Which tool-result view an outbound request renders.
-///
-/// `Full` is the live default and keeps request bytes stable; `Relief` applies
-/// the persisted projection snapshot created once an overflow has happened.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum ToolView {
-    #[default]
-    Full,
-    Relief,
+/// Summary of one committed proactive Relief sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SweepOutcome {
+    pub elided_count: usize,
+    pub reclaimed_bytes: usize,
 }
 
-const RELIEF_KEY_PREFIX: &str = "tool_view_relief:";
+/// Whether live input has reached the proactive Relief watermark for a known
+/// effective window. Fails closed (`false`) when the window is unknown.
+#[must_use]
+pub(crate) fn should_sweep(budget: &Budget, reported: Option<i64>, estimated: u64) -> bool {
+    let Some(window) = budget.window() else {
+        return false;
+    };
+    let threshold = (u64::from(window) * RELIEF_WATERMARK_PCT).div_ceil(100);
+    let observed = reported.unwrap_or_default().max(0);
+    let input = observed.max(i64::try_from(estimated).unwrap_or(i64::MAX)) as u64;
+    input >= threshold
+}
 
 /// Persisted Relief projection. A `None` entry is a frozen "kept verbatim"
 /// decision; `Some(text)` is the exact elided view committed the first time the
@@ -68,6 +91,14 @@ struct ReliefState {
     /// `None` while an activated session has not captured its first request
     /// yet; `Some` is the frozen projection snapshot.
     entries: Option<BTreeMap<String, Option<String>>>,
+}
+
+/// Pure plan returned by [`plan_proactive_sweep`] before persistence and
+/// in-place mutation.
+struct SweepPlan {
+    state: ReliefState,
+    patches: Vec<(usize, String)>,
+    outcome: SweepOutcome,
 }
 
 #[derive(Debug)]
@@ -114,7 +145,7 @@ impl ReliefActive {
         }
     }
 
-    /// Whether this session has ever overflowed into Relief.
+    /// Whether this session has an active persisted Relief view.
     pub(crate) async fn is_active(&self, db: &Db, session_id: &str) -> anyhow::Result<bool> {
         match self.state.load(Ordering::Acquire) {
             RELIEF_ACTIVE => return Ok(true),
@@ -135,16 +166,22 @@ impl ReliefActive {
         Ok(self.state.load(Ordering::Acquire) == RELIEF_ACTIVE)
     }
 
+    /// Record in memory that a durable Relief row has been persisted for this
+    /// session. Callers must persist to `kv` before calling this.
+    pub(crate) fn mark_active(&self) {
+        self.state.store(RELIEF_ACTIVE, Ordering::Release);
+    }
+
     /// Mark a session's Relief view active before its first overflowing retry.
     /// Idempotent: an already active projection is never reset here.
     pub(crate) async fn activate(&self, db: &Db, session_id: &str) -> anyhow::Result<()> {
         Self::write_active(db, session_id).await?;
-        self.state.store(RELIEF_ACTIVE, Ordering::Release);
+        self.mark_active();
         Ok(())
     }
 
     async fn read_active(db: &Db, session_id: &str) -> anyhow::Result<bool> {
-        let key = relief_key(session_id);
+        let key = tool_view_relief_key(session_id);
         let conn = db
             .acquire()
             .await
@@ -165,7 +202,7 @@ impl ReliefActive {
     }
 
     async fn write_active(db: &Db, session_id: &str) -> anyhow::Result<()> {
-        let key = relief_key(session_id);
+        let key = tool_view_relief_key(session_id);
         let value = serde_json::to_string(&ReliefState::default())?;
         let now = now_millis();
         let conn = db
@@ -180,6 +217,30 @@ impl ReliefActive {
         .context("persist relief activation")?;
         Ok(())
     }
+}
+
+/// Attempt one monotonic proactive Relief sweep on `messages`.
+///
+/// Persists the updated snapshot to `kv` and flips `relief` active before
+/// mutating `messages` in place, so a storage failure never leaves in-memory
+/// state ahead of durable state. Returns `Ok(None)` when savings fall below
+/// [`RELIEF_MIN_RECLAIM_BYTES`] or nothing is elided.
+pub(crate) async fn try_proactive_sweep(
+    db: &Db,
+    session_id: &str,
+    relief: &ReliefActive,
+    messages: &mut [ChatMessage],
+) -> anyhow::Result<Option<SweepOutcome>> {
+    let persisted = load_relief(db, session_id).await?;
+    let Some(plan) = plan_proactive_sweep(persisted, messages) else {
+        return Ok(None);
+    };
+    save_relief(db, session_id, &plan.state).await?;
+    relief.mark_active();
+    for (index, text) in plan.patches {
+        set_elided(&mut messages[index], &text);
+    }
+    Ok(Some(plan.outcome))
 }
 
 /// Apply the persisted Relief projection for a live request. A session that
@@ -215,12 +276,8 @@ pub(crate) async fn apply_relief_preview(
     Ok(())
 }
 
-fn relief_key(session_id: &str) -> String {
-    format!("{RELIEF_KEY_PREFIX}{session_id}")
-}
-
 async fn load_relief(db: &Db, session_id: &str) -> anyhow::Result<Option<ReliefState>> {
-    let key = relief_key(session_id);
+    let key = tool_view_relief_key(session_id);
     let conn = db
         .acquire()
         .await
@@ -242,7 +299,7 @@ async fn load_relief(db: &Db, session_id: &str) -> anyhow::Result<Option<ReliefS
 }
 
 async fn save_relief(db: &Db, session_id: &str, state: &ReliefState) -> anyhow::Result<()> {
-    let key = relief_key(session_id);
+    let key = tool_view_relief_key(session_id);
     let encoded = serde_json::to_string(state)?;
     let now = now_millis();
     let conn = db
@@ -257,6 +314,103 @@ async fn save_relief(db: &Db, session_id: &str, state: &ReliefState) -> anyhow::
     .await
     .context("persist relief projection")?;
     Ok(())
+}
+
+/// Pure planning pass for a proactive Relief sweep without cloning messages.
+///
+/// Monotonically preserves all existing `Some(marker)` entries from `persisted`
+/// so previously elided outputs never resurrect, then re-evaluates all
+/// currently verbatim completed tool outputs and background shell notices
+/// backward against [`TOOL_OUTPUT_TOTAL_BUDGET_BYTES`], always keeping the
+/// newest item of each class verbatim. Returns `None` when nothing is elided
+/// or reclaimed bytes fall below [`RELIEF_MIN_RECLAIM_BYTES`].
+fn plan_proactive_sweep(
+    persisted: Option<ReliefState>,
+    messages: &[ChatMessage],
+) -> Option<SweepPlan> {
+    let mut next_entries: BTreeMap<String, Option<String>> = persisted
+        .and_then(|state| state.entries)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, value)| value.is_some())
+        .collect();
+    let candidates = candidates(messages, Some(&next_entries));
+    let mut patches: Vec<(usize, String)> = Vec::new();
+    let mut elided_count = 0_usize;
+    let mut reclaimed_bytes = 0_usize;
+
+    let mut counted = 0_usize;
+    let mut newest = true;
+    for (index, message) in messages.iter().enumerate().rev() {
+        let ChatMessage::Tool { content, .. } = message else {
+            continue;
+        };
+        if !is_tool_result_envelope(content) || content == AGGREGATE_MARKER {
+            continue;
+        }
+        let is_newest = newest;
+        newest = false;
+        counted += content.len();
+        let Some(candidate) = candidate_at(&candidates, index) else {
+            continue;
+        };
+        if is_newest || counted <= TOOL_OUTPUT_TOTAL_BUDGET_BYTES {
+            next_entries.insert(candidate.key.clone(), None);
+            continue;
+        }
+        let elided = AGGREGATE_MARKER.to_owned();
+        reclaimed_bytes += content.len().saturating_sub(elided.len());
+        elided_count += 1;
+        patches.push((index, elided.clone()));
+        next_entries.insert(candidate.key.clone(), Some(elided));
+    }
+
+    let mut counted = 0_usize;
+    let mut newest = true;
+    for (index, message) in messages.iter().enumerate().rev() {
+        let ChatMessage::User {
+            content: UserContent::Text(text),
+        } = message
+        else {
+            continue;
+        };
+        if !text.starts_with("<shell id=") || text.contains(AGGREGATE_MARKER) {
+            continue;
+        }
+        let is_newest = newest;
+        newest = false;
+        counted += text.len();
+        let Some(candidate) = candidate_at(&candidates, index) else {
+            continue;
+        };
+        if is_newest || counted <= TOOL_OUTPUT_TOTAL_BUDGET_BYTES {
+            next_entries.insert(candidate.key.clone(), None);
+            continue;
+        }
+        let header = text
+            .split_once('\n')
+            .map_or(text.as_str(), |(line, _)| line);
+        let elided = format!("{header}\n{AGGREGATE_MARKER}");
+        reclaimed_bytes += text.len().saturating_sub(elided.len());
+        elided_count += 1;
+        patches.push((index, elided.clone()));
+        next_entries.insert(candidate.key.clone(), Some(elided));
+    }
+
+    if elided_count == 0 || reclaimed_bytes < RELIEF_MIN_RECLAIM_BYTES {
+        return None;
+    }
+
+    Some(SweepPlan {
+        state: ReliefState {
+            entries: Some(next_entries),
+        },
+        patches,
+        outcome: SweepOutcome {
+            elided_count,
+            reclaimed_bytes,
+        },
+    })
 }
 
 /// Derive one Relief transition from the persisted state and the request
@@ -274,7 +428,7 @@ fn derive_relief_projection(
 /// Pure projection transition: mutate `messages` to the frozen Relief view and
 /// update `state`. Returns whether the persisted state changed.
 fn project(state: &mut ReliefState, messages: &mut [ChatMessage]) -> bool {
-    let candidates = candidates(messages);
+    let candidates = candidates(messages, None);
     let reset = match state.entries.as_ref() {
         None => true,
         Some(entries) => entries
@@ -394,7 +548,14 @@ fn project_shell_notices(
 
 /// Filter the current request's completed tool outputs and shell notices,
 /// located by call id plus content digest or content digest plus occurrence.
-fn candidates(messages: &[ChatMessage]) -> Vec<Candidate> {
+/// When `preserved` is supplied (during a subsequent proactive sweep whose
+/// earlier elided shell notices already carry [`AGGREGATE_MARKER`]), shell
+/// ordinals skip keys already frozen in `preserved` so identical notices keep
+/// their original raw-history ordinals.
+fn candidates(
+    messages: &[ChatMessage],
+    preserved: Option<&BTreeMap<String, Option<String>>>,
+) -> Vec<Candidate> {
     let mut shell_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut out = Vec::new();
     for (index, message) in messages.iter().enumerate() {
@@ -413,8 +574,13 @@ fn candidates(messages: &[ChatMessage]) -> Vec<Candidate> {
             } if text.starts_with("<shell id=") && !text.contains(AGGREGATE_MARKER) => {
                 let digest = digest_text(text);
                 let ordinal = shell_counts.entry(digest.clone()).or_insert(0);
-                let key = format!("shell:{digest}:{ordinal}");
-                *ordinal += 1;
+                let key = loop {
+                    let candidate_key = format!("shell:{digest}:{ordinal}");
+                    *ordinal += 1;
+                    if preserved.is_none_or(|map| !map.contains_key(&candidate_key)) {
+                        break candidate_key;
+                    }
+                };
                 out.push(Candidate { index, key });
             }
             _ => {}

@@ -19,7 +19,7 @@ use super::super::compression::{self, Pressure};
 use super::super::context_updates;
 use super::super::drain::DrainCtx;
 use super::super::instructions;
-use super::super::output_budget::{ToolView, apply_relief_commit};
+use super::super::output_budget::{apply_relief_commit, should_sweep, try_proactive_sweep};
 use super::super::request_budget::{self, Layers};
 use super::super::wire_prefix::WireLayout;
 use super::attempt::StepParams;
@@ -92,7 +92,7 @@ impl PreparedRequest {
         Ok(())
     }
 
-    pub(super) fn readmit(
+    pub(super) async fn readmit(
         self,
         ctx: &DrainCtx,
         params: &StepParams<'_>,
@@ -100,12 +100,13 @@ impl PreparedRequest {
         prior: &mut Option<RequestBoundary>,
     ) -> Result<Option<Self>> {
         let budget = ctx.budget_for(params.model, self.layers.system_static);
-        self.admit(ctx, params, budget, schedule, prior)
+        self.admit(ctx, params, budget, schedule, prior).await
     }
 
-    /// Initial and retry admissions share the same fold trigger. Backoff can
-    /// change limits, and a continuation can grow an otherwise identical body.
-    fn admit(
+    /// Initial and retry admissions share the same proactive Relief sweep and
+    /// fold trigger. Backoff can change limits, and a continuation can grow an
+    /// otherwise identical body.
+    async fn admit(
         mut self,
         ctx: &DrainCtx,
         params: &StepParams<'_>,
@@ -114,6 +115,32 @@ impl PreparedRequest {
         prior: &mut Option<RequestBoundary>,
     ) -> Result<Option<Self>> {
         self.request.max_tokens = None;
+        let ratio = crate::mctx::calibration::ratio_for(
+            &ctx.calibrations,
+            &ctx.session_id,
+            &params.model.provider_id,
+            &self.request.model,
+        );
+        let prelim = request_budget::measure(&self.request, ratio)?;
+        if should_sweep(&budget, self.origin.reported, prelim.estimated_input)
+            && let Some(outcome) = try_proactive_sweep(
+                &ctx.db,
+                &ctx.session_id,
+                &ctx.relief,
+                &mut self.request.messages,
+            )
+            .await?
+        {
+            self.origin.reported = None;
+            tracing::info!(
+                session = %ctx.session_id,
+                elided = outcome.elided_count,
+                reclaimed_bytes = outcome.reclaimed_bytes,
+                estimated_before = prelim.estimated_input,
+                window = ?budget.window(),
+                "proactive tool-output relief sweep"
+            );
+        }
         let bill = request_budget::apply(
             ctx,
             &mut self.request,
@@ -309,12 +336,12 @@ pub(super) async fn build_request(
         chat_messages.push(ChatMessage::user(text));
     }
 
-    // Relief applies only after an overflow: reuse the persisted projection
-    // snapshot for old completed tool results and background-shell notices
-    // (durable rows stay untouched) so the retry fits while the quiet fold
-    // lands without rewriting bytes already sent. Full mode leaves every byte
-    // as rendered, keeping the live request cache-stable.
-    if params.tool_view == ToolView::Relief {
+    // Once Relief is active (via a proactive watermark sweep or overflow
+    // recovery), replay the persisted projection snapshot for old completed
+    // tool results and background-shell notices (durable rows stay untouched)
+    // so consecutive requests remain cache-stable. Inactive sessions leave
+    // every byte as rendered until a sweep or overflow activates Relief.
+    if ctx.relief.is_active(&ctx.db, &ctx.session_id).await? {
         apply_relief_commit(&ctx.db, &ctx.session_id, &mut chat_messages).await?;
     }
     let messages_before_pairing = chat_messages.len();
@@ -390,7 +417,7 @@ pub(super) async fn build_request(
     if let Some(text) = continuation {
         request.messages.push(ChatMessage::user(text));
     }
-    // Admit once after the last await, before letting background work claim a slot.
+    // Admit once after assembling the final request body, before letting background work claim a slot.
     let budget = ctx.budget_for(params.model, system_static.len());
     let prepared = PreparedRequest {
         request,
@@ -405,7 +432,8 @@ pub(super) async fn build_request(
             reported,
         },
     }
-    .admit(ctx, params, budget, schedule, retry)?;
+    .admit(ctx, params, budget, schedule, retry)
+    .await?;
     if *schedule && retry.is_none() && budget.window().is_none() && ctx.config.magic_context.enabled
     {
         super::super::historian_trigger::mctx_historian(

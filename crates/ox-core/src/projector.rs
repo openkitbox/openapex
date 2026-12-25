@@ -116,6 +116,11 @@ pub async fn project(
                 .await?;
             }
             tx.execute(
+                "DELETE FROM kv WHERE key = ?1",
+                [ox_schema::support::tool_view_relief_key(session_id)],
+            )
+            .await?;
+            tx.execute(
                 "DELETE FROM session_v2 WHERE id = ?1",
                 [session_id.as_str()],
             )

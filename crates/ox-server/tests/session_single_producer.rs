@@ -841,6 +841,19 @@ async fn import_rollback_and_delete_session_tree_clean_session_events_and_runner
     assert!(count_events(&fixture.state.db, &parent.session_id).await > 0);
     assert!(count_events(&fixture.state.db, &child.session_id).await > 0);
 
+    {
+        let conn = fixture.state.db.acquire().await.expect("db conn");
+        for id in [&parent.session_id, &child.session_id] {
+            let key = ox_schema::support::tool_view_relief_key(id);
+            conn.execute(
+                "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, 1, 1)",
+                (key.as_str(), r#"{"version":1,"entries":{}}"#),
+            )
+            .await
+            .expect("insert tool_view_relief kv row");
+        }
+    }
+
     delete_session_tree(&fixture.state, &parent.session_id)
         .await
         .expect("delete session tree");
@@ -857,6 +870,18 @@ async fn import_rollback_and_delete_session_tree_clean_session_events_and_runner
                 .expect("query session")
                 .is_none(),
             "session {id} must be deleted"
+        );
+        let relief_key = ox_schema::support::tool_view_relief_key(id);
+        let mut kv_stmt = conn
+            .prepare("SELECT key FROM kv WHERE key = ?1")
+            .await
+            .expect("prepare tool_view_relief kv check");
+        assert!(
+            ox_db::optional(&mut kv_stmt, [relief_key.as_str()])
+                .await
+                .expect("query tool_view_relief kv")
+                .is_none(),
+            "tool_view_relief kv row for {id} must be deleted"
         );
         assert_eq!(
             count_events(&fixture.state.db, id).await,

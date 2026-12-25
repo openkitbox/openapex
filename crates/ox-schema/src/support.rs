@@ -48,6 +48,13 @@ pub fn session_taint_key(session_id: &str) -> String {
     format!("mctx_tainted:{session_id}")
 }
 
+/// The `kv` key for a session's persisted tool-output Relief projection.
+/// The engine owns its payload; session deletion clears the stored row.
+#[must_use]
+pub fn tool_view_relief_key(session_id: &str) -> String {
+    format!("tool_view_relief:{session_id}")
+}
+
 /// Upstream `Snapshot.ID` (branded string). Plain string on the wire.
 pub type SnapshotId = String;
 

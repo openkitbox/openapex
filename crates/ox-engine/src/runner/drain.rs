@@ -21,8 +21,9 @@
 //!   steps until a step finishes without tool calls (`needsContinuation`).
 //!   Between steps, steer items that arrived mid-turn are delivered (a
 //!   compaction control at the steer head owns that boundary and runs
-//!   first). High water pauses an admitted request for a fold; only a real
-//!   pre-output overflow enables the relief tool-output view. Both share a
+//!   first). High water pauses an admitted request for a fold; proactive
+//!   watermark sweeps or a pre-output overflow enable the relief tool-output
+//!   view. Both share a
 //!   budget. Waiting for an in-flight fold leaves one chance for a quiet fold
 //!   if the rebuilt request still won't fit. Two provider rejections end the
 //!   step. Manual `/compact` still runs its visible compaction.
@@ -54,7 +55,6 @@ use super::compaction;
 use super::empty_input::{EmptyInputGuard, EmptyInputVerdict};
 use super::loop_guard::{LoopGuard, Verdict};
 use super::output_budget::ReliefActive;
-use super::output_budget::ToolView;
 use super::resolve_selection;
 use super::step::usage::CacheLedger;
 use super::unknown_error;
@@ -601,11 +601,6 @@ async fn run_turn(
         return super::acp::run_turn(&local, token, agent.id, &model, &provider, &target_model)
             .await;
     }
-    let mut tool_view = if local.relief.is_active(&local.db, &local.session_id).await? {
-        ToolView::Relief
-    } else {
-        ToolView::Full
-    };
     let mut progress = StepProgress::default();
     let mut guard = LoopGuard::new();
     let mut wrap_up = false;
@@ -623,7 +618,6 @@ async fn run_turn(
             agent: agent.id,
             model: &model,
             final_step,
-            tool_view,
             snapshot_start: None,
         };
         match super::step::run(ctx, token, &mut params, &mut progress.folds).await? {
@@ -737,9 +731,8 @@ async fn run_turn(
                     }
                     return Ok(TurnOutcome::Failed(error));
                 }
-                if tool_view == ToolView::Full {
+                if !ctx.relief.is_active(&ctx.db, &ctx.session_id).await? {
                     ctx.relief.activate(&ctx.db, &ctx.session_id).await?;
-                    tool_view = ToolView::Relief;
                 }
                 // Only pre-output overflows reach here. Re-enter step::run
                 // with fresh history, never the settled tool/steer boundary.
