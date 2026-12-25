@@ -4,12 +4,14 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use regex::Regex;
 
-use crate::mctx::memory::CATEGORIES;
-
-use super::turns::EligibleTurn;
+use crate::mctx::memory::{self, CATEGORIES};
 
 use super::manifest::attr_of;
+use super::schedule::DreamState;
+use super::scheduler::Dreamer;
+use super::task::{FailureClass, TaskFailure, TaskOutcome};
 use super::text::head_chars;
+use super::turns::{EligibleTurn, TurnPurpose, recent_user_turns};
 
 /// The retrospective task's prefixed completion prompt. One element, or an
 /// empty one: the whole task is "at most one durable lesson", so an answer that
@@ -345,4 +347,108 @@ fn memory_open_regex() -> Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?is)<memory\b").expect("retrospective memory open regex"))
         .clone()
+}
+
+impl Dreamer {
+    /// `retrospective`: the user's own turns since the last successful sweep,
+    /// distilled into at most one durable memory.
+    ///
+    /// Two cheap gates run before the completion is paid for: no eligible user
+    /// turns at all, and a window too small to be worth a completion — fewer
+    /// than two non-empty turns or under 200 characters of user text. Both are
+    /// skips: nothing was spent, and the watermark stays where it was, so the
+    /// old turns are re-read with the next tick's new turns.
+    ///
+    /// The write goes through [`memory::publish_lesson_with_embedding`], with
+    /// any embedding precomputed outside the write transaction.
+    pub(super) async fn run_retrospective(&self, project: &str, state: &DreamState) -> TaskOutcome {
+        let turns = match recent_user_turns(
+            &self.db,
+            project,
+            state.last_run_at.unwrap_or(0),
+            TurnPurpose::Retrospective,
+        )
+        .await
+        {
+            Ok(turns) => turns,
+            Err(error) => {
+                return TaskOutcome::Failed(TaskFailure::host("read recent user turns", &error));
+            }
+        };
+        if !worth_retrospective_completion(&turns) {
+            return TaskOutcome::skipped(
+                "fewer than two substantial user turns in the unswept window".to_owned(),
+            );
+        }
+        let (prompt, source_sessions) = render_retrospective_prompt(project, &turns);
+        let text = match self.complete(RETROSPECTIVE_SYSTEM_PROMPT, &prompt).await {
+            Ok(text) => text,
+            Err(failure) => return TaskOutcome::Failed(failure),
+        };
+        let lesson = match parse_retrospective(&text) {
+            Ok(Some(lesson)) => lesson,
+            Ok(None) => {
+                return TaskOutcome::completed("nothing durable".to_owned());
+            }
+            Err(message) => {
+                return TaskOutcome::Failed(TaskFailure {
+                    class: FailureClass::ParseFailed,
+                    message,
+                });
+            }
+        };
+        let source_turns: Vec<&str> = turns.iter().map(|turn| turn.text.as_str()).collect();
+        if let Err(reason) = validate_retrospective_lesson(&lesson.content, &source_turns) {
+            tracing::info!(
+                target: "mctx::dreamer",
+                project = %project,
+                "retrospective rejected: {reason:?}"
+            );
+            return TaskOutcome::completed(format!("rejected: {reason:?}"));
+        }
+        // Precompute the redacted lesson's embedding strictly outside the
+        // publish write transaction; failures fall back to text-only dedup.
+        let svc = self.live.current();
+        let precomputed = match svc.embedder.as_deref() {
+            Some(embedder) => {
+                let redacted = crate::mctx::redact::redact_secrets(&lesson.content);
+                match embedder.embed_documents(&[redacted.as_ref()]).await {
+                    Ok(mut vectors) => vectors.pop().map(|vector| (embedder.identity(), vector)),
+                    Err(error) => {
+                        tracing::warn!(
+                            project = %project,
+                            error = %error,
+                            "retrospective embedding failed; falling back to text-only dedup"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let emb_ref = precomputed
+            .as_ref()
+            .map(|(identity, vector)| (*identity, vector.as_slice()));
+        match memory::publish_lesson_with_embedding(
+            &self.db,
+            project,
+            &lesson.content,
+            lesson.category,
+            &source_sessions,
+            emb_ref,
+        )
+        .await
+        {
+            Ok(memory::LessonPublication::Recorded(id)) => {
+                TaskOutcome::completed(format!("recorded memory #{id}"))
+            }
+            Ok(memory::LessonPublication::AlreadyRecorded) => {
+                TaskOutcome::completed("already recorded".to_owned())
+            }
+            Ok(memory::LessonPublication::Ineligible) => {
+                TaskOutcome::skipped("source session no longer eligible")
+            }
+            Err(error) => TaskOutcome::Failed(TaskFailure::host("publish lesson", &error)),
+        }
+    }
 }

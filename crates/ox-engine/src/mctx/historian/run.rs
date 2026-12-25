@@ -75,6 +75,9 @@ pub struct RunCtx<'a, 'historian> {
     /// A run whose primary model fails before producing output retries once
     /// through it ([`ModelChain`]); `None` leaves no transport fallback.
     pub(crate) session_model: Option<&'a ox_schema::support::ModelRef>,
+    /// Shared embeddings client for best-effort semantic dedup and vector
+    /// persistence during promotion (always invoked before opening `WriteTx`).
+    pub embedder: Option<&'a crate::mctx::embed::Embedder>,
 }
 
 /// The models a hidden completion may try, in order: the caller's resolved
@@ -650,7 +653,7 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
                     user_facts: &user_facts,
                 };
                 let compartment_ids = match publish_compartments(
-                    ctx.db,
+                    ctx,
                     plan,
                     &run_id,
                     &prior,
@@ -791,7 +794,7 @@ async fn run_checkpoint(
         user_facts: &user_facts,
     };
     let compartment_ids = publish_compartments(
-        ctx.db,
+        ctx,
         plan,
         run_id,
         prior,
@@ -905,10 +908,74 @@ impl Promotable<'_> {
     }
 }
 
+/// Precomputed embedding vectors for one historian publish pass's promotable
+/// project facts and user observations.
+struct PromotionEmbeddings<'a> {
+    identity: &'a str,
+    facts: Vec<Option<Vec<f32>>>,
+    user_facts: Vec<Option<Vec<f32>>>,
+}
+
+/// Best-effort batch embedding of promotable facts before the publish
+/// transaction opens. Redacts secrets prior to leaving the process and never
+/// fails a historian fold when the embedding endpoint is unavailable.
+async fn precompute_promotion_embeddings<'a>(
+    embedder: Option<&'a crate::mctx::embed::Embedder>,
+    promotable: Promotable<'_>,
+) -> Option<PromotionEmbeddings<'a>> {
+    let embedder = embedder?;
+    let total = promotable.facts.len() + promotable.user_facts.len();
+    if total == 0 {
+        return None;
+    }
+    let redacted: Vec<std::borrow::Cow<'_, str>> = promotable
+        .facts
+        .iter()
+        .chain(promotable.user_facts.iter())
+        .map(|fact| crate::mctx::redact::redact_secrets(&fact.content))
+        .collect();
+    let mut non_empty_indices: Vec<usize> = Vec::with_capacity(total);
+    let mut texts: Vec<&str> = Vec::with_capacity(total);
+    for (idx, text) in redacted.iter().enumerate() {
+        if !text.trim().is_empty() {
+            non_empty_indices.push(idx);
+            texts.push(text.as_ref());
+        }
+    }
+    if texts.is_empty() {
+        return None;
+    }
+    let vectors = match embedder.embed_documents(&texts).await {
+        Ok(vectors) => vectors,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "historian promotion embedding failed; falling back to exact text dedup"
+            );
+            return None;
+        }
+    };
+    let mut facts = vec![None; promotable.facts.len()];
+    let mut user_facts = vec![None; promotable.user_facts.len()];
+    let split = promotable.facts.len();
+    for (idx, vector) in non_empty_indices.into_iter().zip(vectors) {
+        if idx < split {
+            facts[idx] = Some(vector);
+        } else {
+            user_facts[idx - split] = Some(vector);
+        }
+    }
+    Some(PromotionEmbeddings {
+        identity: embedder.identity(),
+        facts,
+        user_facts,
+    })
+}
+
 /// Consumes the compartments' strings (`&mut` is ownership transfer here):
 /// validation already produced them and the publish plan is not read again.
 async fn publish_compartments(
-    db: &ox_db::Db,
+    ctx: &RunCtx<'_, '_>,
     plan: &RunPlan<'_>,
     run_id: &str,
     prior: &[historian_validate::MessageRange],
@@ -916,6 +983,8 @@ async fn publish_compartments(
     promotable: Promotable<'_>,
     side_channels: &SideChannels,
 ) -> Result<Vec<String>> {
+    let db = ctx.db;
+    let embedder = ctx.embedder;
     let session_id = plan.session_id;
     let mut pending: Vec<(String, Tiers, f64)> = Vec::with_capacity(compartments.len());
     for compartment in compartments {
@@ -970,6 +1039,11 @@ async fn publish_compartments(
         );
     }
     let promote = wanted && withheld.is_none();
+    let promo_embeddings = if promote {
+        precompute_promotion_embeddings(embedder, promotable).await
+    } else {
+        None
+    };
     let tx = db.begin().await?;
     verify_claim_and_coverage(&tx, session_id, run_id, prior).await?;
     if let Some(checkpoint) = &plan.checkpoint {
@@ -1002,7 +1076,7 @@ async fn publish_compartments(
             )
         })?;
     if promote {
-        promote_side_channels(&tx, plan, promotable, now).await?;
+        promote_side_channels(&tx, plan, promotable, promo_embeddings.as_ref(), now).await?;
     }
     let facts =
         serde_json::to_string(&side_channels.facts).context("serialize run facts side channel")?;
@@ -1087,17 +1161,26 @@ async fn promote_side_channels(
     tx: &ox_db::WriteTx<'_>,
     plan: &RunPlan<'_>,
     promotable: Promotable<'_>,
+    embeddings: Option<&PromotionEmbeddings<'_>>,
     now: i64,
 ) -> Result<()> {
     let tiers = [
-        (plan.project, promotable.facts),
-        (crate::mctx::memory::USER_SCOPE, promotable.user_facts),
+        (
+            plan.project,
+            promotable.facts,
+            embeddings.map(|emb| (emb.identity, emb.facts.as_slice())),
+        ),
+        (
+            crate::mctx::memory::USER_SCOPE,
+            promotable.user_facts,
+            embeddings.map(|emb| (emb.identity, emb.user_facts.as_slice())),
+        ),
     ];
-    for (owner, facts) in tiers {
+    for (owner, facts, tier_embeddings) in tiers {
         if facts.is_empty() {
             continue;
         }
-        let summary = promotion::apply(tx, owner, facts, now).await?;
+        let summary = promotion::apply(tx, owner, facts, tier_embeddings, now).await?;
         tracing::info!(
             session = %plan.session_id,
             owner,

@@ -14,8 +14,8 @@ use ox_schema::wire::ToolDef;
 use ox_tools::{object_param, ok_text};
 
 use super::memories::{
-    archive_memories, get_memories, merge_memories, record_use, store_embedding, update_memory,
-    write_memory,
+    WriteMemoryOutcome, archive_memories, get_memories, merge_memories, record_use,
+    store_embedding, update_memory, write_memory_deduped,
 };
 use super::tool_args::{internal_error, optional_text, parse_int_ids, required_text};
 use super::{
@@ -153,13 +153,45 @@ async fn run_memory(
                 Err(message) => return ok_text(message),
             };
             let content = redact::redact_secrets(&content);
-            match write_memory(db, &project, &content, &category).await {
-                Ok(id) => {
-                    embed_inline(db, embedder, &id, &content).await;
-                    ok_text(format!(
-                        "Wrote memory #{id}{}.",
-                        redaction_note(matches!(content, Cow::Owned(_)))
-                    ))
+            let redacted = matches!(content, Cow::Owned(_));
+            // Compute the candidate vector BEFORE opening any write transaction
+            // so network I/O never holds the DB write gate.
+            let vector = match embedder {
+                Some(embedder) => match embedder.embed_documents(&[content.as_ref()]).await {
+                    Ok(mut vectors) => vectors.pop(),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "embed memory failed before write dedup; falling back to exact dedup"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            let emb_ref = embedder
+                .zip(vector.as_deref())
+                .map(|(embedder, vector)| (embedder.identity(), vector));
+            match write_memory_deduped(db, &project, &content, &category, emb_ref, now_millis())
+                .await
+            {
+                Ok(WriteMemoryOutcome::ExactDuplicate { id }) => ok_text(format!(
+                    "Memory already recorded as #{id}{}.",
+                    redaction_note(redacted)
+                )),
+                Ok(WriteMemoryOutcome::NearDuplicate { id, similarity }) => ok_text(format!(
+                    "Near-duplicate of existing memory #{id} (similarity {similarity:.2}); kept #{id}. Use action=\"update\" or \"merge\" to refine it."
+                )),
+                Ok(WriteMemoryOutcome::InsertedWithHint {
+                    id,
+                    similar_id,
+                    similarity,
+                }) => ok_text(format!(
+                    "Wrote memory #{id}{} (similar to #{similar_id}, similarity {similarity:.2}; consider merging if redundant).",
+                    redaction_note(redacted)
+                )),
+                Ok(WriteMemoryOutcome::Inserted { id }) => {
+                    ok_text(format!("Wrote memory #{id}{}.", redaction_note(redacted)))
                 }
                 Err(error) => internal_error("memory write", &error),
             }

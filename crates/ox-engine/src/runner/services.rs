@@ -34,6 +34,7 @@ pub struct ServiceSet {
     pub mcp: Arc<Hub>,
     pub acp: Arc<ox_acp_client::AcpHub>,
     pub tools: Arc<ToolRegistry>,
+    pub embedder: Option<Arc<crate::mctx::embed::Embedder>>,
 }
 
 /// One immutable generation of config-derived services.
@@ -46,6 +47,8 @@ pub struct Services {
     pub acp: Arc<ox_acp_client::AcpHub>,
     /// The registry every agent toolset is derived from.
     pub tools: Arc<ToolRegistry>,
+    /// Shared embeddings client for memory search, dedup, and consolidation.
+    pub embedder: Option<Arc<crate::mctx::embed::Embedder>>,
     /// One toolset per built-in agent, in agent-table order. Derived once here
     /// so [`Services::tools_for`] is a lookup, never a rebuild.
     agent_tools: Vec<(&'static Agent, Arc<ToolRegistry>)>,
@@ -64,6 +67,7 @@ impl Services {
             mcp: set.mcp,
             acp: set.acp,
             tools: set.tools,
+            embedder: set.embedder,
             agent_tools,
         })
     }

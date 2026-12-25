@@ -58,3 +58,34 @@ async fn queued_skip_clears_failure_without_advancing_last_success() -> Result<(
     assert_eq!(state.consecutive_failures, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn settle_success_replaces_and_preserves_batch_fingerprints() -> Result<()> {
+    let db = Db::open_in_memory().await?;
+    let task = DreamTask::Curate;
+
+    let mut first = BTreeMap::new();
+    first.insert("cluster:1".to_owned(), "aaaa000000000001".to_owned());
+    first.insert(
+        "unembedded:ARCHITECTURE:3".to_owned(),
+        "bbbb000000000002".to_owned(),
+    );
+    settle_success(&db, "p", task, 100, Some(2), Some(&first)).await?;
+
+    let state = load_state(&db, "p", task).await?;
+    assert_eq!(state.fingerprints, first);
+
+    // Passing `None` keeps existing fingerprints intact.
+    settle_success(&db, "p", task, 200, None, None).await?;
+    let preserved = load_state(&db, "p", task).await?;
+    assert_eq!(preserved.fingerprints, first);
+
+    // Passing a new map garbage-collects stale keys.
+    let mut second = BTreeMap::new();
+    second.insert("cluster:9".to_owned(), "cccc000000000009".to_owned());
+    settle_success(&db, "p", task, 300, Some(3), Some(&second)).await?;
+    let replaced = load_state(&db, "p", task).await?;
+    assert_eq!(replaced.fingerprints, second);
+    assert!(!replaced.fingerprints.contains_key("cluster:1"));
+    Ok(())
+}

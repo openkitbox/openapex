@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::mctx::memory::CATEGORIES;
+pub(super) use crate::mctx::memory::directive_shaped_project_rule;
 
 #[cfg(test)]
 mod tests;
@@ -53,36 +53,6 @@ pub(super) fn keep_batch_id(
     }
     known.push(id.to_owned());
     true
-}
-
-/// The `verify`/`curate` safety predicate, ported from
-/// `dreamer/memory-claim-safety.ts` (all five patterns, one combined regex):
-/// only explicit workflow language inside `PROJECT_RULES` counts as a
-/// directive. Declarative implementation claims such as "binds use spread
-/// args" deliberately stay outside the gate and remain verifiable.
-pub(super) fn directive_shaped_project_rule(category: &str, content: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    if category != CATEGORIES[0] {
-        return false;
-    }
-    let text = content.trim();
-    if text.is_empty() {
-        return false;
-    }
-    // A clone drops its lazy-DFA cache with this call (see
-    // `historian_validate.rs`'s regex section).
-    let re = RE.get_or_init(|| {
-        // POLICY_SENTENCE_START alternation 3 (`do not`) and WORKFLOW_IMPERATIVE
-        // are both case-sensitive in the reference; the rest are insensitive.
-        // ox compiles one case-insensitive regex and spells the two remaining
-        // branches in lower case, which is a strict superset of the gate.
-        Regex::new(
-            r"(?i)(?:^|[.!?]\s+|\n\s*)(?:[-*]\s+|\d+[.)]\s+)?(?:you\s+|we\s+)?(?:must(?:\s+not)?|never|always|do\s+not|don't|shall\s+not)\b|\b(?:you|we|agents?|masons?|workers?|operators?|users?|maintainers?)\s+(?:must(?:\s+not)?|should(?:\s+not)?|need\s+to|shall(?:\s+not)?|cannot|can't|may\s+not)\b|\bwhen\s+(?:you(?:'re|\s+are)?|we(?:'re|\s+are)?|told|asked|requested|working|debugging|reviewing|checking|verifying|investigating|using|running|editing|changing)\b|(?:^|[.!?]\s+|\n\s*)(?:[-*]\s+|\d+[.)]\s+)?(?:please\s+)?(?:run|use|check|ask|avoid|prefer|ensure|keep|follow|brief|report|inspect|search|open|read|review|validate|confirm|delegate|stop|start|remember)\b|\b(?:the\s+)?(?:user|operator|maintainer|owner)\s+(?:decides|chooses|approves|has\s+(?:the\s+)?final\s+say)\b",
-        )
-        .expect("directive-shaped project rule regex")
-    })
-    .clone();
-    re.is_match(text)
 }
 
 // ---------------------------------------------------------------------------

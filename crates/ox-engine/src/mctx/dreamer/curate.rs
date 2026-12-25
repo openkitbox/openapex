@@ -1,119 +1,69 @@
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 
-use crate::mctx::memory;
+use crate::mctx::embed::Embedder;
+use crate::mctx::memory::{self, CurateRow};
 use ox_db::Db;
 
+use super::cluster;
 use super::manifest::{
     self, ApplyReport, Archive, attr_of, complete_manifest_body, directive_shaped_project_rule,
     keep_batch_id, merge_regex,
 };
-use super::schedule::Fingerprint;
+use super::schedule::DreamState;
+use super::scheduler::Dreamer;
+use super::task::{FailureClass, TaskFailure, TaskOutcome};
 
-/// The curate task's prefixed completion prompt, adapting
-/// `dreamer/task-prompts.ts::CURATE_SYSTEM_PROMPT` to a manifest instead of
-/// `ctx_memory` tool calls.
-pub(super) const CURATE_SYSTEM_PROMPT: &str = "You are a memory-pool curator for the magic-context system. You keep a project's cross-session memory store lean and well-formed.
+#[cfg(test)]
+mod tests;
+
+const MAX_MERGED_CONTENT_CHARS: usize = 20_000;
+
+/// The curate task's prefixed completion prompt, upgraded for bounded
+/// similarity clusters, cross-category consolidation within an owner, lossless
+/// multi-fact synthesis, and safe `PROJECT_RULES` directive consolidation.
+pub(super) const CURATE_SYSTEM_PROMPT: &str = "You are a memory-pool curator for the magic-context system. You keep a project's cross-session memory store lean, non-redundant, and well-formed.
 
 ## Rules
-1. **Assume the pool is accurate.** A separate verify task checks memories against code. You handle QUALITY only — duplicates, wording, low-value entries — never correctness, and you do NOT read the codebase.
-2. **Never mint new facts.** Merging and tightening only, never adding knowledge.
+1. **Assume the pool is accurate.** A separate verify task checks memories against code. You handle QUALITY only — duplicates, overlap, wording, and synthesis — never correctness, and you do NOT read the codebase.
+2. **Never mint new facts.** Merge, tighten, and synthesize only what is already present; never add outside knowledge.
 3. **Present-tense operational language.** \"X uses Y\", not \"X was changed to use Y\".
-4. **One fact per memory.**
-5. **Be conservative with archives.** Archive a memory only when another memory in the SAME category already preserves its information. A bare \"redundant\" verdict loses knowledge and is refused.
-6. Every id in one merge must be in the category shown; cross-category merges are refused.
+4. **One cohesive subject per memory.** When 3 or more memories state related non-overlapping facts about the same subject, synthesize them into ONE compact, standalone, present-tense memory via `<merge ids=\"1,2,3\" category=\"...\">...</merge>` with zero information loss.
+5. **Be conservative with archives.** Emit `<archive>` only when another memory in this batch already preserves all of its information, and always give a nonblank `reason`. Never archive a `PROJECT_RULES` directive.
+6. **Cross-category merges are allowed within the owner's allowed categories** listed in the user prompt. Choose the best-fitting allowed `category` for the consolidated memory.
+7. **Directive safety (`PROJECT_RULES`).** If any memory in a `<merge>` is a `PROJECT_RULES` directive, the target `category` MUST be `PROJECT_RULES` and the merged text MUST remain a clear directive that preserves every rule constraint without dropping detail.
 
 Output ONE XML manifest at the very end and NOTHING else — no narration, no per-memory commentary, no reasoning:
 <curate>
-<merge ids=\"1,2\" category=\"ARCHITECTURE\">consolidated canonical text</merge>
-<archive id=\"3\" reason=\"fully restated by #1\"/>
+<merge ids=\"1,2,3\" category=\"ARCHITECTURE\">consolidated canonical text</merge>
+<archive id=\"4\" reason=\"fully restated by #1\"/>
 </curate>
 
 Rules:
-- Each id you mention must appear exactly once, and must come from the list below.
-- <merge> needs at least two ids and the consolidated text; <archive> needs a reason.
-- A run that changes nothing is a valid answer: emit an empty <curate></curate>.";
+- Each id you mention must appear at most once, and must come from the batch below.
+- `<merge>` needs at least two ids and the consolidated text; `<archive>` needs a nonblank `reason`.
+- A run that changes nothing is a valid answer: emit an empty `<curate></curate>`.";
 
-// ---------------------------------------------------------------------------
-// curate
-// ---------------------------------------------------------------------------
-
-/// The category one curate run covers, with the memories in it — borrowed
-/// from the owner's loaded pool, never copied.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CurateScope<'a> {
-    pub(super) category: &'static str,
-    pub(super) memories: Vec<&'a memory::StoredMemory>,
-}
-
-/// Pick the category for this run: scan the owner's `categories` from the
-/// persisted cursor, wrapping, and take the first one holding at least two
-/// memories. Returns `None` when no category has a pair to work with — the
-/// cheap gate that keeps an idle owner free of model calls.
-pub(super) fn curate_scope<'a>(
-    cursor: u32,
-    categories: &[&'static str],
-    memories: &'a [memory::StoredMemory],
-) -> Option<CurateScope<'a>> {
-    let len = categories.len() as u32;
-    if len == 0 {
-        return None;
-    }
-    let start = cursor % len;
-    for offset in 0..len {
-        let category = categories[((start + offset) % len) as usize];
-        let scoped: Vec<&memory::StoredMemory> = memories
-            .iter()
-            .filter(|memory| memory.category == category)
-            .collect();
-        if scoped.len() >= 2 {
-            return Some(CurateScope {
-                category,
-                memories: scoped,
-            });
-        }
-    }
-    None
-}
-
-impl CurateScope<'_> {
-    /// The scope's input fingerprint: the ids and write watermarks of the
-    /// memories it would send, so an unchanged category skips its completion
-    /// (the dreamer's dirty check). Content is not hashed — every content
-    /// write moves `updated_at` — and the hash is FNV-1a so the stored value
-    /// means the same thing across processes and toolchains.
-    pub(super) fn fingerprint(&self) -> Fingerprint {
-        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-        const PRIME: u64 = 0x0000_0100_0000_01b3;
-        let mut hash = OFFSET;
-        let mut absorb = |bytes: &[u8]| {
-            for byte in bytes {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(PRIME);
-            }
-        };
-        for memory in &self.memories {
-            absorb(memory.id.as_bytes());
-            absorb(&memory.updated_at.to_le_bytes());
-        }
-        Fingerprint {
-            key: self.category,
-            value: format!("{hash:016x}"),
-        }
-    }
-}
-
-/// The `curate` user prompt: the scoped category's snapshot. The model mutates
-/// nothing directly; it answers with a manifest the host applies.
+/// Render the `curate` user prompt for one bounded batch. Each row displays its
+/// handle and category (`#id [CATEGORY]: content`) so cross-category merges
+/// have full context.
+#[must_use]
 pub(super) fn render_curate_prompt(
-    project: &str,
-    category: &str,
-    memories: &[&memory::StoredMemory],
+    owner: &str,
+    allowed_categories: &[&str],
+    batch: &[&CurateRow],
 ) -> String {
-    let mut parts = vec![format!(
-        "## Project: {project}\n\nThis run covers the `{category}` category only. The other categories run in later windows.\n\nThe memories below are assumed ACCURATE (a separate verify task keeps them true). Remove duplicates, tighten wording, consolidate redundancy, and archive only what another memory in this category already restates. The memories:\n"
-    )];
-    for memory in memories {
-        parts.push(format!("#{}: {}", memory.id, memory.content));
+    let categories = allowed_categories.join(", ");
+    let mut parts = Vec::with_capacity(batch.len() + 1);
+    parts.push(format!(
+        "## Owner: {owner}\n\nAllowed categories: `{categories}`.\n\nThe memories below are assumed ACCURATE (a separate verify task keeps them true). Merge duplicates, synthesize closely related facts about the same subject into compact standalone memories without losing detail, and archive only what another memory in this batch already restates. The batch:\n"
+    ));
+    for memory in batch {
+        parts.push(format!(
+            "#{} [{}]: {}",
+            memory.id, memory.category, memory.content
+        ));
     }
     parts.join("\n")
 }
@@ -121,23 +71,41 @@ pub(super) fn render_curate_prompt(
 /// The parsed `<curate>` manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct CurateManifest {
-    merges: Vec<CurateMerge>,
-    archives: Vec<Archive>,
+    pub(super) merges: Vec<CurateMerge>,
+    pub(super) archives: Vec<Archive>,
 }
 
-/// One `<merge>`: the ids to collapse, the consolidated text, and the category
-/// the model claims they share.
+/// One `<merge>`: the ids to collapse, the optional target category, and the
+/// consolidated text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CurateMerge {
-    ids: Vec<String>,
-    category: Option<String>,
-    content: String,
+pub(super) struct CurateMerge {
+    pub(super) ids: Vec<String>,
+    pub(super) category: Option<String>,
+    pub(super) content: String,
 }
 
-/// Parse a `<curate>` manifest with the same fail-closed rules as `verify`.
+/// A `<merge>` that passed all safety and owner-scope invariants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ValidatedMerge {
+    pub(super) ids: Vec<String>,
+    pub(super) category: Option<String>,
+    pub(super) content: String,
+}
+
+/// Pure validation output shared by [`apply_curate_manifest`] and read-only
+/// `preview`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ValidatedCurate {
+    pub(super) merges: Vec<ValidatedMerge>,
+    pub(super) archives: Vec<Archive>,
+    pub(super) refused: usize,
+}
+
+/// Parse a `<curate>` manifest against `batch` with fail-closed root, duplicate
+/// id, and nonblank archive-reason checks.
 pub(super) fn parse_curate_manifest(
     text: &str,
-    scope: &[&memory::StoredMemory],
+    batch: &[&CurateRow],
 ) -> Result<CurateManifest, String> {
     let body = complete_manifest_body(text, "curate")?;
     let mut manifest = CurateManifest {
@@ -153,8 +121,6 @@ pub(super) fn parse_curate_manifest(
             if id.is_empty() {
                 continue;
             }
-            // A duplicated id inside one merge is the reference's
-            // `ctx_memory` dedupe: nothing may be merged into itself.
             if ids.contains(&id) {
                 return Err(format!("curate manifest <merge> lists id {id} twice"));
             }
@@ -170,11 +136,9 @@ pub(super) fn parse_curate_manifest(
         });
     }
 
-    let scope_ids: Vec<&str> = scope.iter().map(|memory| memory.id.as_str()).collect();
-    // A merge is all-or-nothing: one id outside the scope drops the whole
-    // merge (the reference refuses the whole mutation, and applying half a
-    // merge would archive nothing while rewriting the survivor from a group
-    // that never existed). Archives are independent single-id verdicts.
+    let batch_ids: Vec<&str> = batch.iter().map(|memory| memory.id.as_str()).collect();
+    // A merge is all-or-nothing: one id outside the batch drops the whole
+    // merge rather than rewriting a survivor from an unintended group.
     let mut known: Vec<String> = Vec::new();
     let mut unknown = 0usize;
     let mut merges: Vec<CurateMerge> = Vec::new();
@@ -182,7 +146,7 @@ pub(super) fn parse_curate_manifest(
         let outside = merge
             .ids
             .iter()
-            .filter(|id| !scope_ids.contains(&id.as_str()))
+            .filter(|id| !batch_ids.contains(&id.as_str()))
             .count();
         if outside > 0 {
             unknown += outside;
@@ -197,11 +161,12 @@ pub(super) fn parse_curate_manifest(
         merges.push(merge);
     }
     manifest.merges = merges;
+
     let mut error = None;
     manifest.archives.retain(|archive| {
         keep_batch_id(
             &archive.id,
-            &scope_ids,
+            &batch_ids,
             &mut known,
             &mut unknown,
             &mut error,
@@ -213,111 +178,378 @@ pub(super) fn parse_curate_manifest(
     if unknown > 0 {
         tracing::warn!(
             unknown,
-            "curate manifest named memories outside the scoped category; dropped"
+            "curate manifest named memories outside the batch; dropped"
         );
     }
     Ok(manifest)
 }
 
-/// Apply a parsed `<curate>` manifest. Only one thing can be "wrong" enough to
-/// refuse here: a merge or archive whose ids (or whose declared category) fall
-/// outside the run's category. The reference refuses that in
-/// `getCurateCategoryScopeRefusal` before any write; ox refuses it here, per
-/// verdict, so one bad entry cannot discard the good ones.
-pub(super) async fn apply_curate_manifest(
-    db: &Db,
-    project: &str,
-    scope: &CurateScope<'_>,
+/// Pure verdict validator — single producer for both [`apply_curate_manifest`]
+/// and read-only `preview`.
+///
+/// Enforces owner category scope, content bounds, strict refusal of directive
+/// `<archive>`, and the three safety invariants for merging any
+/// [`directive_shaped_project_rule`]:
+/// 1. effective target category must be `PROJECT_RULES`;
+/// 2. merged text must itself pass `directive_shaped_project_rule`;
+/// 3. merged text must preserve at least 40% of the longest directive member's
+///    character length.
+#[must_use]
+pub(super) fn validate_curate_manifest(
+    owner: &str,
+    batch: &[&CurateRow],
     manifest: &CurateManifest,
-) -> Result<ApplyReport> {
-    let mut report = ApplyReport::default();
+) -> ValidatedCurate {
+    let allowed = memory::categories_of(owner);
+    let mut out = ValidatedCurate::default();
+
     for merge in &manifest.merges {
-        if merge
-            .category
-            .as_deref()
-            .is_some_and(|c| c != scope.category)
+        if let Some(cat) = merge.category.as_deref()
+            && !allowed.contains(&cat)
         {
             tracing::warn!(
-                scope = scope.category,
-                requested = merge.category.as_deref().unwrap_or(""),
-                "curate cross-category merge refusal"
+                owner,
+                requested = cat,
+                "curate merge target category outside owner scope; refused"
             );
-            report.refused += 1;
+            out.refused += 1;
             continue;
         }
-        let in_scope = merge
+
+        let members: Vec<&CurateRow> = merge
             .ids
             .iter()
-            .all(|id| scope.memories.iter().any(|memory| &memory.id == id));
-        if !in_scope {
-            tracing::warn!(
-                scope = scope.category,
-                "curate merge outside the scoped category refusal"
-            );
-            report.refused += 1;
+            .filter_map(|id| batch.iter().copied().find(|row| row.id == *id))
+            .collect();
+        if members.len() < 2 || members.len() != merge.ids.len() {
+            tracing::warn!(owner, "curate merge referenced ids outside batch; refused");
+            out.refused += 1;
             continue;
         }
+
         let content = merge.content.trim();
-        if content.is_empty() || content.chars().count() > 20_000 {
-            tracing::warn!("curate merge with an unsafe content length refusal");
-            report.refused += 1;
-            continue;
-        }
-        // A merge rewrites the survivor's text, so it carries the same risk as
-        // an update: consolidating a directive-shaped rule into prose would
-        // launder a directive into a description.
-        if merge.ids.iter().any(|id| {
-            scope.memories.iter().any(|memory| {
-                &memory.id == id && directive_shaped_project_rule(&memory.category, &memory.content)
-            })
-        }) {
+        let content_chars = content.chars().count();
+        if content.is_empty() || content_chars > MAX_MERGED_CONTENT_CHARS {
             tracing::warn!(
-                scope = scope.category,
-                reason = "directive-shaped-project-rule",
-                "curate safety refusal"
+                owner,
+                content_chars,
+                "curate merge unsafe content length; refused"
             );
-            report.refused += 1;
+            out.refused += 1;
             continue;
         }
-        if memory::merge_memories(db, project, &merge.ids, content, None)
-            .await?
-            .is_some()
-        {
-            report.merged += 1;
-        }
+
+        let member_refs: Vec<(&str, &str, &str)> = members
+            .iter()
+            .copied()
+            .map(|m| (m.id.as_str(), m.category.as_str(), m.content.as_str()))
+            .collect();
+        let target_category = match memory::check_directive_merge_safety(
+            merge.category.as_deref(),
+            &member_refs,
+            content,
+        ) {
+            Ok(category) => category.map(str::to_owned),
+            Err(reason) => {
+                tracing::warn!(owner, reason, "curate safety refusal");
+                out.refused += 1;
+                continue;
+            }
+        };
+
+        out.merges.push(ValidatedMerge {
+            ids: merge.ids.clone(),
+            category: target_category,
+            content: content.to_owned(),
+        });
     }
+
     for archive in &manifest.archives {
-        let Some(memory) = scope.memories.iter().find(|memory| memory.id == archive.id) else {
-            // An archive outside the scope is the same refusal as a merge
-            // outside it; the id was already dropped by the parser when it was
-            // unknown, so reaching here means the caller passed a wider scope.
+        let Some(row) = batch.iter().copied().find(|row| row.id == archive.id) else {
             tracing::warn!(
-                scope = scope.category,
-                "curate archive outside the scoped category refusal"
+                owner,
+                memory_id = %archive.id,
+                "curate archive outside batch; refused"
             );
-            report.refused += 1;
+            out.refused += 1;
             continue;
         };
-        if directive_shaped_project_rule(&memory.category, &memory.content) {
+        if archive.reason.trim().is_empty() {
             tracing::warn!(
+                owner,
+                memory_id = %archive.id,
+                "curate archive missing reason; refused"
+            );
+            out.refused += 1;
+            continue;
+        }
+        if directive_shaped_project_rule(&row.category, &row.content) {
+            tracing::warn!(
+                owner,
                 memory_id = %archive.id,
                 reason = "directive-shaped-project-rule",
                 "curate safety refusal"
             );
-            report.refused += 1;
+            out.refused += 1;
             continue;
         }
-        if !memory::archive_memories(
+        out.archives.push(archive.clone());
+    }
+
+    out
+}
+
+/// Validate and apply a parsed `<curate>` manifest against `db`, re-checking
+/// each row's snapshot `updated_at` and live directive invariants atomically
+/// inside each write transaction.
+pub(super) async fn apply_curate_manifest(
+    db: &Db,
+    owner: &str,
+    batch: &[&CurateRow],
+    manifest: &CurateManifest,
+) -> Result<ApplyReport> {
+    let validated = validate_curate_manifest(owner, batch, manifest);
+    let mut report = ApplyReport {
+        refused: validated.refused,
+        ..ApplyReport::default()
+    };
+
+    for merge in &validated.merges {
+        let member_versions: Vec<(&str, i64)> = merge
+            .ids
+            .iter()
+            .filter_map(|id| {
+                batch
+                    .iter()
+                    .copied()
+                    .find(|row| row.id == *id)
+                    .map(|row| (row.id.as_str(), row.updated_at))
+            })
+            .collect();
+        match memory::merge_memories_checked(
             db,
-            project,
-            std::slice::from_ref(&archive.id),
-            Some(&archive.reason),
+            owner,
+            &member_versions,
+            &merge.content,
+            merge.category.as_deref(),
+            true,
         )
         .await?
-        .is_empty()
         {
-            report.archived += 1;
+            memory::MergeAttempt::Merged(_) => report.merged += 1,
+            memory::MergeAttempt::Refused => report.refused += 1,
+            memory::MergeAttempt::Skipped => {}
         }
     }
+
+    for archive in &validated.archives {
+        let Some(row) = batch.iter().copied().find(|row| row.id == archive.id) else {
+            report.refused += 1;
+            continue;
+        };
+        match memory::archive_memory_if_unchanged(
+            db,
+            owner,
+            &archive.id,
+            row.updated_at,
+            &archive.reason,
+            true,
+        )
+        .await?
+        {
+            memory::ArchiveAttempt::Archived => report.archived += 1,
+            memory::ArchiveAttempt::Refused => report.refused += 1,
+            memory::ArchiveAttempt::Skipped => {}
+        }
+    }
+
     Ok(report)
+}
+
+/// Extract `"unembedded:<category>:"` from an unembedded fallback batch key so
+/// rotation preserves fingerprints of other unembedded categories while stale
+/// `cluster:*` keys are garbage-collected.
+fn unembedded_category_prefix(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix("unembedded:")?;
+    let colon = rest.find(':')?;
+    Some(&key[..("unembedded:".len() + colon + 1)])
+}
+
+impl Dreamer {
+    /// `curate`: three-layer consolidation funnel planned by the single
+    /// producer [`cluster::plan_consolidation`]:
+    /// 1. Layer 1a zero-LLM exact normalized dedup (`exact_dup`);
+    /// 2. Layer 2 zero-LLM high-similarity dedup (`similarity_merge`, exempting
+    ///    directive-shaped `PROJECT_RULES` and oversized clusters);
+    /// 3. Layer 3 bounded (`<= 20` rows, `<= 4` batches/tick) LLM consolidation
+    ///    with per-batch dirty fingerprinting.
+    pub(super) async fn run_curate(
+        &self,
+        project: &str,
+        state: &DreamState,
+        started_at: i64,
+    ) -> TaskOutcome {
+        let svc = self.live.current();
+        let embed_identity = svc.embedder.as_deref().map(Embedder::identity);
+        let rows = match memory::active_memories_for_curate(&self.db, project, embed_identity).await
+        {
+            Ok(rows) => rows,
+            Err(error) => return TaskOutcome::Failed(TaskFailure::host("read memories", &error)),
+        };
+        let allowed = memory::categories_of(project);
+        let plan = cluster::plan_consolidation(
+            &rows,
+            allowed,
+            state.rotation_cursor,
+            Some(&state.fingerprints),
+        );
+
+        let mut report = ApplyReport::default();
+        let mut auto_applied = 0usize;
+
+        for merge in plan
+            .exact_merges
+            .iter()
+            .chain(plan.similarity_merges.iter())
+        {
+            let survivor = &rows[merge.survivor_idx];
+            let losers: Vec<(String, i64)> = merge
+                .loser_indices
+                .iter()
+                .map(|&idx| (rows[idx].id.clone(), rows[idx].updated_at))
+                .collect();
+            match memory::archive_duplicates(
+                &self.db,
+                project,
+                &survivor.id,
+                survivor.updated_at,
+                &losers,
+                merge.reason,
+                started_at,
+            )
+            .await
+            {
+                Ok(archived) if archived > 0 => {
+                    report.merged += 1;
+                    report.archived += archived;
+                    auto_applied += archived;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let failure = TaskFailure::host("archive duplicate memories", &error);
+                    if auto_applied == 0 {
+                        return TaskOutcome::Failed(failure);
+                    }
+                    tracing::warn!(
+                        project = %project,
+                        error = %failure.message,
+                        "dreamer curate hit error after earlier auto-merges; settling partial progress"
+                    );
+                    return TaskOutcome::Completed {
+                        detail: report.describe(),
+                        cursor: None,
+                        fingerprints: None,
+                        merged: report.merged,
+                        archived: report.archived,
+                    };
+                }
+            }
+        }
+
+        // Seed `next_fingerprints` with:
+        // 1. Every previously settled entry whose key is still active in
+        //    `plan.active_keys` (preserving settled clusters across multi-tick
+        //    traversal and surviving mid-pass failures, while GC-ing dissolved
+        //    cluster keys); and
+        // 2. Unvisited `unembedded:*` category keys from `state.fingerprints`
+        //    so other categories in rotation retain their settled fingerprints.
+        let visited_unembedded_prefixes: Vec<&str> = plan
+            .active_keys
+            .iter()
+            .filter_map(|key| unembedded_category_prefix(key))
+            .collect();
+        let mut next_fingerprints: BTreeMap<String, String> = state
+            .fingerprints
+            .iter()
+            .filter(|(key, _)| {
+                plan.active_keys.contains(key.as_str())
+                    || unembedded_category_prefix(key)
+                        .is_some_and(|prefix| !visited_unembedded_prefixes.contains(&prefix))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        let mut llm_batches_run = 0usize;
+        let mut llm_failed = false;
+
+        for batch in &plan.llm_batches {
+            let fp_val = cluster::batch_fingerprint_value(&rows, &batch.indices);
+            let batch_rows: Vec<&CurateRow> = batch.indices.iter().map(|&idx| &rows[idx]).collect();
+            let prompt = render_curate_prompt(project, allowed, &batch_rows);
+            let outcome = match self.complete(CURATE_SYSTEM_PROMPT, &prompt).await {
+                Ok(text) => match parse_curate_manifest(&text, &batch_rows) {
+                    Ok(manifest) => {
+                        apply_curate_manifest(&self.db, project, &batch_rows, &manifest)
+                            .await
+                            .map_err(|error| TaskFailure::host("apply curate manifest", &error))
+                    }
+                    Err(message) => Err(TaskFailure {
+                        class: FailureClass::ParseFailed,
+                        message,
+                    }),
+                },
+                Err(failure) => Err(failure),
+            };
+            match outcome {
+                Ok(batch_report) => {
+                    report.merged += batch_report.merged;
+                    report.archived += batch_report.archived;
+                    report.refused += batch_report.refused;
+                    llm_batches_run += 1;
+                    // Record the input fingerprint: if this batch mutated rows,
+                    // their `updated_at` moved so the next pass re-checks once
+                    // and then settles.
+                    next_fingerprints.insert(batch.key.clone(), fp_val);
+                }
+                Err(failure) => {
+                    next_fingerprints.remove(&batch.key);
+                    if auto_applied == 0 && llm_batches_run == 0 {
+                        return TaskOutcome::Failed(failure);
+                    }
+                    tracing::warn!(
+                        project = %project,
+                        batch = %batch.key,
+                        class = failure.class.as_str(),
+                        error = %failure.message,
+                        "dreamer curate batch failed after prior progress; deferring remainder"
+                    );
+                    llm_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if auto_applied == 0 && llm_batches_run == 0 {
+            let detail = if plan.skipped_unchanged_batches > 0 {
+                format!(
+                    "all {} planned batches unchanged since last curate run",
+                    plan.skipped_unchanged_batches
+                )
+            } else {
+                "no duplicate, similar, or unembedded batch eligible for curation".to_owned()
+            };
+            return TaskOutcome::Skipped {
+                detail,
+                cursor: plan.next_cursor,
+            };
+        }
+
+        TaskOutcome::Completed {
+            detail: report.describe(),
+            cursor: if llm_failed { None } else { plan.next_cursor },
+            fingerprints: Some(next_fingerprints),
+            merged: report.merged,
+            archived: report.archived,
+        }
+    }
 }

@@ -653,6 +653,36 @@ CREATE TABLE IF NOT EXISTS acp_session (
 CREATE INDEX IF NOT EXISTS acp_session_provider_idx ON acp_session (provider);
 "#;
 
+/// V29: archive retention lifecycle for `mc_memory` and dreamer run history.
+///
+/// `archived_at` records when a memory became archived (kept distinct from
+/// `updated_at` so a post-archive bump does not reset retention). Historical
+/// archived rows are backfilled from `updated_at` and have their `embedding`
+/// BLOBs cleared immediately, because archived rows are never searched
+/// semantically. `mc_dream_run` stores recent dreamer tick and manual runs for
+/// observability and the HTTP control plane.
+const MIGRATION_V29: &str = r#"
+ALTER TABLE mc_memory ADD COLUMN archived_at integer;
+UPDATE mc_memory
+   SET archived_at = COALESCE(archived_at, updated_at),
+       embedding = NULL,
+       embedding_model = NULL
+ WHERE status = 'archived';
+CREATE TABLE IF NOT EXISTS mc_dream_run (
+  id text PRIMARY KEY,
+  trigger text NOT NULL,
+  started_at integer NOT NULL,
+  ended_at integer,
+  status text NOT NULL,
+  entries_json text NOT NULL DEFAULT '[]',
+  merged integer NOT NULL DEFAULT 0,
+  archived integer NOT NULL DEFAULT 0,
+  purged integer NOT NULL DEFAULT 0,
+  error text
+);
+CREATE INDEX IF NOT EXISTS mc_dream_run_started_idx ON mc_dream_run (started_at DESC);
+"#;
+
 /// Versioned migrations, applied in order. `PRAGMA user_version` tracks how
 /// far the database has been migrated; each migration runs in a transaction
 /// that bumps `user_version` to its own version number.
@@ -685,6 +715,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (26, MIGRATION_V26),
     (27, MIGRATION_V27),
     (28, MIGRATION_V28),
+    (29, MIGRATION_V29),
 ];
 
 /// Async handle to the database.

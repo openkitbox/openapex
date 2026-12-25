@@ -37,28 +37,28 @@ async fn archived_reason(db: &Db) -> Result<String> {
 #[tokio::test]
 async fn curate_rejects_the_whole_manifest_before_a_merge() -> Result<()> {
     let db = fixture().await?;
-    let rows = memory::active_memories_with_watermark(&db, PROJECT).await?;
-    let scope =
-        curate::curate_scope(0, memory::categories_of(PROJECT), &rows).expect("one category");
+    let rows = memory::active_memories_for_curate(&db, PROJECT, None).await?;
+    let batch: Vec<&memory::CurateRow> = rows.iter().collect();
+    assert_eq!(batch.len(), 3);
     for attrs in INVALID_REASONS {
         let text = format!(
             r#"<curate><merge ids="1,2">combined</merge><archive id="3" {attrs}/></curate>"#
         );
         assert!(
-            curate::parse_curate_manifest(&text, &scope.memories).is_err(),
+            curate::parse_curate_manifest(&text, &batch).is_err(),
             "{text}"
         );
     }
     assert_eq!(
-        memory::active_memories_with_watermark(&db, PROJECT).await?,
+        memory::active_memories_for_curate(&db, PROJECT, None).await?,
         rows
     );
     let manifest = curate::parse_curate_manifest(
         r#"<curate><archive id="3" reason="  fully restated by #1  "/></curate>"#,
-        &scope.memories,
+        &batch,
     )
     .expect("a reason is present");
-    let report = curate::apply_curate_manifest(&db, PROJECT, &scope, &manifest).await?;
+    let report = curate::apply_curate_manifest(&db, PROJECT, &batch, &manifest).await?;
     assert_eq!(report.archived, 1);
     assert_eq!(archived_reason(&db).await?, "fully restated by #1");
     Ok(())

@@ -112,6 +112,7 @@ pub struct RunnerParts {
     pub mcp: Arc<ox_mcp::Hub>,
     pub acp: Arc<ox_acp_client::AcpHub>,
     pub acp_permissions: Arc<AcpPermissionBridge>,
+    pub embedder: Option<Arc<crate::mctx::embed::Embedder>>,
     pub home: PathBuf,
 }
 
@@ -521,6 +522,7 @@ impl Runner {
             mcp,
             acp,
             acp_permissions,
+            embedder: None,
             home,
         })
     }
@@ -541,6 +543,7 @@ impl Runner {
             mcp,
             acp,
             acp_permissions,
+            embedder,
             home,
         } = parts;
         let live = Arc::new(Live::new(ServiceSet {
@@ -550,6 +553,7 @@ impl Runner {
             mcp,
             acp,
             tools,
+            embedder,
         }));
         let stop = CancellationToken::new();
         let permissions = Arc::new(crate::permission::PermissionService::new(

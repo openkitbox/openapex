@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use ox_core::event_bus::EventBus;
 use ox_db::Db;
-use ox_engine::mctx::embed::Embedder;
+use ox_engine::mctx::dreamer::Dreamer;
 use ox_engine::permission::PermissionService;
 use ox_engine::runner::{Live, Runner, Services};
 use ox_schema::id::now_millis;
@@ -42,6 +42,7 @@ mod mcp;
 #[path = "mcp_events.rs"]
 pub(crate) mod mcp_events;
 mod media;
+mod memory;
 pub(crate) mod permission;
 pub(crate) mod responses;
 pub mod session;
@@ -70,9 +71,9 @@ pub struct AppState {
     pub config_path: PathBuf,
     /// Client leases; the server may exit only while none is held.
     pub lifecycle: Arc<crate::lifecycle::Lifecycle>,
-    /// Embedding client shared by the memory tools and the coverage sweep; read
-    /// only by the server's composer.
-    pub(crate) embedder: Option<Arc<Embedder>>,
+    /// Single-producer memory consolidation owner shared by the background
+    /// tick loop and `/api/memory/dream/*` HTTP control plane.
+    pub dreamer: Arc<Dreamer>,
     /// Composition-scoped shutdown owner. HTTP handlers use it to reject new
     /// ingress, while the serve loop is its sole close/wait supervisor.
     pub runtime: Arc<crate::runtime::Runtime>,
@@ -953,6 +954,13 @@ pub fn build_router(state: AppState) -> Router {
                 )
                 .push(Router::with_path("experimental/session/{sessionID}/log").get(event::log))
                 .push(Router::with_path("session/{sessionID}/synthetic").post(session::synthetic))
+                .push(
+                    Router::with_path("memory/dream")
+                        .push(Router::with_path("status").get(memory::dream_status))
+                        .push(Router::with_path("runs").get(memory::dream_runs))
+                        .push(Router::with_path("run").post(memory::dream_run))
+                        .push(Router::with_path("preview").post(memory::dream_preview)),
+                )
                 .push(
                     Router::with_path("session")
                         .get(session::list)

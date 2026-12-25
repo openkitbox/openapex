@@ -105,11 +105,24 @@ pub(crate) struct MemoryDetail {
 /// Write a new memory; returns its `#N` handle body. The row's owner follows
 /// the category ([`owner_for`]): a [`USER_PROFILE`] memory written from any
 /// project lands in the user namespace.
+#[cfg(test)]
 pub(crate) async fn write_memory(
     db: &Db,
     project: &str,
     content: &str,
     category: &str,
+) -> Result<String> {
+    write_memory_with_embedding(db, project, content, category, None).await
+}
+
+/// Write a new memory, optionally persisting a precomputed `(identity, vector)`
+/// embedding in the same transaction. Single producer for `write_memory`.
+pub async fn write_memory_with_embedding(
+    db: &Db,
+    project: &str,
+    content: &str,
+    category: &str,
+    embedding: Option<(&str, &[f32])>,
 ) -> Result<String> {
     let context = format!("write memory for project {project}");
     let content = redact::redact_secrets(content);
@@ -118,9 +131,89 @@ pub(crate) async fn write_memory(
     let owner = owner_for(project, category);
     let result: Result<String> = async {
         let tx = db.begin().await?;
-        let id = insert_memory(&tx, owner, content, category, now).await?;
+        let id = insert_memory(&tx, owner, content, category, now, embedding).await?;
         tx.commit().await?;
         Ok(id)
+    }
+    .await;
+    result.with_context(|| context)
+}
+
+/// Outcome of an atomic deduplicated `ctx_memory write`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WriteMemoryOutcome {
+    /// Exact normalized duplicate found; its `updated_at` was bumped.
+    ExactDuplicate { id: String },
+    /// Semantic near-duplicate found; no row was inserted.
+    NearDuplicate { id: String, similarity: f32 },
+    /// New memory inserted alongside a non-blocking similarity hint.
+    InsertedWithHint {
+        id: String,
+        similar_id: String,
+        similarity: f32,
+    },
+    /// New memory inserted cleanly.
+    Inserted { id: String },
+}
+
+/// Deduplicate and write a memory inside a single `WriteTx` so concurrent
+/// writers cannot race between the active-row scan and the insert/touch.
+/// Any `embedding` must be computed before calling this function; never hold
+/// `WriteTx` across network I/O.
+pub(crate) async fn write_memory_deduped(
+    db: &Db,
+    project: &str,
+    content: &str,
+    category: &str,
+    embedding: Option<(&str, &[f32])>,
+    now: i64,
+) -> Result<WriteMemoryOutcome> {
+    let context = format!("write memory for project {project}");
+    let content = redact::redact_secrets(content);
+    let content = content.as_ref();
+    let owner = owner_for(project, category);
+    let result: Result<WriteMemoryOutcome> = async {
+        let tx = db.begin().await?;
+        let existing =
+            super::active_dedup_rows(&tx, owner, embedding.map(|(identity, _)| identity)).await?;
+        let candidate = super::DedupCandidate {
+            category,
+            content,
+            embedding: embedding.map(|(_, vector)| vector),
+        };
+        match super::find_duplicate(&candidate, &existing, &super::DedupPolicy::for_write()) {
+            super::WriteDedupVerdict::ExactDuplicate { id } => {
+                let id = id.to_owned();
+                tx.execute(
+                    "UPDATE mc_memory SET updated_at = ?3
+                      WHERE project = ?1 AND id = ?2 AND status = 'active'",
+                    (owner, id.as_str(), now),
+                )
+                .await?;
+                tx.commit().await?;
+                Ok(WriteMemoryOutcome::ExactDuplicate { id })
+            }
+            super::WriteDedupVerdict::NearDuplicate { id, similarity } => {
+                let id = id.to_owned();
+                tx.rollback().await?;
+                Ok(WriteMemoryOutcome::NearDuplicate { id, similarity })
+            }
+            super::WriteDedupVerdict::SimilarHint { id, similarity } => {
+                let similar_id = id.to_owned();
+                let id = insert_memory(&tx, owner, content, category, now, embedding).await?;
+                tx.commit().await?;
+                Ok(WriteMemoryOutcome::InsertedWithHint {
+                    id,
+                    similar_id,
+                    similarity,
+                })
+            }
+            super::WriteDedupVerdict::Unique => {
+                let id = insert_memory(&tx, owner, content, category, now, embedding).await?;
+                tx.commit().await?;
+                Ok(WriteMemoryOutcome::Inserted { id })
+            }
+        }
     }
     .await;
     result.with_context(|| context)
@@ -133,16 +226,21 @@ pub(crate) enum LessonPublication {
     Ineligible,
 }
 
-/// Recheck every contributing session, deduplicate the redacted fact, and insert
-/// under the same write transaction. Never hold this transaction across a model call.
-pub(crate) async fn publish_lesson(
+/// Recheck every contributing session, deduplicate the redacted fact via
+/// [`super::find_duplicate`] (exact normalized text + optional precomputed
+/// vector), and insert under the same write transaction. Any embedding vector
+/// must be computed before opening the transaction; never hold `WriteTx`
+/// across a model or embedding call.
+pub(crate) async fn publish_lesson_with_embedding(
     db: &Db,
     project: &str,
     content: &str,
     category: &str,
     source_sessions: &[&str],
+    embedding: Option<(&str, &[f32])>,
 ) -> Result<LessonPublication> {
     let content = redact::redact_secrets(content);
+    let owner = owner_for(project, category);
     let tx = db.begin().await?;
     let mut eligibility = tx
         .prepare(
@@ -171,19 +269,92 @@ pub(crate) async fn publish_lesson(
             return Ok(LessonPublication::Ineligible);
         }
     }
-    let mut recorded = tx.prepare(
-        "SELECT 1 FROM mc_memory WHERE project = ?1 AND status = 'active' AND content = ?2 LIMIT 1",
-    ).await?;
-    if optional(&mut recorded, (project, content.as_ref()))
-        .await?
-        .is_some()
-    {
-        tx.rollback().await?;
-        return Ok(LessonPublication::AlreadyRecorded);
+    let existing =
+        super::active_dedup_rows(&tx, owner, embedding.map(|(identity, _)| identity)).await?;
+    let candidate = super::DedupCandidate {
+        category,
+        content: content.as_ref(),
+        embedding: embedding.map(|(_, vector)| vector),
+    };
+    match super::find_duplicate(
+        &candidate,
+        &existing,
+        &super::DedupPolicy::for_retrospective(),
+    ) {
+        super::WriteDedupVerdict::ExactDuplicate { .. }
+        | super::WriteDedupVerdict::NearDuplicate { .. } => {
+            tx.rollback().await?;
+            return Ok(LessonPublication::AlreadyRecorded);
+        }
+        super::WriteDedupVerdict::SimilarHint { .. } | super::WriteDedupVerdict::Unique => {}
     }
-    let id = insert_memory(&tx, project, &content, category, now_millis()).await?;
+    let id = insert_memory(&tx, owner, &content, category, now_millis(), embedding).await?;
     tx.commit().await?;
     Ok(LessonPublication::Recorded(id))
+}
+
+/// Monotonic high-water mark in `kv` preventing physical archive purges from
+/// ever recycling a previously allocated `#N` memory handle.
+const MEMORY_MAX_ID_KV_KEY: &str = "mctx:memory_max_id";
+
+async fn read_memory_max_id_kv(tx: &WriteTx<'_>) -> Result<i64> {
+    let mut stmt = tx.prepare("SELECT value FROM kv WHERE key = ?1").await?;
+    let Some(row) = optional(&mut stmt, [MEMORY_MAX_ID_KV_KEY]).await? else {
+        return Ok(0);
+    };
+    let raw: String = row.get(0)?;
+    Ok(raw.trim().parse::<i64>().unwrap_or(0))
+}
+
+async fn write_memory_max_id_kv(tx: &WriteTx<'_>, max_id: i64, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = ?3",
+        (MEMORY_MAX_ID_KV_KEY, max_id.to_string(), now),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Advance the monotonic high-water mark to at least `candidate` inside `tx`.
+pub(super) async fn bump_memory_max_id(tx: &WriteTx<'_>, candidate: i64, now: i64) -> Result<()> {
+    let kv_max = read_memory_max_id_kv(tx).await?;
+    if candidate > kv_max {
+        write_memory_max_id_kv(tx, candidate, now).await?;
+    }
+    Ok(())
+}
+
+/// Persist the current `mc_memory` maximum id into `kv` before a physical
+/// delete so rows created prior to V29 never lose their high-water mark.
+pub(super) async fn preserve_memory_max_id(tx: &WriteTx<'_>, now: i64) -> Result<()> {
+    let mut stmt = tx
+        .prepare("SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) FROM mc_memory")
+        .await?;
+    let table_max: i64 = stmt.query_row(()).await?.get(0)?;
+    bump_memory_max_id(tx, table_max, now).await
+}
+
+/// Atomically allocate `count` consecutive monotonic memory ids inside `tx`,
+/// returning the first allocated id and advancing `kv[mctx:memory_max_id]` to
+/// `first + count - 1`. Consults both `mc_memory` and `kv` so physically
+/// purged ids can never be reused.
+pub async fn allocate_memory_ids(tx: &WriteTx<'_>, count: i64) -> Result<i64> {
+    anyhow::ensure!(
+        count >= 0,
+        "memory id allocation count must be non-negative, got {count}"
+    );
+    let mut stmt = tx
+        .prepare("SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) FROM mc_memory")
+        .await?;
+    let table_max: i64 = stmt.query_row(()).await?.get(0)?;
+    let kv_max = read_memory_max_id_kv(tx).await?;
+    let first = table_max.max(kv_max) + 1;
+    if count > 0 {
+        let last = first + count - 1;
+        write_memory_max_id_kv(tx, last, now_millis()).await?;
+    }
+    Ok(first)
 }
 
 async fn insert_memory(
@@ -192,58 +363,31 @@ async fn insert_memory(
     content: &str,
     category: &str,
     now: i64,
+    embedding: Option<(&str, &[f32])>,
 ) -> Result<String> {
-    let id = next_memory_id(tx).await?.to_string();
-    tx.execute(
-        "INSERT INTO mc_memory (id, project, content, category, created_at, updated_at, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active')",
-        (id.as_str(), owner, content, category, now),
-    )
-    .await?;
-    Ok(id)
-}
-
-/// The next free memory id: `MAX(id) + 1` over the whole table.
-///
-/// Read inside the writing transaction; the write gate serializes
-/// transactions, so no other writer can claim the id before commit.
-pub(crate) async fn next_memory_id(tx: &WriteTx<'_>) -> Result<i64> {
-    let mut stmt = tx
-        .prepare("SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) + 1 FROM mc_memory")
-        .await?;
-    Ok(stmt.query_row(()).await?.get::<i64>(0)?)
-}
-
-/// One stored memory as the historian's fact promotion compares it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PromotionRow {
-    /// `#N` handle body.
-    pub id: String,
-    /// One of [`CATEGORIES`](super::CATEGORIES).
-    pub category: String,
-    /// The fact text.
-    pub content: String,
-}
-
-/// The project's active and archived memories, read inside `tx` for
-/// [`crate::mctx::promotion`]'s dedup.
-pub(crate) async fn promotion_rows(tx: &WriteTx<'_>, project: &str) -> Result<Vec<PromotionRow>> {
-    let mut stmt = tx
-        .prepare(
-            "SELECT id, category, content FROM mc_memory
-             WHERE project = ?1 AND status IN ('active', 'archived')",
-        )
-        .await?;
-    let mut cursor = stmt.query([project]).await?;
-    let mut rows = Vec::new();
-    while let Some(row) = cursor.next().await? {
-        rows.push(PromotionRow {
-            id: row.get(0)?,
-            category: row.get(1)?,
-            content: row.get(2)?,
-        });
+    let id = allocate_memory_ids(tx, 1).await?.to_string();
+    match embedding {
+        Some((identity, vector)) => {
+            let blob = crate::mctx::embed::to_blob(vector);
+            tx.execute(
+                "INSERT INTO mc_memory
+                     (id, project, content, category, created_at, updated_at, status,
+                      embedding, embedding_model)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active', ?6, ?7)",
+                (id.as_str(), owner, content, category, now, blob, identity),
+            )
+            .await?;
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO mc_memory (id, project, content, category, created_at, updated_at, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active')",
+                (id.as_str(), owner, content, category, now),
+            )
+            .await?;
+        }
     }
-    Ok(rows)
+    Ok(id)
 }
 
 /// Count one more sighting of memory `id`, inside `tx`.
@@ -257,8 +401,9 @@ pub(crate) async fn bump_seen_count(tx: &WriteTx<'_>, id: &str, now: i64) -> Res
     Ok(())
 }
 
-/// Insert a historian-promoted memory under `id` (from [`next_memory_id`]),
+/// Insert a historian-promoted memory under `id` (from [`allocate_memory_ids`]),
 /// inside `tx`.
+#[cfg(test)]
 pub(crate) async fn insert_promoted(
     tx: &WriteTx<'_>,
     id: &str,
@@ -267,14 +412,47 @@ pub(crate) async fn insert_promoted(
     content: &str,
     now: i64,
 ) -> Result<()> {
+    insert_promoted_with_embedding(tx, id, project, category, content, now, None).await
+}
+
+/// Insert a historian-promoted memory under `id` inside `tx`, optionally
+/// persisting a precomputed `(identity, vector)` embedding. Single producer
+/// for [`insert_promoted`].
+pub async fn insert_promoted_with_embedding(
+    tx: &WriteTx<'_>,
+    id: &str,
+    project: &str,
+    category: &str,
+    content: &str,
+    now: i64,
+    embedding: Option<(&str, &[f32])>,
+) -> Result<()> {
     let content = redact::redact_secrets(content);
-    tx.execute(
-        "INSERT INTO mc_memory
-             (id, project, content, category, created_at, updated_at, status, source)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active', 'historian')",
-        (id, project, content.as_ref(), category, now),
-    )
-    .await?;
+    match embedding {
+        Some((identity, vector)) => {
+            let blob = crate::mctx::embed::to_blob(vector);
+            tx.execute(
+                "INSERT INTO mc_memory
+                     (id, project, content, category, created_at, updated_at, status, source,
+                      embedding, embedding_model)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active', 'historian', ?6, ?7)",
+                (id, project, content.as_ref(), category, now, blob, identity),
+            )
+            .await?;
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO mc_memory
+                     (id, project, content, category, created_at, updated_at, status, source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active', 'historian')",
+                (id, project, content.as_ref(), category, now),
+            )
+            .await?;
+        }
+    }
+    if let Ok(numeric) = id.parse::<i64>() {
+        bump_memory_max_id(tx, numeric, now).await?;
+    }
     Ok(())
 }
 
@@ -369,14 +547,82 @@ pub(crate) async fn archive_memories(
         }
         for id in &archived {
             tx.execute(
-                "UPDATE mc_memory SET status = 'archived', archive_reason = ?3, updated_at = ?4
-                 WHERE id = ?2 AND project IN (?1, ?5)",
+                "UPDATE mc_memory
+                    SET status = 'archived', archive_reason = ?3, archived_at = ?4,
+                        updated_at = ?4, embedding = NULL, embedding_model = NULL
+                  WHERE id = ?2 AND project IN (?1, ?5)",
                 (own, id.as_str(), reason, now, user),
             )
             .await?;
         }
         tx.commit().await?;
         Ok(archived)
+    }
+    .await;
+    result.with_context(|| context)
+}
+
+/// Outcome of an atomic snapshot-checked archive attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveAttempt {
+    Archived,
+    Refused,
+    Skipped,
+}
+
+/// Atomically archive `id` inside one write transaction only if it is still
+/// `active`, its `updated_at` matches `expected_updated_at`, and (when
+/// `forbid_directive` is true) its live `(category, content)` is not a
+/// [`super::directive_shaped_project_rule`].
+pub(crate) async fn archive_memory_if_unchanged(
+    db: &Db,
+    project: &str,
+    id: &str,
+    expected_updated_at: i64,
+    reason: &str,
+    forbid_directive: bool,
+) -> Result<ArchiveAttempt> {
+    let context = format!("archive memory #{id} if unchanged for project {project}");
+    let now = now_millis();
+    let (own, user) = owner_match(project);
+    let result: Result<ArchiveAttempt> = async {
+        let tx = db.begin().await?;
+        let live: Option<(String, String, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT status, category, content, updated_at FROM mc_memory
+                      WHERE id = ?2 AND project IN (?1, ?3)",
+                )
+                .await?;
+            match optional(&mut stmt, (own, id, user)).await? {
+                Some(row) => Some((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                None => None,
+            }
+        };
+        let Some((status, category, content, updated_at)) = live else {
+            tx.rollback().await?;
+            return Ok(ArchiveAttempt::Skipped);
+        };
+        if status != "active" {
+            tx.rollback().await?;
+            return Ok(ArchiveAttempt::Skipped);
+        }
+        if updated_at != expected_updated_at
+            || (forbid_directive && super::directive_shaped_project_rule(&category, &content))
+        {
+            tx.rollback().await?;
+            return Ok(ArchiveAttempt::Refused);
+        }
+        tx.execute(
+            "UPDATE mc_memory
+                SET status = 'archived', archive_reason = ?3, archived_at = ?4,
+                    updated_at = ?4, embedding = NULL, embedding_model = NULL
+              WHERE id = ?2 AND project IN (?1, ?5) AND status = 'active'",
+            (own, id, reason, now, user),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ArchiveAttempt::Archived)
     }
     .await;
     result.with_context(|| context)
@@ -391,8 +637,10 @@ pub async fn clear_owner(db: &Db, owner: &str, reason: &str) -> Result<usize> {
     let conn = db.acquire_write().await?;
     let changed = conn
         .execute(
-            "UPDATE mc_memory SET status = 'archived', archive_reason = ?2, updated_at = ?3
-             WHERE project = ?1 AND status = 'active'",
+            "UPDATE mc_memory
+                SET status = 'archived', archive_reason = ?2, archived_at = ?3,
+                    updated_at = ?3, embedding = NULL, embedding_model = NULL
+              WHERE project = ?1 AND status = 'active'",
             (owner, reason, now),
         )
         .await
@@ -528,9 +776,11 @@ async fn archive_superseded(
 ) -> Result<()> {
     let mut stmt = tx
         .prepare(
-            "UPDATE mc_memory SET status = 'archived', archive_reason = ?3,
-                 superseded_by = ?4, updated_at = ?5
-             WHERE project = ?1 AND id = ?2 AND status = 'active'",
+            "UPDATE mc_memory
+                SET status = 'archived', archive_reason = ?3, superseded_by = ?4,
+                    archived_at = ?5, updated_at = ?5,
+                    embedding = NULL, embedding_model = NULL
+              WHERE project = ?1 AND id = ?2 AND status = 'active'",
         )
         .await?;
     for id in ids {
@@ -538,6 +788,265 @@ async fn archive_superseded(
             .await?;
     }
     Ok(())
+}
+
+/// Outcome of an atomic snapshot-checked merge attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MergeAttempt {
+    Merged(Merged),
+    Refused,
+    Skipped,
+}
+
+/// Atomically re-verify snapshot `updated_at` watermarks and live directive
+/// safety inside one `WriteTx`, then merge at least two active rows of one
+/// owner into the lowest-numeric-id active survivor.
+///
+/// Rows concurrently archived are ignored (allowing the merge to proceed if at
+/// least two unchanged active rows remain); any active member whose live
+/// `updated_at` diverged from its snapshot or that fails
+/// [`super::check_directive_merge_safety`] aborts with [`MergeAttempt::Refused`].
+pub(crate) async fn merge_memories_checked(
+    db: &Db,
+    project: &str,
+    members: &[(&str, i64)],
+    content: &str,
+    requested_category: Option<&str>,
+    check_directives: bool,
+) -> Result<MergeAttempt> {
+    let context = format!("merge memories (checked) for project {project}");
+    let content = redact::redact_secrets(content);
+    let content = content.as_ref();
+    let now = now_millis();
+    let (own, user) = owner_match(project);
+    let result: Result<MergeAttempt> = async {
+        let tx = db.begin().await?;
+        let mut live: Vec<(String, String, String)> = Vec::new();
+        let mut owner: Option<String> = None;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT status, project, category, content, updated_at FROM mc_memory
+                      WHERE id = ?2 AND project IN (?1, ?3)",
+                )
+                .await?;
+            for &(id, expected_updated_at) in members {
+                if live.iter().any(|(seen, _, _)| seen == id) {
+                    continue;
+                }
+                let Some(row) = optional(&mut stmt, (own, id, user)).await? else {
+                    continue;
+                };
+                let status: String = row.get(0)?;
+                if status != "active" {
+                    continue;
+                }
+                let row_owner: String = row.get(1)?;
+                let category: String = row.get(2)?;
+                let live_content: String = row.get(3)?;
+                let updated_at: i64 = row.get(4)?;
+                if updated_at != expected_updated_at {
+                    tx.rollback().await?;
+                    return Ok(MergeAttempt::Refused);
+                }
+                if owner.as_deref().is_some_and(|known| known != row_owner) {
+                    tx.rollback().await?;
+                    return Ok(MergeAttempt::Skipped);
+                }
+                owner.get_or_insert(row_owner);
+                live.push((id.to_owned(), category, live_content));
+            }
+        }
+        let Some(owner) = owner else {
+            tx.rollback().await?;
+            return Ok(MergeAttempt::Skipped);
+        };
+        if live.len() < 2 {
+            tx.rollback().await?;
+            return Ok(MergeAttempt::Skipped);
+        }
+        let effective_category = if check_directives {
+            let refs: Vec<(&str, &str, &str)> = live
+                .iter()
+                .map(|(id, cat, text)| (id.as_str(), cat.as_str(), text.as_str()))
+                .collect();
+            match super::check_directive_merge_safety(requested_category, &refs, content) {
+                Ok(category) => category,
+                Err(reason) => {
+                    tracing::warn!(owner = %owner, reason, "curate live merge safety refusal");
+                    tx.rollback().await?;
+                    return Ok(MergeAttempt::Refused);
+                }
+            }
+        } else {
+            requested_category
+        };
+        if effective_category.is_some_and(|cat| owner_for(&owner, cat) != owner) {
+            tx.rollback().await?;
+            return Ok(MergeAttempt::Refused);
+        }
+        live.sort_by_key(|(id, _, _)| numeric_id(id));
+        let ids: Vec<String> = live.into_iter().map(|(id, _, _)| id).collect();
+        let Some((survivor, losers)) = ids.split_first() else {
+            tx.rollback().await?;
+            return Ok(MergeAttempt::Skipped);
+        };
+        match effective_category {
+            Some(category) => {
+                tx.execute(
+                    "UPDATE mc_memory SET content = ?3, category = ?4, updated_at = ?5,
+                         verified_at = 0, embedding = NULL, embedding_model = NULL
+                     WHERE project = ?1 AND id = ?2",
+                    (owner.as_str(), survivor.as_str(), content, category, now),
+                )
+                .await?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE mc_memory SET content = ?3, updated_at = ?4, verified_at = 0,
+                         embedding = NULL, embedding_model = NULL
+                     WHERE project = ?1 AND id = ?2",
+                    (owner.as_str(), survivor.as_str(), content, now),
+                )
+                .await?;
+            }
+        }
+        archive_superseded(&tx, &owner, losers, survivor.as_str(), "merged", now).await?;
+        tx.commit().await?;
+        Ok(MergeAttempt::Merged(Merged {
+            survivor: survivor.clone(),
+            sources: ids,
+        }))
+    }
+    .await;
+    result.with_context(|| context)
+}
+
+/// Archive duplicate rows of `owner` in favor of `survivor_id` inside one write
+/// transaction after verifying snapshot `updated_at` watermarks and live
+/// safety invariants (`exact_dup` normalized content equality;
+/// `similarity_merge` directive rule protection). The survivor inherits
+/// `MAX(importance)`, `MAX(last_used_at)`, and `MAX(seen_count)` across itself
+/// and all qualifying losers without altering its `content`, `embedding`, or
+/// `verified_at`. Returns how many loser rows were archived.
+pub async fn archive_duplicates(
+    db: &Db,
+    owner: &str,
+    survivor_id: &str,
+    survivor_expected_updated_at: i64,
+    losers: &[(String, i64)],
+    reason: &str,
+    now: i64,
+) -> Result<usize> {
+    let context = format!("archive duplicate memories into #{survivor_id} for {owner}");
+    let result: Result<usize> = async {
+        let tx = db.begin().await?;
+        let (
+            survivor_category,
+            survivor_content,
+            survivor_updated_at,
+            mut max_importance,
+            mut max_last_used_at,
+            mut max_seen_count,
+        ): (String, String, i64, f64, i64, i64) = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT category, content, updated_at, importance, last_used_at, seen_count
+                       FROM mc_memory
+                      WHERE project = ?1 AND id = ?2 AND status = 'active'",
+                )
+                .await?;
+            let Some(row) = optional(&mut stmt, (owner, survivor_id)).await? else {
+                tx.rollback().await?;
+                return Ok(0);
+            };
+            (
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            )
+        };
+        if survivor_updated_at != survivor_expected_updated_at {
+            tx.rollback().await?;
+            return Ok(0);
+        }
+        if reason == "similarity_merge"
+            && super::directive_shaped_project_rule(&survivor_category, &survivor_content)
+        {
+            tx.rollback().await?;
+            return Ok(0);
+        }
+        let survivor_norm =
+            (reason == "exact_dup").then(|| super::normalize_fact(&survivor_content));
+        let mut active_losers: Vec<String> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT category, content, updated_at, importance, last_used_at, seen_count
+                       FROM mc_memory
+                      WHERE project = ?1 AND id = ?2 AND status = 'active'",
+                )
+                .await?;
+            for (loser, expected_updated_at) in losers {
+                if loser == survivor_id || active_losers.contains(loser) {
+                    continue;
+                }
+                let Some(row) = optional(&mut stmt, (owner, loser.as_str())).await? else {
+                    continue;
+                };
+                let loser_category: String = row.get(0)?;
+                let loser_content: String = row.get(1)?;
+                let loser_updated_at: i64 = row.get(2)?;
+                if loser_updated_at != *expected_updated_at {
+                    continue;
+                }
+                if let Some(expected_norm) = survivor_norm.as_deref()
+                    && super::normalize_fact(&loser_content) != expected_norm
+                {
+                    continue;
+                }
+                if reason == "similarity_merge"
+                    && super::directive_shaped_project_rule(&loser_category, &loser_content)
+                {
+                    continue;
+                }
+                let importance: f64 = row.get(3)?;
+                let last_used_at: i64 = row.get(4)?;
+                let seen_count: i64 = row.get(5)?;
+                if importance > max_importance {
+                    max_importance = importance;
+                }
+                max_last_used_at = max_last_used_at.max(last_used_at);
+                max_seen_count = max_seen_count.max(seen_count);
+                active_losers.push(loser.clone());
+            }
+        }
+        if active_losers.is_empty() {
+            tx.rollback().await?;
+            return Ok(0);
+        }
+        tx.execute(
+            "UPDATE mc_memory
+                SET importance = ?3, last_used_at = ?4, seen_count = ?5
+              WHERE project = ?1 AND id = ?2 AND status = 'active'",
+            (
+                owner,
+                survivor_id,
+                max_importance,
+                max_last_used_at,
+                max_seen_count,
+            ),
+        )
+        .await?;
+        archive_superseded(&tx, owner, &active_losers, survivor_id, reason, now).await?;
+        tx.commit().await?;
+        Ok(active_losers.len())
+    }
+    .await;
+    result.with_context(|| context)
 }
 
 /// Fetch memories by id in every status, in the requested order (unknown
@@ -686,13 +1195,13 @@ pub(crate) async fn active_memories_with_watermark(
 /// Store one memory's vector under `identity` (see [`crate::mctx::embed`]),
 /// conditional on the text the vector came from.
 ///
-/// The write is a compare-and-set on `content`: an embedding call can take up to
-/// the endpoint's timeout, and an edit in that window rewrites the text and
-/// clears the vector. An unconditional write would then stamp the old text's
-/// vector onto the new text, and because the row would look covered nothing
-/// would ever correct it — the semantic lane would keep ranking that memory by
-/// text it no longer contains. Returns whether the row still carried `content`,
-/// so a caller can tell a write it made from one a concurrent edit made stale.
+/// The write is a compare-and-set on `content` and `status = 'active'`: an
+/// embedding call can take up to the endpoint's timeout, and a concurrent edit
+/// or archive in that window rewrites the text or clears the vector. An
+/// unconditional write would then stamp a stale vector onto modified or
+/// archived rows. Returns whether the row was still active with `content`,
+/// so a caller can tell a write it made from one a concurrent edit or archive
+/// made stale.
 ///
 /// The affected-row count is the value this driver's `execute` returns.
 pub(super) async fn store_embedding(
@@ -709,7 +1218,7 @@ pub(super) async fn store_embedding(
         let affected = conn
             .execute(
                 "UPDATE mc_memory SET embedding = ?3, embedding_model = ?4
-                  WHERE id = ?1 AND content = ?2",
+                  WHERE id = ?1 AND content = ?2 AND status = 'active'",
                 (id, content, blob, identity),
             )
             .await?;
@@ -1169,24 +1678,31 @@ pub(crate) async fn record_use(db: &Db, project: &str, ids: &[&str], at: i64) ->
 /// ages: the policy is decided once at the task's `now`, and the store only
 /// compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExpirePolicy<'a> {
-    /// An unconfirmed historian row whose every timestamp is older than this
-    /// is archived.
+pub struct ExpirePolicy<'a> {
+    /// An unconfirmed historian row whose activity timestamps are older than
+    /// this is archived.
     pub unconfirmed_before: i64,
-    /// A confirmed historian row whose every timestamp is older than this is
-    /// archived.
+    /// A confirmed historian row whose activity timestamps are older than this
+    /// is archived.
     pub unused_before: i64,
     /// The `archive_reason` to stamp.
     pub reason: &'a str,
 }
 
+/// Single-producer SQL predicate for historian expiry, shared by
+/// [`expire_memories`] and [`crate::mctx::memory::count_expirable_memories`].
+/// Bind positions: `?1 = owner`, `?2 = source`, `?3 = confirmation sightings`,
+/// `?4 = unused_before`, `?5 = unconfirmed_before`.
+pub(super) const EXPIRE_ELIGIBLE_WHERE: &str = "project = ?1 AND status = 'active' AND source = ?2 AND MAX(updated_at, last_used_at) < CASE WHEN seen_count >= ?3 THEN ?4 ELSE ?5 END";
+
 /// Archive `owner`'s historian-sourced rows that have aged past `policy`.
 /// Returns how many rows were archived. Rows with
 /// [`MemorySource::Manual`] are never touched.
 ///
-/// "Touched" is the latest of `updated_at` (a write or a sighting bump),
-/// `verified_at` and `last_used_at` (a retrieval or a citation); a row is
-/// expired only when all three are older than its cut-off.
+/// "Touched" is the latest of `updated_at` (a write or a sighting bump) and
+/// `last_used_at` (a retrieval or a citation); `verified_at` deliberately does
+/// not extend expiry, so periodic file verification cannot keep unused rows
+/// alive indefinitely.
 pub(crate) async fn expire_memories(
     db: &Db,
     owner: &str,
@@ -1194,23 +1710,25 @@ pub(crate) async fn expire_memories(
     now: i64,
 ) -> Result<usize> {
     let context = format!("expire memories for {owner}");
+    let sql = format!(
+        "UPDATE mc_memory
+            SET status = 'archived', archive_reason = ?6, archived_at = ?7,
+                updated_at = ?7, embedding = NULL, embedding_model = NULL
+          WHERE {EXPIRE_ELIGIBLE_WHERE}"
+    );
     let result: Result<usize> = async {
         let conn = db.acquire_write().await?;
         let affected = conn
             .execute(
-                "UPDATE mc_memory
-                    SET status = 'archived', archive_reason = ?2, updated_at = ?3
-                  WHERE project = ?1 AND status = 'active' AND source = ?4
-                    AND MAX(updated_at, verified_at, last_used_at)
-                        < CASE WHEN seen_count >= ?5 THEN ?6 ELSE ?7 END",
+                &sql,
                 (
                     owner,
-                    policy.reason,
-                    now,
                     MemorySource::HISTORIAN,
                     PROMOTED_CONFIRMATION_SIGHTINGS,
                     policy.unused_before,
                     policy.unconfirmed_before,
+                    policy.reason,
+                    now,
                 ),
             )
             .await?;

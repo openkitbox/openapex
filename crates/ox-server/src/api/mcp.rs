@@ -177,6 +177,7 @@ async fn run(state: &AppState, directory: &str, server: &str, action: Action) ->
                 mcp: Arc::clone(&old.mcp),
                 acp: Arc::clone(&old.acp),
                 tools: Arc::new(tools),
+                embedder: old.embedder.clone(),
             })
         })
         .await?;

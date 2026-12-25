@@ -8,8 +8,9 @@
 //!   model retrieved within [`UNCONFIRMED_TTL`]. They never rode a request;
 //!   archiving them is bookkeeping, not forgetting.
 //! - **Confirmed historian facts** that nothing has touched — no write, no
-//!   verification, no retrieval, no citation — for [`UNUSED_TTL`]. Periodic
-//!   verification (including SKIP) touches this existing expiry clock.
+//!   retrieval, no citation — for [`UNUSED_TTL`]. Periodic file verification
+//!   (`verified_at`, including SKIP) deliberately does **not** extend this
+//!   expiry clock.
 //!
 //! Rows written on purpose (`ctx_memory`, a retrospective, a merge) never
 //! expire: a person or a task decided they matter, and only a person or a
@@ -19,6 +20,10 @@
 //! fact only bumps the archived row, never reactivates it or inserts a duplicate.
 //! `archive_reason` identifies the decision; it does not enable restoration.
 //! There is no restore API here.
+//!
+//! Physical purge of aged archived rows is governed by
+//! [`crate::mctx::memory::archive_retention_cutoff`] and
+//! [`crate::mctx::memory::purge_archived_memories`].
 //!
 //! Reference: codex's `memories` prune — a 30-day usage window with the
 //! usage counted from the model's own citations — reduced to ox's columns.

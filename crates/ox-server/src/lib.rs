@@ -318,6 +318,7 @@ async fn build_state_with_mode(
         mcp,
         acp,
         acp_permissions,
+        embedder,
         home,
     });
     // `Runner::new` installed its permission-only host; replace it with the
@@ -326,6 +327,7 @@ async fn build_state_with_mode(
     let permissions = runner.permission_service();
     let live = runner.live();
     let _ = automation_live.set(Arc::clone(&live));
+    let dreamer = mctx::dreamer::Dreamer::new(db_handle.clone(), Arc::clone(&live));
     let state = AppState {
         db: db_handle,
         bus: bus_handle,
@@ -335,7 +337,7 @@ async fn build_state_with_mode(
         runner,
         config_path: ox_core::config::Config::default_path(),
         lifecycle: lifecycle::Lifecycle::new(std::time::Instant::now()),
-        embedder,
+        dreamer,
         runtime,
         service_password: None,
         advertised_urls,
@@ -826,16 +828,16 @@ async fn compose_with_options(
         spawn_runner_memory_stats(state.runner.clone(), &stop),
     )
     .await;
+    let svc = state.services();
     adopt(
         &state,
-        mctx::memory::spawn_embedding_sweep(state.db.clone(), state.embedder.clone(), stop.clone()),
+        mctx::memory::spawn_embedding_sweep(state.db.clone(), svc.embedder.clone(), stop.clone()),
     )
     .await;
     // Warm the catalogue without holding the listener: the first client that
     // asks (`/api/model` at TUI startup) gets models, and a client that beats
     // the warm-up gets the same refresh the request path already performs on
     // its own TTL.
-    let svc = state.services();
     {
         let catalog = Arc::clone(&svc.model_catalog);
         let done = stop.clone();
@@ -862,8 +864,7 @@ async fn compose_with_options(
     // it, and deliberately not part of `build_state_with`: tests must not
     // acquire a background loop that writes to their database.
     if svc.config.magic_context.enabled && svc.config.magic_context.dreamer_enabled {
-        let dreamer = mctx::dreamer::Dreamer::new(state.db.clone(), Arc::clone(&state.live))
-            .spawn(stop.clone());
+        let dreamer = Arc::clone(&state.dreamer).spawn(stop.clone());
         adopt(&state, Some(dreamer)).await;
     }
     // A fold that was in flight when the previous process died left its
@@ -990,6 +991,7 @@ fn spawn_mcp_startup(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
                     mcp,
                     acp: Arc::clone(&old.acp),
                     tools: Arc::new(tools),
+                    embedder: old.embedder.clone(),
                 })
             })
             .await;

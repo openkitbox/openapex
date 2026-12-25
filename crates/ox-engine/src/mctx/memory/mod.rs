@@ -77,10 +77,14 @@
 //!   recoverable; the tool *interfaces* (actions, fields, handle shapes) are
 //!   the reference's.
 //! - **Memory text is redacted before it is stored.** Every store write
-//!   ([`write_memory`], [`update_memory`], [`merge_memories`],
-//!   [`insert_promoted`]) passes the content through
+//!   ([`write_memory_with_embedding`], [`update_memory`], [`merge_memories`],
+//!   [`insert_promoted_with_embedding`]) passes the content through
 //!   [`crate::mctx::redact::redact_secrets`]; rows stored earlier are not
 //!   backfilled.
+
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 pub(crate) use ox_context::memory::{CATEGORIES, USER_CATEGORIES, USER_PROFILE, is_known_category};
 
@@ -166,14 +170,116 @@ const NOTE_PAGE: usize = 25;
 /// longest.
 const READY_NOTE_LIMIT: usize = 10;
 
+/// The dedup form of a fact: lowercased, whitespace runs collapsed to one
+/// space, trimmed — the reference's `normalize-hash.ts` steps before its md5.
+#[must_use]
+pub fn normalize_fact(content: &str) -> String {
+    let lower = content.to_lowercase();
+    let mut normalized = String::with_capacity(lower.len());
+    for word in lower.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(word);
+    }
+    normalized
+}
+
+/// The `verify`/`curate`/dedup safety predicate, ported from
+/// `dreamer/memory-claim-safety.ts` (all five patterns, one combined regex):
+/// only explicit workflow language inside `PROJECT_RULES` counts as a
+/// directive. Declarative implementation claims such as "binds use spread
+/// args" deliberately stay outside the gate and remain verifiable.
+#[must_use]
+pub fn directive_shaped_project_rule(category: &str, content: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    if category != CATEGORIES[0] {
+        return false;
+    }
+    let text = content.trim();
+    if text.is_empty() {
+        return false;
+    }
+    // A clone drops its lazy-DFA cache with this call (see
+    // `historian_validate.rs`'s regex section).
+    let re = RE.get_or_init(|| {
+        // POLICY_SENTENCE_START alternation 3 (`do not`) and WORKFLOW_IMPERATIVE
+        // are both case-sensitive in the reference; the rest are insensitive.
+        // ox compiles one case-insensitive regex and spells the two remaining
+        // branches in lower case, which is a strict superset of the gate.
+        Regex::new(
+            r"(?i)(?:^|[.!?]\s+|\n\s*)(?:[-*]\s+|\d+[.)]\s+)?(?:you\s+|we\s+)?(?:must(?:\s+not)?|never|always|do\s+not|don't|shall\s+not)\b|\b(?:you|we|agents?|masons?|workers?|operators?|users?|maintainers?)\s+(?:must(?:\s+not)?|should(?:\s+not)?|need\s+to|shall(?:\s+not)?|cannot|can't|may\s+not)\b|\bwhen\s+(?:you(?:'re|\s+are)?|we(?:'re|\s+are)?|told|asked|requested|working|debugging|reviewing|checking|verifying|investigating|using|running|editing|changing)\b|(?:^|[.!?]\s+|\n\s*)(?:[-*]\s+|\d+[.)]\s+)?(?:please\s+)?(?:run|use|check|ask|avoid|prefer|ensure|keep|follow|brief|report|inspect|search|open|read|review|validate|confirm|delegate|stop|start|remember)\b|\b(?:the\s+)?(?:user|operator|maintainer|owner)\s+(?:decides|chooses|approves|has\s+(?:the\s+)?final\s+say)\b",
+        )
+        .expect("directive-shaped project rule regex")
+    })
+    .clone();
+    re.is_match(text)
+}
+
+/// Single-producer safety check for merging memories when any member is a
+/// [`directive_shaped_project_rule`].
+///
+/// `members` are `(id, category, content)` tuples. When no member is a
+/// directive rule, returns `Ok(requested_category)`. Otherwise requires:
+/// 1. effective target category (`requested_category` or lowest-id survivor's
+///    category) is `PROJECT_RULES`;
+/// 2. merged `content` is itself a [`directive_shaped_project_rule`];
+/// 3. merged `content` preserves at least 40% of the longest directive member's
+///    character length.
+///
+/// On success with a directive member, always pins the returned category to
+/// `Some("PROJECT_RULES")` so concurrent archival of the original lowest-id
+/// `PROJECT_RULES` row cannot demote the merged directive.
+pub(crate) fn check_directive_merge_safety<'a>(
+    requested_category: Option<&'a str>,
+    members: &[(&str, &str, &str)],
+    content: &str,
+) -> std::result::Result<Option<&'a str>, &'static str> {
+    let project_rules = CATEGORIES[0];
+    let longest_directive = members
+        .iter()
+        .copied()
+        .filter(|&(_, cat, text)| directive_shaped_project_rule(cat, text))
+        .map(|(_, _, text)| text.trim().chars().count())
+        .max();
+
+    let Some(longest_directive_chars) = longest_directive else {
+        return Ok(requested_category);
+    };
+
+    let survivor_category = members
+        .iter()
+        .copied()
+        .min_by_key(|&(id, _, _)| numeric_id(id))
+        .map(|(_, cat, _)| cat);
+    let effective_category = requested_category.or(survivor_category);
+
+    if effective_category != Some(project_rules) {
+        return Err("directive-category-demotion");
+    }
+    let trimmed = content.trim();
+    if !directive_shaped_project_rule(project_rules, trimmed) {
+        return Err("directive-laundered-to-prose");
+    }
+    let content_chars = trimmed.chars().count();
+    if content_chars.saturating_mul(5) < longest_directive_chars.saturating_mul(2) {
+        return Err("directive-length-loss");
+    }
+    Ok(Some(project_rules))
+}
+
 mod ctx_memory_tool;
 mod ctx_note_tool;
+mod dedup;
+mod lifecycle;
 mod memories;
 mod notes;
 mod tool_args;
 
 pub use self::ctx_memory_tool::*;
 pub use self::ctx_note_tool::*;
+pub use self::dedup::*;
+pub use self::lifecycle::*;
 pub use self::memories::*;
 pub(crate) use self::notes::*;
 pub(crate) use self::tool_args::*;

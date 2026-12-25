@@ -133,6 +133,7 @@ async fn run_with_source(
                 mcp,
                 acp,
                 tools: Arc::new(tools),
+                embedder: old.embedder.clone(),
             })
         })
         .await;

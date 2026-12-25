@@ -39,24 +39,9 @@ pub(super) struct DreamState {
     /// [`CATEGORIES`](crate::mctx::memory::CATEGORIES)).
     pub(super) rotation_cursor: u32,
     /// `key → fingerprint` of the input the last successful run saw, per key
-    /// the task chooses (`curate`: the category). The dirty check: a task
-    /// whose input fingerprints the same skips its completion.
+    /// the task chooses (`curate`: batch keys). The dirty check: a batch whose
+    /// input fingerprints the same skips its completion.
     pub(super) fingerprints: BTreeMap<String, String>,
-}
-
-/// One task run's input fingerprint, recorded on success under `key`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Fingerprint {
-    pub(super) key: &'static str,
-    pub(super) value: String,
-}
-
-impl DreamState {
-    /// Whether `fingerprint` is what the last successful run under its key
-    /// already saw.
-    pub(super) fn is_unchanged(&self, fingerprint: &Fingerprint) -> bool {
-        self.fingerprints.get(fingerprint.key) == Some(&fingerprint.value)
-    }
 }
 
 /// Whether a task should run at `now`.
@@ -137,22 +122,20 @@ fn parse_fingerprints(raw: Option<&str>) -> BTreeMap<String, String> {
 /// landed while the task ran is newer than this cutoff, so the gate sees it
 /// next slot instead of never.
 ///
-/// `fingerprint`, when the task recorded one, is merged into the row's map
-/// under its key. The map is merged here from the state the run loaded —
-/// the `(project, task)` in-flight guard makes that state the latest.
+/// `fingerprints`, when `Some`, replaces the row's stored fingerprint map so
+/// stale cluster keys from already-consolidated batches are garbage-collected
+/// automatically instead of accumulating indefinitely in JSON.
 pub(super) async fn settle_success(
     db: &Db,
     project: &str,
     task: DreamTask,
     started_at: i64,
     cursor: Option<u32>,
-    fingerprint: Option<(&DreamState, &Fingerprint)>,
+    fingerprints: Option<&BTreeMap<String, String>>,
 ) -> Result<()> {
     let context = format!("record dream success for {project}");
     let cursor = cursor.map(i64::from);
-    let fingerprints = fingerprint
-        .map(|(state, fingerprint)| merged_fingerprints(state, fingerprint))
-        .transpose()?;
+    let fingerprints = fingerprints.map(serialize_fingerprints).transpose()?;
     let conn = db.acquire_write().await?;
     conn.execute(
         "INSERT INTO mc_dream_state
@@ -180,16 +163,20 @@ pub(super) async fn settle_success(
     Ok(())
 }
 
-/// The state's map with `fingerprint` written under its key, as the column's
-/// JSON.
-fn merged_fingerprints(state: &DreamState, fingerprint: &Fingerprint) -> Result<String> {
-    let mut map: BTreeMap<&str, &str> = state
-        .fingerprints
+/// Hard upper bound on serialized fingerprint entries per `(project, task)` row
+/// so `mc_dream_state.fingerprints` stays compact even under unusual churn.
+const MAX_STORED_FINGERPRINTS: usize = 64;
+
+fn serialize_fingerprints(map: &BTreeMap<String, String>) -> Result<String> {
+    if map.len() <= MAX_STORED_FINGERPRINTS {
+        return serde_json::to_string(map).context("serialize dream fingerprints");
+    }
+    let capped: BTreeMap<&str, &str> = map
         .iter()
+        .take(MAX_STORED_FINGERPRINTS)
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    map.insert(fingerprint.key, &fingerprint.value);
-    serde_json::to_string(&map).context("serialize dream fingerprints")
+    serde_json::to_string(&capped).context("serialize dream fingerprints")
 }
 
 /// Record a due task that found no work. `last_run_at` deliberately does NOT

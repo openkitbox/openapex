@@ -64,18 +64,25 @@
 //!   content-loss verdicts are refused *before* any write; an empty or
 //!   oversized update falls back to a plain re-verify rather than wiping a
 //!   memory).
-//! - **`curate` scope and rotation** —
-//!   `dreamer/curate-category-rotation.ts::peekCurateCategoryScope` (scan from
-//!   the persisted cursor for the first category with work, wrapping through
-//!   the five canonical categories; the cursor advances past the used category
-//!   only on success, `curateTaskStateAfterSuccess`) and
-//!   `getCurateCategoryScopeRefusal` (a merge/archive whose category or ids
-//!   fall outside the scoped category is refused). The category list is
-//!   `memory::CATEGORIES`, the same five the store closes over.
-//! - **`curate` prompt** — `dreamer/task-prompts.ts::CURATE_SYSTEM_PROMPT`
-//!   (line 40) and the curate user prompt (line ~110): pool QUALITY only, the
-//!   pool is assumed accurate, never mint new facts, same-category merges
-//!   only, be conservative with archives.
+//! - **`curate` three-layer consolidation funnel** (`cluster.rs`, `curate.rs`):
+//!   1. **Layer 1a (zero-LLM, zero-embedding exact dedup)**: groups active rows
+//!      by [`memory::normalize_fact`] across categories (preferring
+//!      `PROJECT_RULES`, then manual, confirmed, importance, recency, handle)
+//!      and archives losers via [`memory::archive_duplicates`] while preserving
+//!      `MAX(importance)`, `MAX(last_used_at)`, and `MAX(seen_count)`.
+//!   2. **Layer 2 (zero-LLM cosine clustering & near-duplicate merge)**: when
+//!      an embedder is active, clusters embedded rows at cosine `>= 0.75`.
+//!      Oversized clusters (`> 50`) are greedily split and skip blind
+//!      auto-merge; smaller clusters auto-merge direct pairs at `>= 0.95`,
+//!      always exempting [`memory::directive_shaped_project_rule`] rows.
+//!   3. **Layer 3 (bounded LLM semantic synthesis)**: slices remaining clusters
+//!      (and rotating unembedded category fallbacks) into batches of `<= 20`
+//!      rows, capped at `4` batches per owner per tick with per-batch FNV-1a
+//!      dirty fingerprints. Cross-category merges within an owner and multi-fact
+//!      synthesis are allowed; `PROJECT_RULES` directive merges are allowed only
+//!      when target category remains `PROJECT_RULES`, merged text remains
+//!      directive-shaped, and character length stays `>= 40%` of the longest
+//!      merged rule. Directive `<archive>` verdicts remain strictly refused.
 //! - **`verify` prompt** — `dreamer/verify-prompt.ts::VERIFY_SYSTEM_PROMPT`
 //!   (line 23): three of its four verdicts, the present-tense update rule, the
 //!   directive restriction, and "be conservative about archiving".
@@ -215,11 +222,20 @@
 //!   enumerates it with the projects; [`DreamTask::applies_to`] limits it to
 //!   pool hygiene (`expire`, `curate`, `classify`) because nothing in that
 //!   tier cites a file, and no transcript or session belongs to it.
-//! - **`expire` is ox's own, model-free task** (`expire.rs`): historian facts
-//!   nobody confirmed within 30 days, or nobody touched within 180, are
-//!   archived under a named reason. The reference prunes by a citation-fed
-//!   usage count; ox feeds the same `last_used_at` from retrievals and
-//!   citations, and leaves manual rows alone.
+//! - **`expire` and physical archive retention** (`expire.rs`, `memory/lifecycle.rs`):
+//!   historian facts nobody confirmed within 30 days or nobody updated/used
+//!   within 180 days (`MAX(updated_at, last_used_at)`) are archived under a
+//!   named reason; `verify` (`verified_at`, including `SKIP`) deliberately does
+//!   not extend the expiry clock. Every archive write clears `embedding` and
+//!   `embedding_model` and records `archived_at`. Each pass then physically
+//!   purges aged archived rows older than `archive_retention_days` (bounded per
+//!   pass, disabled when `0`) while preserving monotonic memory handles via
+//!   `kv[mctx:memory_max_id]`.
+//! - **Observability, dry-run preview & manual control** (`runs.rs`, `preview.rs`):
+//!   non-empty scheduled ticks and all manual `run_now` triggers persist bounded
+//!   history rows (`<= 200`) in `mc_dream_run`. [`Dreamer::status`],
+//!   [`Dreamer::recent_runs`], [`Dreamer::run_now`], and zero-mutation
+//!   [`Dreamer::preview`] share the same planner and `in_flight` guard.
 //! - **Not ported at all:** the reference's remaining tasks (doc proposals,
 //!   primers, the mural, user-memory review), `scope`/`shareable` on classify
 //!   (single project model, no consumer), token budgets, model fallback chains,
@@ -228,10 +244,13 @@
 //!   rather than the reference's per-task cursor set.
 
 mod classify;
+mod cluster;
 mod curate;
 mod expire;
 mod manifest;
+mod preview;
 mod retrospective;
+mod runs;
 mod schedule;
 mod scheduler;
 mod surface_notes;
@@ -240,6 +259,10 @@ mod text;
 mod turns;
 mod verify;
 
+pub use runs::{
+    DreamPreview, DreamRunEntry, DreamRunRecord, DreamStateRecord, DreamerStatus, InFlightEntry,
+    MemoryPoolSummary, PreviewArchiveProposal, PreviewMergeProposal,
+};
 pub use schedule::MAX_DREAM_FAILURES;
 pub use scheduler::{Dreamer, dreamer_request};
 pub use task::{DreamTask, FailureClass, TaskEntry, TickReport, TickStatus};

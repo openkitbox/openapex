@@ -60,8 +60,8 @@ const fn synthetic(rpc: &'static str, note: &'static str) -> MethodSpec {
     route(Some(rpc), "-", "-", true, note)
 }
 
-/// Exhaustive snapshot of the explicit routes: 83 API, 14 compat, 8 automation,
-/// plus the catch-all goal = 107. Synthetic methods have no HTTP path.
+/// Exhaustive snapshot of the explicit routes: 90 API, 14 compat, 8 automation,
+/// plus the catch-all goal = 113. Synthetic methods have no HTTP path.
 pub(crate) static METHODS: &[MethodSpec] = &[
     // --- plan 3.1: handshake -------------------------------------------------
     synthetic(
@@ -299,6 +299,19 @@ pub(crate) static METHODS: &[MethodSpec] = &[
         "POST",
         "/api/session/{sessionID}/synthetic",
         "not exposed (api.rs:1097)",
+    ),
+    // --- /api/memory/dream (api.rs:957-963) ----------------------------------
+    hidden(
+        "GET",
+        "/api/memory/dream/status",
+        "not exposed (api.rs:959)",
+    ),
+    hidden("GET", "/api/memory/dream/runs", "not exposed (api.rs:960)"),
+    hidden("POST", "/api/memory/dream/run", "not exposed (api.rs:961)"),
+    hidden(
+        "POST",
+        "/api/memory/dream/preview",
+        "not exposed (api.rs:962)",
     ),
     // --- session collection (api.rs:1098-1171) -------------------------------
     exposed("session.list", "GET", "/api/session", "plan 4.1"),

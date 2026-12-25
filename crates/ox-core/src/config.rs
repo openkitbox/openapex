@@ -17,6 +17,9 @@ pub use ox_llm::config::{
 };
 pub use ox_llm::model_catalog::{ModelEntry, ReasoningLevel};
 
+#[cfg(test)]
+mod tests;
+
 const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
 
 /// Environment variable overrides.
@@ -1190,6 +1193,11 @@ impl Config {
 // [magic_context] section
 // ---------------------------------------------------------------------------
 
+/// Upper bound on `[magic_context] archive_retention_days`, matching
+/// `session_retention::MAX_RETENTION_DAYS`: a nonsensical value must not
+/// overflow into a cutoff that deletes everything.
+pub const MAX_ARCHIVE_RETENTION_DAYS: u32 = 3_650;
+
 /// The `[magic_context]` section of `ox.toml`. Every field tolerates a
 /// missing key; the section itself is optional and defaults to enabled.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -1248,6 +1256,11 @@ pub struct MctxConfig {
     /// (see [`crate::mctx::dreamer`]), so this one interval drives every task.
     #[serde(default = "default_dreamer_interval_minutes")]
     pub dreamer_interval_minutes: u64,
+    /// Days an archived memory is retained before the dreamer physically purges
+    /// it. `0` disables physical purge; values above
+    /// [`MAX_ARCHIVE_RETENTION_DAYS`] are clamped during validation.
+    #[serde(default = "default_archive_retention_days")]
+    pub archive_retention_days: u32,
     /// Tools whose output is content from outside the project — web pages,
     /// remote documents — rather than the repository or the user. Once one of
     /// them has run in a session, the session's historian folds still
@@ -1328,6 +1341,15 @@ impl MctxConfig {
             );
             self.dreamer_enabled = false;
         }
+        if self.archive_retention_days > MAX_ARCHIVE_RETENTION_DAYS {
+            tracing::warn!(
+                setting = "archive_retention_days",
+                value = self.archive_retention_days,
+                max = MAX_ARCHIVE_RETENTION_DAYS,
+                "clamping [magic_context] archive_retention_days to upper bound"
+            );
+            self.archive_retention_days = MAX_ARCHIVE_RETENTION_DAYS;
+        }
         self
     }
 }
@@ -1346,6 +1368,10 @@ fn default_dreamer_interval_minutes() -> u64 {
     15
 }
 
+fn default_archive_retention_days() -> u32 {
+    30
+}
+
 impl Default for MctxConfig {
     fn default() -> Self {
         Self {
@@ -1361,6 +1387,7 @@ impl Default for MctxConfig {
             historian_prefix_cache: false,
             embedding: EmbeddingConfig::default(),
             dreamer_interval_minutes: default_dreamer_interval_minutes(),
+            archive_retention_days: default_archive_retention_days(),
             external_content_tools: default_external_content_tools(),
         }
     }

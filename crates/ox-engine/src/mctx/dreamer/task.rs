@@ -2,7 +2,9 @@
 // Task, failure and report types
 // ---------------------------------------------------------------------------
 
-use super::schedule::Fingerprint;
+use std::collections::BTreeMap;
+
+use serde::Serialize;
 
 /// The tasks the MVP schedules, in the order a tick runs them. The order is
 /// the reference's: `task-registry.ts::CANONICAL_DREAM_TASKS` lists `verify`
@@ -10,7 +12,7 @@ use super::schedule::Fingerprint;
 /// added for context management follow them, cheapest first — except
 /// `expire`, which leads because it calls no model and shrinks the pool the
 /// model-backed tasks then read. It is fixed so a tick is deterministic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum DreamTask {
     /// Archive historian facts nobody confirmed or used (no model call).
     Expire,
@@ -76,7 +78,7 @@ impl DreamTask {
 /// Why a dream run failed, in the reference's vocabulary
 /// (`provider-output-failure.ts`, `dreamer.md` "Failure records"). Recorded on
 /// the state row so a stuck task is diagnosable from the database alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum FailureClass {
     /// The output had no complete expected root element (truncation or drift).
     ParseFailed,
@@ -132,12 +134,14 @@ impl TaskFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TaskOutcome {
     /// The task ran to completion. `cursor` patches the rotation cursor when
-    /// the task owns one; `fingerprint` records the input it ran over, for
-    /// the next run's dirty check.
+    /// the task owns one; `fingerprints`, when `Some`, replaces the stored
+    /// dirty-check fingerprint map. `merged` and `archived` feed `mc_dream_run`.
     Completed {
         detail: String,
         cursor: Option<u32>,
-        fingerprint: Option<Fingerprint>,
+        fingerprints: Option<BTreeMap<String, String>>,
+        merged: usize,
+        archived: usize,
     },
     /// The moment was due, but the cheap gate found no work. Not a failure:
     /// the reference advances a skipped slot without touching `last_run_at`.
@@ -148,12 +152,25 @@ pub(super) enum TaskOutcome {
 }
 
 impl TaskOutcome {
-    /// A completion with no rotation and no fingerprint.
+    /// A completion with no rotation, no fingerprints, and zero merge/archive counts.
     pub(super) fn completed(detail: String) -> Self {
         Self::Completed {
             detail,
             cursor: None,
-            fingerprint: None,
+            fingerprints: None,
+            merged: 0,
+            archived: 0,
+        }
+    }
+
+    /// A completion carrying explicit `merged` and `archived` totals.
+    pub(super) fn completed_counts(detail: String, merged: usize, archived: usize) -> Self {
+        Self::Completed {
+            detail,
+            cursor: None,
+            fingerprints: None,
+            merged,
+            archived,
         }
     }
 
@@ -167,7 +184,7 @@ impl TaskOutcome {
 }
 
 /// What one `(project, task)` did in this tick.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TaskEntry {
     /// The project the task ran for.
     pub project: String,
@@ -178,7 +195,7 @@ pub struct TaskEntry {
 }
 
 /// The terminal status of one task in one tick.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum TickStatus {
     /// Ran and applied its result.
     Completed { detail: String },
@@ -197,7 +214,7 @@ pub enum TickStatus {
 /// What one tick did. Tasks that were not due are not listed — the report is
 /// "what the tick acted on", and a task that was neither due nor busy was not
 /// acted on at all.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TickReport {
     /// One entry per task the tick considered and skipped (busy) or ran.
     pub entries: Vec<TaskEntry>,

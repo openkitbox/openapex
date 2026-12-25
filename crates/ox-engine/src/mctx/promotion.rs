@@ -1,8 +1,9 @@
 //! Historian facts → project memory: the promotion pass that turns a run's
 //! `<facts>` side channel into `mc_memory` writes.
 //!
-//! The decision ([`plan_promotion`]) is pure: it compares each fact against the
-//! project's stored memories under a normalized key and emits a write action.
+//! The decision ([`plan_promotion`]) is pure: it delegates duplicate detection
+//! to the single-producer [`memory::find_duplicate`] under
+//! [`memory::DedupPolicy::for_promotion`] and emits a write action per fact.
 //! [`apply`] is the thin edge that reads the rows and executes the actions
 //! inside the historian's publish transaction, so compartments and promoted
 //! memories commit or roll back together. Every `mc_memory` statement lives in
@@ -15,21 +16,24 @@
 //!
 //! - **D1 — no stored hash.** The reference stores an md5 `normalized_hash`
 //!   column under `UNIQUE(project_path, category, normalized_hash)`. ox stores
-//!   none and normalizes in memory on every pass ([`normalize_fact`]): a
-//!   derived column would drift from `content` across the memory tool's
-//!   UPDATEs, and a project holds few memories.
+//!   none and normalizes in memory on every pass via
+//!   [`memory::normalize_fact`] inside [`memory::find_duplicate`]: a derived
+//!   column would drift from `content` across the memory tool's UPDATEs, and a
+//!   project holds few memories.
 //! - **D2 — no per-category TTL.** The reference stores `expires_at`; ox's
 //!   dreamer instead derives expiry for historian facts from existing usage,
 //!   verification and write timestamps in the dreamer's `expire` task.
 //! - **D3 — archived rows count as hits (same as the reference).** The
 //!   reference's hash lookup has no status filter; ox matches `active` and
-//!   `archived` rows alike. A hit on an archived row only bumps it: a fact the
-//!   user, expiry, verify, curate or merge retired is never automatically
-//!   reactivated or re-inserted. Archival is sticky regardless of reason; this
-//!   pass provides no restore API.
-//! - **D4 — no embedding.** The reference embeds new rows asynchronously after
-//!   commit. ox computes none here, matching `memory::write_memory`; the
-//!   historian transaction stays short.
+//!   `archived` rows alike via [`memory::promotion_dedup_rows`]. A hit on an
+//!   archived row only bumps it: a fact the user, expiry, verify, curate or
+//!   merge retired is never automatically reactivated or re-inserted. Archival
+//!   is sticky regardless of reason; this pass provides no restore API.
+//! - **D4 — pre-transaction embeddings.** When an embedder is configured, the
+//!   caller computes embeddings once before opening the publish transaction
+//!   (best-effort, never blocking a fold on endpoint failure). New rows persist
+//!   their vector atomically in the same `INSERT`; the transaction never
+//!   performs network I/O.
 //! - **D5 — the five v2 categories only.** The reference's
 //!   `PROMOTABLE_CATEGORIES` also admits legacy categories. ox accepts
 //!   [`crate::mctx::memory::CATEGORIES`] only, and the historian parser has
@@ -50,21 +54,14 @@ use crate::mctx::memory;
 use crate::mctx::redact;
 use ox_db::WriteTx;
 
-/// One stored memory as the dedup comparison reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExistingMemory<'a> {
-    /// `#N` handle body.
-    pub id: &'a str,
-    /// One of the memory categories.
-    pub category: &'a str,
-    /// The stored fact text.
-    pub content: &'a str,
-}
+#[cfg(test)]
+mod tests;
 
 /// One write the promotion pass makes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum PromotionAction<'a> {
-    /// The fact is already stored: count the sighting.
+    /// The fact matches an existing stored memory (exact or semantic): count
+    /// the sighting.
     Bump {
         /// The stored memory's id.
         id: &'a str,
@@ -75,6 +72,8 @@ pub(crate) enum PromotionAction<'a> {
         category: &'a str,
         /// The fact text, verbatim.
         content: &'a str,
+        /// Precomputed embedding vector, when available.
+        embedding: Option<&'a [f32]>,
     },
 }
 
@@ -87,64 +86,63 @@ pub(crate) struct PromotionSummary {
     pub bumped: usize,
 }
 
-/// The dedup form of a fact: lowercased, whitespace runs collapsed to one
-/// space, trimmed — the reference's `normalize-hash.ts` steps before its md5.
-#[must_use]
-pub(crate) fn normalize_fact(content: &str) -> String {
-    let lower = content.to_lowercase();
-    let mut normalized = String::with_capacity(lower.len());
-    for word in lower.split_whitespace() {
-        if !normalized.is_empty() {
-            normalized.push(' ');
-        }
-        normalized.push_str(word);
-    }
-    normalized
-}
-
 /// Decide the write for each fact, in order.
 ///
-/// A fact whose `(category, normalized content)` matches a stored memory bumps
-/// that memory; otherwise it is inserted. Facts that normalize to the same key
-/// within one batch produce one action: the first decides, the rest are
-/// dropped. Blank facts are skipped, as in the reference.
+/// Delegates duplicate detection to [`memory::find_duplicate`] under
+/// [`memory::DedupPolicy::for_promotion`]: an exact `(category, normalized
+/// content)` hit (including archived rows, preserving D3 sticky archival) or a
+/// semantic near-duplicate (`>= 0.90`, or `>= 0.95` within `PROJECT_RULES` for
+/// directive-shaped rules) bumps that memory; otherwise it is inserted.
+///
+/// Facts that normalize to the same `(category, key)` within one batch produce
+/// one action: the first decides, the rest are dropped. Multiple paraphrased
+/// facts in the same batch matching the same stored memory id bump that memory
+/// at most once per fold. Blank facts are skipped, as in the reference.
 ///
 /// Stored rows hold redacted text, so each fact is keyed on its redacted
 /// form; facts that differ only in a secret share one key.
 #[must_use]
 pub(crate) fn plan_promotion<'a>(
     facts: &'a [FactCandidate],
-    existing: &[ExistingMemory<'a>],
+    fact_embeddings: &[Option<&'a [f32]>],
+    existing: &'a [memory::DedupRow],
 ) -> Vec<PromotionAction<'a>> {
-    let stored: Vec<(&str, String, &'a str)> = existing
-        .iter()
-        .map(|memory| (memory.category, normalize_fact(memory.content), memory.id))
-        .collect();
+    let policy = memory::DedupPolicy::for_promotion();
     let mut seen: HashSet<(&'a str, String)> = HashSet::new();
+    let mut bumped: HashSet<&'a str> = HashSet::new();
     let mut actions = Vec::new();
-    for fact in facts {
-        let key = normalize_fact(&redact::redact_secrets(&fact.content));
+    for (idx, fact) in facts.iter().enumerate() {
+        let redacted = redact::redact_secrets(&fact.content);
+        let key = memory::normalize_fact(&redacted);
         if key.is_empty() {
             continue;
         }
         let category = fact.category.as_str();
-        let hit = stored
-            .iter()
-            .find(|(stored_category, stored_key, _)| {
-                *stored_category == category && *stored_key == key
-            })
-            .map(|(_, _, id)| *id);
         if !seen.insert((category, key)) {
             continue;
         }
-        actions.push(match hit {
-            Some(id) => PromotionAction::Bump { id },
-            None => PromotionAction::Insert {
-                category,
-                // Raw text is fine here: `insert_promoted` redacts on store.
-                content: &fact.content,
-            },
-        });
+        let embedding = fact_embeddings.get(idx).copied().flatten();
+        let candidate = memory::DedupCandidate {
+            category,
+            content: &redacted,
+            embedding,
+        };
+        match memory::find_duplicate(&candidate, existing, &policy) {
+            memory::WriteDedupVerdict::ExactDuplicate { id }
+            | memory::WriteDedupVerdict::NearDuplicate { id, .. } => {
+                if bumped.insert(id) {
+                    actions.push(PromotionAction::Bump { id });
+                }
+            }
+            memory::WriteDedupVerdict::SimilarHint { .. } | memory::WriteDedupVerdict::Unique => {
+                actions.push(PromotionAction::Insert {
+                    category,
+                    // Raw text is fine here: `insert_promoted_with_embedding` redacts on store.
+                    content: &fact.content,
+                    embedding,
+                });
+            }
+        }
     }
     actions
 }
@@ -168,45 +166,56 @@ pub(crate) fn user_candidates(observations: Vec<String>) -> Vec<FactCandidate> {
 /// Promote `facts` into `owner`'s memories inside the caller's transaction,
 /// where `owner` is a project or [`memory::USER_SCOPE`].
 ///
-/// Reads the owner's active and archived memories, plans the writes with
-/// [`plan_promotion`] and executes them. A storage failure is returned so the
+/// Reads the owner's active and archived memories via
+/// [`memory::promotion_dedup_rows`], plans the writes with [`plan_promotion`]
+/// and executes them. Any `embeddings` (`(identity, per_fact_vectors)`) must be
+/// computed before the transaction opens. A storage failure is returned so the
 /// caller's publish rolls back as a whole.
 pub(crate) async fn apply(
     tx: &WriteTx<'_>,
     project: &str,
     facts: &[FactCandidate],
+    embeddings: Option<(&str, &[Option<Vec<f32>>])>,
     now: i64,
 ) -> Result<PromotionSummary> {
     let result: Result<PromotionSummary> = async {
-        let rows = memory::promotion_rows(tx, project).await?;
-        let existing: Vec<ExistingMemory<'_>> = rows
-            .iter()
-            .map(|row| ExistingMemory {
-                id: &row.id,
-                category: &row.category,
-                content: &row.content,
-            })
-            .collect();
-        let actions = plan_promotion(facts, &existing);
+        let embed_identity = embeddings.map(|(identity, _)| identity);
+        let rows = memory::promotion_dedup_rows(tx, project, embed_identity).await?;
+        let borrowed_embeddings: Vec<Option<&[f32]>> = match embeddings {
+            Some((_, vectors)) => vectors.iter().map(|vec| vec.as_deref()).collect(),
+            None => Vec::new(),
+        };
+        let actions = plan_promotion(facts, &borrowed_embeddings, &rows);
 
         let mut summary = PromotionSummary::default();
-        // Ids come from `memory::next_memory_id` (`MAX(id) + 1`); a batch
-        // counts up from one read.
-        let mut next_id: Option<i64> = None;
+        let insert_count = actions
+            .iter()
+            .filter(|action| matches!(action, PromotionAction::Insert { .. }))
+            .count();
+        let mut next_id = if insert_count > 0 {
+            let count_i64 = i64::try_from(insert_count).context("promotion batch size overflow")?;
+            memory::allocate_memory_ids(tx, count_i64).await?
+        } else {
+            0
+        };
         for action in actions {
             match action {
                 PromotionAction::Bump { id } => {
                     memory::bump_seen_count(tx, id, now).await?;
                     summary.bumped += 1;
                 }
-                PromotionAction::Insert { category, content } => {
-                    let id = match next_id {
-                        Some(id) => id,
-                        None => memory::next_memory_id(tx).await?,
-                    };
-                    next_id = Some(id + 1);
-                    let id = id.to_string();
-                    memory::insert_promoted(tx, &id, project, category, content, now).await?;
+                PromotionAction::Insert {
+                    category,
+                    content,
+                    embedding,
+                } => {
+                    let id = next_id.to_string();
+                    next_id += 1;
+                    let emb = embed_identity.zip(embedding);
+                    memory::insert_promoted_with_embedding(
+                        tx, &id, project, category, content, now, emb,
+                    )
+                    .await?;
                     summary.inserted += 1;
                 }
             }

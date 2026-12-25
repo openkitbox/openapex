@@ -620,11 +620,13 @@ pub(super) async fn archive(
         Archive::Live(live) => (Some(live), None),
         Archive::Backlog { before, pressure } => (None, Some((before, pressure))),
     };
+    let services = ctx.live.current();
     let firing = Firing {
         db: &ctx.db,
         config: &ctx.config,
         chat: &ctx.chat,
         catalog: &ctx.model_catalog,
+        embedder: services.embedder.as_deref(),
         calibrations: &ctx.calibrations,
         model: &model,
         budget,
@@ -1027,6 +1029,8 @@ struct Firing<'a> {
     config: &'a Config,
     chat: &'a Arc<dyn Chat>,
     catalog: &'a ox_llm::model_catalog::ModelCatalog,
+    /// Shared embeddings client from the current [`Services`] snapshot.
+    embedder: Option<&'a crate::mctx::embed::Embedder>,
     /// The resolved primary model of the hidden completion. The caller owns it
     /// for the whole firing; the budget's fold window was derived from it too.
     model: &'a ModelRef,
@@ -1485,6 +1489,7 @@ impl Firing<'_> {
             // the field never outlives the event it came from.
             reasoning_effort: self.reasoning_effort.as_deref(),
             session_model: session_model.as_ref(),
+            embedder: self.embedder,
         };
         // The request shape, decided before the region is loaded because only a
         // prefix-shaped run pays for it. `same_model` compares against the very
@@ -1641,6 +1646,7 @@ impl Firing<'_> {
             reasoning_effort: self.reasoning_effort.as_deref(),
             // Sliced checkpoints cannot switch models after admission.
             session_model: None,
+            embedder: self.embedder,
         };
         let Some(outcome) = historian::run(&run_ctx, &plan).await? else {
             return Ok(None);
@@ -1810,6 +1816,7 @@ async fn repeated_single_block_rejection_only_skips_identical_requests() -> Resu
         config: &config,
         chat: &chat,
         catalog: &catalog,
+        embedder: None,
         calibrations: &Default::default(),
         model: &model,
         budget,

@@ -150,3 +150,127 @@ fn dropping_without_a_runtime_discards_the_open_connection() -> Result<()> {
         next.commit().await
     })
 }
+
+#[tokio::test]
+async fn migration_v29_creates_schema_and_backfills_v28_archives() -> Result<()> {
+    // Fresh DB reaches V29 with mc_memory.archived_at and mc_dream_run.
+    let fresh = Db::open_in_memory().await?;
+    assert_eq!(fresh.user_version().await?, 29);
+    assert!(fresh.table_exists("mc_dream_run").await?);
+    {
+        let conn = fresh.acquire().await?;
+        let mut stmt = conn
+            .prepare("SELECT archived_at FROM mc_memory LIMIT 1")
+            .await?;
+        assert!(optional(&mut stmt, ()).await?.is_none());
+    }
+    // Re-running migrate is a no-op.
+    fresh.migrate().await?;
+    assert_eq!(fresh.user_version().await?, 29);
+
+    // Simulate a V28 database with an active row and an archived row carrying embeddings.
+    let dir = std::env::temp_dir().join(format!("ox-db-v29-upgrade-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let _cleanup = EphemeralFile(dir.clone());
+    let db_path = dir.join("ox.db");
+    let path_str = db_path.to_str().expect("utf-8 temp path");
+    {
+        let raw = Builder::new_local(path_str)
+            .experimental_index_method(true)
+            .build()
+            .await?;
+        let conn = raw.connect()?;
+        for &(version, sql) in MIGRATIONS {
+            if version > 28 {
+                break;
+            }
+            conn.execute_batch(sql).await?;
+            conn.pragma_update("user_version", version).await?;
+        }
+        let blob: Vec<u8> = vec![1, 2, 3, 4];
+        conn.execute(
+            "INSERT INTO mc_memory
+                 (id, project, content, category, created_at, updated_at, status, embedding, embedding_model)
+             VALUES ('1', '/p', 'active fact', 'ARCHITECTURE', 100, 200, 'active', ?1, 'm1')",
+            (blob.clone(),),
+        )
+        .await?;
+        conn.execute(
+            "INSERT INTO mc_memory
+                 (id, project, content, category, created_at, updated_at, status, embedding, embedding_model)
+             VALUES ('2', '/p', 'archived fact', 'ARCHITECTURE', 100, 350, 'archived', ?1, 'm1')",
+            (blob,),
+        )
+        .await?;
+    }
+
+    let upgraded = Db::open(&db_path).await?;
+    assert_eq!(upgraded.user_version().await?, 29);
+    assert!(upgraded.table_exists("mc_dream_run").await?);
+    let conn = upgraded.acquire().await?;
+    let mut stmt = conn
+        .prepare("SELECT archived_at, embedding, embedding_model FROM mc_memory WHERE id = ?1")
+        .await?;
+    let active = stmt.query_row(["1"]).await?;
+    assert_eq!(active.get::<Option<i64>>(0)?, None);
+    assert!(active.get::<Option<Vec<u8>>>(1)?.is_some());
+    assert_eq!(active.get::<Option<String>>(2)?.as_deref(), Some("m1"));
+
+    let archived = stmt.query_row(["2"]).await?;
+    assert_eq!(archived.get::<Option<i64>>(0)?, Some(350));
+    assert_eq!(archived.get::<Option<Vec<u8>>>(1)?, None);
+    assert_eq!(archived.get::<Option<String>>(2)?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_from_mc_memory_updates_fts_index() -> Result<()> {
+    let db = Db::open_in_memory().await?;
+    {
+        let tx = db.begin().await?;
+        tx.execute(
+            "INSERT INTO mc_memory (id, project, content, category, created_at, updated_at, status)
+             VALUES ('1', '/p', 'alpha_purge_token is retired', 'ARCHITECTURE', 10, 10, 'archived')",
+            (),
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO mc_memory (id, project, content, category, created_at, updated_at, status)
+             VALUES ('2', '/p', 'beta_keep_token stays active', 'ARCHITECTURE', 20, 20, 'active')",
+            (),
+        )
+        .await?;
+        tx.commit().await?;
+    }
+
+    let search = |query: &'static str| {
+        let db = db.clone();
+        async move {
+            let conn = db.acquire().await?;
+            let mut stmt = conn
+                .prepare("SELECT id FROM mc_memory WHERE fts_match(content, ?1)")
+                .await?;
+            let mut rows = stmt.query([query]).await?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next().await? {
+                ids.push(row.get::<String>(0)?);
+            }
+            Ok::<Vec<String>, anyhow::Error>(ids)
+        }
+    };
+
+    assert_eq!(search("\"alpha_purge_token\"").await?, vec!["1"]);
+    assert_eq!(search("\"beta_keep_token\"").await?, vec!["2"]);
+
+    {
+        let tx = db.begin().await?;
+        tx.execute("DELETE FROM mc_memory WHERE id = ?1", ["1"])
+            .await?;
+        tx.commit().await?;
+    }
+
+    assert!(search("\"alpha_purge_token\"").await?.is_empty());
+    assert_eq!(search("\"beta_keep_token\"").await?, vec!["2"]);
+    Ok(())
+}

@@ -33,6 +33,7 @@ async fn host_with_grants(grants: Arc<GrantBook>) -> Result<(Db, Arc<AutomationH
         mcp: Arc::new(ox_mcp::Hub::empty()),
         acp: Arc::new(ox_acp_client::AcpHub::empty(std::path::PathBuf::from("/"))),
         tools: Arc::new(ToolRegistry::new()),
+        embedder: None,
     };
     live.get_or_init(|| Arc::new(Live::new(services)));
     Ok((db, host))
@@ -256,6 +257,7 @@ async fn host_with_config(
         mcp: Arc::new(ox_mcp::Hub::empty()),
         acp: Arc::new(ox_acp_client::AcpHub::empty(std::path::PathBuf::from("/"))),
         tools: Arc::new(ToolRegistry::new()),
+        embedder: None,
     };
     live.get_or_init(|| Arc::new(Live::new(services)));
     Ok((db, host))

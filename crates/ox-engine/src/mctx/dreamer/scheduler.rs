@@ -16,15 +16,8 @@ use super::classify::{
     CLASSIFY_SYSTEM_PROMPT, apply_classify_manifest, parse_classify_manifest,
     render_classify_prompt, unclassified_batch, unclassified_count,
 };
-use super::curate::{
-    CURATE_SYSTEM_PROMPT, apply_curate_manifest, curate_scope, parse_curate_manifest,
-    render_curate_prompt,
-};
 use super::expire::run_expire;
-use super::retrospective::{
-    RETROSPECTIVE_SYSTEM_PROMPT, parse_retrospective, render_retrospective_prompt,
-    validate_retrospective_lesson, worth_retrospective_completion,
-};
+use super::runs::{self, DreamRunRecord, PassTotals};
 use super::schedule::{
     DreamState, is_due, load_state, settle_failure, settle_skip, settle_success,
 };
@@ -71,16 +64,16 @@ pub fn dreamer_request(
 /// The dreamer: the store and live server services handle. Construct one and
 /// [`Dreamer::tick`] it, or [`Dreamer::spawn`] the interval loop.
 pub struct Dreamer {
-    db: Db,
-    /// Shared live services handle (`config`, `chat`, `model_catalog`).
+    pub(super) db: Db,
+    /// Shared live services handle (`config`, `chat`, `model_catalog`, `embedder`).
     /// Snapshotted on each tick and completion so hot-reloaded endpoints and
     /// models take effect without restarting the server.
-    live: Arc<Live>,
+    pub(super) live: Arc<Live>,
     /// The `(project, task)` pairs currently running in this process. The
     /// re-entrancy guard: a tick that fires while another is still inside a
     /// task sees the key and leaves it alone. See the module docs for why this
     /// replaces the reference's cross-process lease.
-    in_flight: Mutex<HashSet<(String, DreamTask)>>,
+    pub(super) in_flight: Mutex<HashSet<(String, DreamTask)>>,
 }
 
 /// Releases a claim when it leaves scope, whatever path it leaves by — an
@@ -161,13 +154,77 @@ impl Dreamer {
     ///
     /// Projects are visited in ascending order and tasks in [`DreamTask::ALL`]
     /// order. Every task is isolated: a failure is recorded on its state row
-    /// and never fails the tick, the project, or a sibling task.
+    /// and never fails the tick, the project, or a sibling task. Non-empty
+    /// ticks (any task executed or archived rows purged) are recorded in
+    /// `mc_dream_run`.
     pub async fn tick(&self, now: i64) -> Result<TickReport> {
-        let mut report = TickReport::default();
         let svc = self.live.current();
         if !svc.config.magic_context.enabled || !svc.config.magic_context.dreamer_enabled {
-            return Ok(report);
+            return Ok(TickReport::default());
         }
+        let (report, run_record) = self.run_pass("scheduled", None, false, now).await?;
+        if (!report.entries.is_empty() || run_record.purged > 0 || run_record.error.is_some())
+            && let Err(error) = runs::record_run(&self.db, &run_record).await
+        {
+            tracing::warn!(
+                error = %error,
+                run_id = %run_record.id,
+                "dreamer could not record scheduled run history"
+            );
+        }
+        Ok(report)
+    }
+
+    /// Manually trigger a dreamer pass at `now`, bypassing `is_due` interval
+    /// gating while still honoring the `in_flight` concurrency guard and the
+    /// provider quota cool-down. Always persists a `mc_dream_run` record when
+    /// `magic_context.enabled` is true.
+    pub async fn run_now(
+        &self,
+        trigger: &str,
+        project: Option<&str>,
+        now: i64,
+    ) -> Result<DreamRunRecord> {
+        let svc = self.live.current();
+        if !svc.config.magic_context.enabled {
+            return Ok(DreamRunRecord {
+                id: ox_schema::id::id("drm"),
+                trigger: trigger.to_owned(),
+                started_at: now,
+                ended_at: Some(now_millis().max(now)),
+                status: "skipped".to_owned(),
+                entries: Vec::new(),
+                merged: 0,
+                archived: 0,
+                purged: 0,
+                error: Some("magic_context is disabled".to_owned()),
+            });
+        }
+        let (_report, run_record) = self.run_pass(trigger, project, true, now).await?;
+        if let Err(error) = runs::record_run(&self.db, &run_record).await {
+            tracing::warn!(
+                error = %error,
+                run_id = %run_record.id,
+                "dreamer could not record manual run history"
+            );
+        }
+        Ok(run_record)
+    }
+
+    /// Shared pass executor for both scheduled [`Dreamer::tick`] and manual
+    /// [`Dreamer::run_now`] so both share task isolation, `in_flight` locking,
+    /// quota cool-down, archive retention purge, and run summary accounting.
+    async fn run_pass(
+        &self,
+        trigger: &str,
+        project_filter: Option<&str>,
+        ignore_due: bool,
+        now: i64,
+    ) -> Result<(TickReport, DreamRunRecord)> {
+        let mut report = TickReport::default();
+        let mut total_merged = 0usize;
+        let mut total_archived = 0usize;
+        let svc = self.live.current();
         let interval = (svc.config.magic_context.dreamer_interval_minutes.max(1) as i64)
             .saturating_mul(60_000);
         // A provider that just throttled gets no background completions for
@@ -182,7 +239,7 @@ impl Dreamer {
         }
         // Derive each task's owners from its authoritative input, not from a
         // union that would run unrelated hygiene on notes/activity-only owners.
-        for (project, tasks) in self.task_owners().await? {
+        for (project, tasks) in self.task_owners(project_filter).await? {
             for task in tasks {
                 if !task.applies_to(&project) || (cooling.is_some() && task.needs_model()) {
                     continue;
@@ -210,7 +267,7 @@ impl Dreamer {
                         continue;
                     }
                 };
-                if !is_due(&state, now, interval) {
+                if !ignore_due && !is_due(&state, now, interval) {
                     continue;
                 }
                 tracing::debug!(
@@ -230,7 +287,14 @@ impl Dreamer {
                     continue;
                 };
                 let outcome = self.run_task(&project, task, &state, now).await;
-                let status = match self.settle(&project, task, &state, now, outcome).await {
+                if let TaskOutcome::Completed {
+                    merged, archived, ..
+                } = &outcome
+                {
+                    total_merged += *merged;
+                    total_archived += *archived;
+                }
+                let status = match self.settle(&project, task, now, outcome).await {
                     Ok(status) => status,
                     Err(error) => {
                         // The task's own work is done; only recording it failed.
@@ -254,12 +318,64 @@ impl Dreamer {
                 });
             }
         }
-        Ok(report)
+
+        // Bounded physical archive retention purge (runs globally on scheduled
+        // ticks so fully archived projects are still reclaimed, or scoped to
+        // `project_filter` on single-project manual triggers).
+        let mut purged = 0usize;
+        let mut purge_error: Option<String> = None;
+        if let Some(cutoff) =
+            memory::archive_retention_cutoff(now, svc.config.magic_context.archive_retention_days)
+        {
+            match memory::purge_archived_memories_for(
+                &self.db,
+                project_filter,
+                cutoff,
+                memory::MAX_PURGE_PER_PASS,
+            )
+            .await
+            {
+                Ok(count) => {
+                    purged = count;
+                    if count > 0 {
+                        tracing::info!(
+                            purged = count,
+                            project = project_filter.unwrap_or("*"),
+                            "dreamer purged aged archived memories"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "dreamer archive retention purge failed");
+                    purge_error = Some(format!("archive purge: {}", error.root_cause()));
+                }
+            }
+        }
+
+        let run_record = DreamRunRecord::from_pass(
+            trigger,
+            now,
+            now_millis().max(now),
+            &report.entries,
+            PassTotals {
+                merged: total_merged,
+                archived: total_archived,
+                purged,
+            },
+            purge_error,
+        );
+        Ok((report, run_record))
     }
 
-    async fn task_owners(&self) -> Result<BTreeMap<String, Vec<DreamTask>>> {
+    async fn task_owners(
+        &self,
+        project_filter: Option<&str>,
+    ) -> Result<BTreeMap<String, Vec<DreamTask>>> {
         let mut owners = BTreeMap::<String, Vec<DreamTask>>::new();
         for owner in memory::projects_with_active_memories(&self.db).await? {
+            if project_filter.is_some_and(|target| target != owner) {
+                continue;
+            }
             owners.entry(owner).or_default().extend([
                 DreamTask::Expire,
                 DreamTask::Verify,
@@ -268,12 +384,18 @@ impl Dreamer {
             ]);
         }
         for owner in super::turns::projects_with_eligible_activity(&self.db).await? {
+            if project_filter.is_some_and(|target| target != owner) {
+                continue;
+            }
             owners
                 .entry(owner)
                 .or_default()
                 .push(DreamTask::Retrospective);
         }
         for owner in super::surface_notes::projects_with_parked_notes(&self.db).await? {
+            if project_filter.is_some_and(|target| target != owner) {
+                continue;
+            }
             owners
                 .entry(owner)
                 .or_default()
@@ -298,13 +420,11 @@ impl Dreamer {
         })
     }
 
-    /// Record a settled task and render its report entry. `state` is the row
-    /// the run loaded; a recorded fingerprint is merged into its map.
+    /// Record a settled task and render its report entry.
     async fn settle(
         &self,
         project: &str,
         task: DreamTask,
-        state: &DreamState,
         now: i64,
         outcome: TaskOutcome,
     ) -> Result<TickStatus> {
@@ -312,10 +432,10 @@ impl Dreamer {
             TaskOutcome::Completed {
                 detail,
                 cursor,
-                fingerprint,
+                fingerprints,
+                ..
             } => {
-                let fingerprint = fingerprint.as_ref().map(|fingerprint| (state, fingerprint));
-                settle_success(&self.db, project, task, now, cursor, fingerprint).await?;
+                settle_success(&self.db, project, task, now, cursor, fingerprints.as_ref()).await?;
                 tracing::info!(
                     project = %project,
                     task = task.as_str(),
@@ -366,7 +486,7 @@ impl Dreamer {
         match task {
             DreamTask::Expire => self.run_expire(project, started_at).await,
             DreamTask::Verify => self.run_verify(project, started_at).await,
-            DreamTask::Curate => self.run_curate(project, state).await,
+            DreamTask::Curate => self.run_curate(project, state, started_at).await,
             DreamTask::Classify => self.run_classify(project).await,
             DreamTask::Retrospective => self.run_retrospective(project, state).await,
             DreamTask::SurfaceNotes => self.run_surface_notes(project, state, started_at).await,
@@ -377,7 +497,11 @@ impl Dreamer {
     /// and transport (one route to the model, not two). A failure before any
     /// output steps once down the [`ModelChain`] (the catalogue default, since
     /// a dream has no session).
-    async fn complete(&self, system: &str, user_prompt: &str) -> Result<String, TaskFailure> {
+    pub(super) async fn complete(
+        &self,
+        system: &str,
+        user_prompt: &str,
+    ) -> Result<String, TaskFailure> {
         // One budget for queueing, stream-open, all deltas and all fallbacks.
         // Dropping the timed-out future also drops its live stream/permit.
         tokio::time::timeout(
@@ -450,7 +574,7 @@ impl Dreamer {
             Ok(report) if report.archived == 0 => {
                 TaskOutcome::skipped("no memory aged past its expiry".to_owned())
             }
-            Ok(report) => TaskOutcome::completed(report.describe()),
+            Ok(report) => TaskOutcome::completed_counts(report.describe(), 0, report.archived),
             Err(error) => TaskOutcome::Failed(TaskFailure::host("expire memories", &error)),
         }
     }
@@ -495,70 +619,8 @@ impl Dreamer {
             }
         };
         match apply_verify_manifest(&self.db, project, &batch, &manifest, started_at).await {
-            Ok(report) => TaskOutcome::completed(report.describe()),
+            Ok(report) => TaskOutcome::completed_counts(report.describe(), 0, report.archived),
             Err(error) => TaskOutcome::Failed(TaskFailure::host("apply verify manifest", &error)),
-        }
-    }
-
-    // -- curate -------------------------------------------------------------
-
-    /// `curate`: one category per run, scanning from the persisted cursor for
-    /// the first category with at least two memories. A category with a single
-    /// memory is passed over (it cannot contain a duplicate pair), so the scan
-    /// never wedges, and the cursor advances past a category that actually
-    /// ran (the reference's `curateTaskStateAfterSuccess`) — or that the
-    /// dirty check found unchanged since its last run, so an idle pool costs
-    /// no completion and the rotation still moves on.
-    async fn run_curate(&self, project: &str, state: &DreamState) -> TaskOutcome {
-        let memories = match memory::active_memories_with_watermark(&self.db, project).await {
-            Ok(memories) => memories,
-            Err(error) => return TaskOutcome::Failed(TaskFailure::host("read memories", &error)),
-        };
-        let categories = memory::categories_of(project);
-        let Some(scope) = curate_scope(state.rotation_cursor, categories, &memories) else {
-            return TaskOutcome::skipped("no category holds two or more memories");
-        };
-        // The modulo keeps the cursor inside the owner's list however the
-        // list grows.
-        let next_cursor = {
-            let len = categories.len() as u32;
-            let used = categories
-                .iter()
-                .position(|category| *category == scope.category)
-                .unwrap_or(0) as u32;
-            Some((used + 1) % len)
-        };
-        let fingerprint = scope.fingerprint();
-        if state.is_unchanged(&fingerprint) {
-            return TaskOutcome::Skipped {
-                detail: format!("{} unchanged since its last curate run", scope.category),
-                cursor: next_cursor,
-            };
-        }
-        let prompt = render_curate_prompt(project, scope.category, &scope.memories);
-        let text = match self.complete(CURATE_SYSTEM_PROMPT, &prompt).await {
-            Ok(text) => text,
-            Err(failure) => return TaskOutcome::Failed(failure),
-        };
-        let manifest = match parse_curate_manifest(&text, &scope.memories) {
-            Ok(manifest) => manifest,
-            Err(message) => {
-                return TaskOutcome::Failed(TaskFailure {
-                    class: FailureClass::ParseFailed,
-                    message,
-                });
-            }
-        };
-        match apply_curate_manifest(&self.db, project, &scope, &manifest).await {
-            // The fingerprint recorded is the input this run saw: a manifest
-            // that changed rows moves their watermarks, so the next rotation
-            // re-reads the consolidated text once and then settles.
-            Ok(report) => TaskOutcome::Completed {
-                detail: report.describe(),
-                cursor: next_cursor,
-                fingerprint: Some(fingerprint),
-            },
-            Err(error) => TaskOutcome::Failed(TaskFailure::host("apply curate manifest", &error)),
         }
     }
 
@@ -614,101 +676,6 @@ impl Dreamer {
         match apply_classify_manifest(&self.db, project, &manifest).await {
             Ok(applied) => TaskOutcome::completed(format!("classified {applied} memories")),
             Err(error) => TaskOutcome::Failed(TaskFailure::host("apply classify manifest", &error)),
-        }
-    }
-
-    // -- retrospective ------------------------------------------------------
-
-    /// `retrospective`: the user's own turns since the last successful sweep,
-    /// distilled into at most one durable memory.
-    ///
-    /// Two cheap gates run before the completion is paid for: no eligible user
-    /// turns at all, and a window too small to be worth a completion — fewer
-    /// than two non-empty turns or under 200 characters of user text. Both are
-    /// skips: nothing was spent, and the watermark stays where it was, so the
-    /// old turns are re-read with the next tick's new turns. This defers a
-    /// single long correction by at most one tick (plan deviation ledger T2).
-    ///
-    /// "Nothing durable" and "already recorded" are completed, not skipped: the
-    /// completion has already been paid for, and a skip would leave
-    /// `last_run_at` where it was — every later tick would re-read the same
-    /// turns and pay for the same answer again. Advancing the watermark is what
-    /// makes a sweep a sweep.
-    ///
-    /// The write goes through [`memory::publish_lesson`], which rechecks source
-    /// eligibility and deduplicates inside the same memory write transaction.
-    async fn run_retrospective(&self, project: &str, state: &DreamState) -> TaskOutcome {
-        let turns = match recent_user_turns(
-            &self.db,
-            project,
-            state.last_run_at.unwrap_or(0),
-            TurnPurpose::Retrospective,
-        )
-        .await
-        {
-            Ok(turns) => turns,
-            Err(error) => {
-                return TaskOutcome::Failed(TaskFailure::host("read recent user turns", &error));
-            }
-        };
-        if !worth_retrospective_completion(&turns) {
-            return TaskOutcome::skipped(
-                "fewer than two substantial user turns in the unswept window".to_owned(),
-            );
-        }
-        let (prompt, source_sessions) = render_retrospective_prompt(project, &turns);
-        let text = match self.complete(RETROSPECTIVE_SYSTEM_PROMPT, &prompt).await {
-            Ok(text) => text,
-            Err(failure) => return TaskOutcome::Failed(failure),
-        };
-        let lesson = match parse_retrospective(&text) {
-            Ok(Some(lesson)) => lesson,
-            Ok(None) => {
-                return TaskOutcome::completed("nothing durable".to_owned());
-            }
-            Err(message) => {
-                return TaskOutcome::Failed(TaskFailure {
-                    class: FailureClass::ParseFailed,
-                    message,
-                });
-            }
-        };
-        // "Distill, do not transcribe" (upstream
-        // dreamer/retrospective-learnings.ts:164-168): a lesson that is really
-        // a transcription of these turns is dropped and logged, never written.
-        // That is a correct outcome, not a parse failure, so the tick
-        // completes — and completes-without-write is also what advances the
-        // watermark past a rejected window.
-        let source_turns: Vec<&str> = turns.iter().map(|turn| turn.text.as_str()).collect();
-        if let Err(reason) = validate_retrospective_lesson(&lesson.content, &source_turns) {
-            tracing::info!(
-                target: "mctx::dreamer",
-                project = %project,
-                "retrospective rejected: {reason:?}"
-            );
-            return TaskOutcome::completed(format!("rejected: {reason:?}"));
-        }
-        match memory::publish_lesson(
-            &self.db,
-            project,
-            &lesson.content,
-            lesson.category,
-            &source_sessions,
-        )
-        .await
-        {
-            Ok(memory::LessonPublication::Recorded(id)) => {
-                TaskOutcome::completed(format!("recorded memory #{id}"))
-            }
-            Ok(memory::LessonPublication::AlreadyRecorded) => {
-                TaskOutcome::completed("already recorded".to_owned())
-            }
-            // Keep the successful watermark unchanged so still-eligible activity
-            // can be reconsidered without the now-private contributor.
-            Ok(memory::LessonPublication::Ineligible) => {
-                TaskOutcome::skipped("source session no longer eligible")
-            }
-            Err(error) => TaskOutcome::Failed(TaskFailure::host("publish lesson", &error)),
         }
     }
 
