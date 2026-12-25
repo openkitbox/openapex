@@ -24,6 +24,7 @@ use ox_automation::action::shell::{ShellExecutor, ShellJob, ShellOutcome, ShellR
 use ox_automation::action::{
     ActionContext, ActionExecutor, ActionLimits, Authorizer, RunTicket, bounded_output,
 };
+use ox_automation::decision::manual_completion;
 use ox_automation::lease::Lease;
 use ox_automation::scheduler::{
     ClaimedRun, Clock, RunResult, Scheduler, SchedulerConfig, SystemClock,
@@ -37,7 +38,11 @@ use ox_engine::runner::{Runner, ToolRegistry};
 use ox_schema::event::SessionEventData;
 use ox_schema::id::now_millis;
 use ox_schema::inbox::{Delivery, Item, UNATTENDED_KEY, UNATTENDED_RULES_KEY, UserPayload};
-use ox_schema::support::{LocationRef, Prompt as PromptPayload, Record, SessionMetadata};
+use ox_schema::support::{Prompt as PromptPayload, Record};
+use ox_tools::session_ops::{
+    AgentConstraint, ChildMetadataPolicy, ChildModelPolicy, ChildPermissionsPolicy,
+    ChildSessionSpec, create_child_session,
+};
 
 use crate::automation_host::{GrantBook, HostError, RunningBook};
 
@@ -123,14 +128,12 @@ async fn scheduler_loop(
         let cancelled = stop.clone();
         let limits = options.limits;
         let authorizer = options.authorizer.clone();
-        let running = Arc::clone(&options.running);
         let executor_for_handler = Arc::clone(&executor);
         let handler = move |info: &Info| {
             let executor = Arc::clone(&executor_for_handler);
             let gate = Arc::clone(&gate);
             let cancelled = cancelled.clone();
             let authorizer = authorizer.clone();
-            let running = Arc::clone(&running);
             let info = info.clone();
             async move {
                 if cancelled.is_cancelled() || !gate() {
@@ -138,12 +141,6 @@ async fn scheduler_loop(
                         "automations are disabled or shutting down".to_owned(),
                     )));
                 }
-                let Some(_running_guard) = running.try_begin(&info.id) else {
-                    return Ok(RunResult::cancelled(Some(format!(
-                        "automation {} is already running",
-                        info.id
-                    ))));
-                };
                 let run = ClaimedRun { info, late: false };
                 let context = ActionContext::new(now_millis(), authorizer.as_deref(), &limits);
                 let result = match executor.execute(&run, context).await {
@@ -184,7 +181,7 @@ fn scheduler_with_running<'a>(
     let store = AutomationStore::new(db);
     Scheduler::new(db, store, lease)
         .with_config(config)
-        .with_claim_guard(Arc::new(move |id| !running.contains(id)))
+        .with_running_book(running)
 }
 
 /// Translate one published MCP event into a due tick for matching event
@@ -280,21 +277,16 @@ impl ServerPrompt {
             .ok_or_else(|| anyhow::anyhow!("automation {} no longer exists", ticket.id))
     }
 
-    async fn session_row(
-        &self,
-        session_id: &str,
-    ) -> Result<(String, String, Option<String>, Option<String>)> {
+    async fn session_project_id(&self, session_id: &str) -> Result<String> {
         let conn = self.db.acquire().await?;
         let mut statement = conn
-            .prepare(
-                "SELECT project_id, directory, workspace_id, path FROM session_v2 WHERE id = ?1",
-            )
+            .prepare("SELECT project_id FROM session_v2 WHERE id = ?1")
             .await?;
         let row = ox_db::optional(&mut statement, (session_id,)).await?;
         let Some(row) = row else {
             bail!("session {session_id} does not exist");
         };
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        Ok(row.get(0)?)
     }
 
     async fn enqueue(
@@ -337,7 +329,7 @@ impl PromptPort for ServerPrompt {
     fn prompt_session<'a>(&'a self, req: SessionPromptRequest<'a>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let automation = self.automation_project(&req.ticket).await?;
-            let (project_id, _, _, _) = self.session_row(req.session_id).await?;
+            let project_id = self.session_project_id(req.session_id).await?;
             ensure!(
                 project_id == automation.project_id,
                 "target session {} left the automation's project",
@@ -351,38 +343,28 @@ impl PromptPort for ServerPrompt {
     fn start_subagent<'a>(&'a self, req: SubagentRequest<'a>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let automation = self.automation_project(&req.ticket).await?;
-            let agent = ox_tools::agent::get(req.agent)
-                .ok_or_else(|| anyhow::anyhow!("unknown subagent {}", req.agent))?;
-            ensure!(
-                agent.mode == ox_tools::agent::Mode::Subagent,
-                "agent {} cannot run as a subagent",
-                req.agent
-            );
-            let (project_id, directory, workspace_id, subpath) =
-                self.session_row(req.parent_id).await?;
+            let project_id = self.session_project_id(req.parent_id).await?;
             ensure!(
                 project_id == automation.project_id,
                 "the parent session left the automation's project"
             );
-            self.bus
-                .publish(SessionEventData::SessionCreated {
-                    session_id: req.child_id.clone(),
-                    project_id,
-                    location: LocationRef {
-                        directory,
-                        workspace_id,
-                    },
-                    subpath,
-                    parent_id: Some(req.parent_id.to_owned()),
-                    slug: ox_schema::slug::create(),
+            let _ = create_child_session(
+                &self.db,
+                &self.bus,
+                ChildSessionSpec {
+                    parent_id: req.parent_id.to_owned(),
+                    session_id: Some(req.child_id.clone()),
+                    project_override: None,
                     title: Some(format!("automation {}", req.agent)),
                     agent: Some(req.agent.to_owned()),
-                    model: None,
-                    metadata: Some(SessionMetadata::default()),
-                    permissions: None,
+                    agent_constraint: AgentConstraint::SubagentOnly,
+                    model_policy: ChildModelPolicy::Explicit(None),
+                    metadata_policy: ChildMetadataPolicy::HostDefault,
+                    permissions_policy: ChildPermissionsPolicy::None,
                     version: env!("CARGO_PKG_VERSION").to_owned(),
-                })
-                .await?;
+                },
+            )
+            .await?;
             self.enqueue(&req.child_id, &req.message_id, req.text, req.unattended)
                 .await
         })
@@ -647,7 +629,7 @@ pub(crate) async fn run_now(
     }
 
     let run = ClaimedRun {
-        info: claimed.clone(),
+        info: claimed,
         late: false,
     };
     let actions = server_actions(state);
@@ -656,44 +638,11 @@ pub(crate) async fn run_now(
         Some(state.automation_grants.as_ref()),
         &limits,
     );
-    let result = actions.execute(&run, context).await;
-    let (success, output, state_value, terminal) = match result {
-        Ok(result) => (
-            result.success,
-            result
-                .output
-                .map(|output| bounded_output(&output, limits.output_bytes).into_owned()),
-            result.state,
-            result.terminal,
-        ),
-        Err(error) => (
-            false,
-            Some(bounded_output(&error.to_string(), limits.output_bytes).into_owned()),
-            None,
-            false,
-        ),
+    let result = match actions.execute(&run, context).await {
+        Ok(result) => result,
+        Err(error) => RunResult::failed(Some(error.to_string())),
     };
-    let one_shot = matches!(run.info.trigger, Trigger::At { .. }) || terminal;
-    let done = one_shot;
-    let completion = Completion {
-        id: &run.info.id,
-        run_count: run.info.run_count,
-        status: if done { Status::Done } else { Status::Active },
-        next_due_at: if done { None } else { run.info.next_due_at },
-        retry_at: None,
-        outcome: if success {
-            Outcome::Fired
-        } else {
-            Outcome::Failed
-        },
-        output,
-        state: state_value,
-        now_ms: now_millis(),
-        count_failure: false,
-        trigger: &run.info.trigger,
-        state_snapshot: run.info.state.as_ref(),
-        expires_snapshot: run.info.expires_at,
-    };
+    let completion = manual_completion(&run.info, result, limits.output_bytes, now_millis());
     let _ = store.finish(&completion).await?;
     drop(guard);
     let fresh = store

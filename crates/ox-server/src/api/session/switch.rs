@@ -4,6 +4,9 @@ use serde_json::{Map, Value, json};
 
 use ox_schema::event::SessionEventData;
 use ox_schema::support::ModelRef;
+use ox_tools::session_ops::{
+    SwitchError, switch_agent as switch_session_agent, switch_model as switch_session_model,
+};
 
 use super::response::{invalid_request, no_content, parse_body, session_not_found, unknown_error};
 use super::session_row::load_session;
@@ -102,37 +105,15 @@ pub(crate) async fn switch_agent(req: &mut Request, depot: &mut Depot, res: &mut
         invalid_request(res, "Missing agent");
         return;
     };
-    if ox_tools::agent::get(&agent).is_none() {
-        invalid_request(res, &format!("Unknown agent `{agent}`"));
-        return;
-    }
 
-    let session = match load_session(&app.db, &session_id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => {
-            session_not_found(res, &session_id);
-            return;
+    match switch_session_agent(&app.db, &app.bus, &session_id, &agent).await {
+        Ok(_) => no_content(res),
+        Err(SwitchError::UnknownAgent(agent)) => {
+            invalid_request(res, &format!("Unknown agent `{agent}`"));
         }
-        Err(error) => {
-            unknown_error(res, &error);
-            return;
-        }
-    };
-
-    if let Err(error) = app
-        .bus
-        .publish(SessionEventData::SessionAgentSelected {
-            session_id: session_id.clone(),
-            agent,
-            previous: session.agent,
-        })
-        .await
-    {
-        unknown_error(res, &error);
-        return;
+        Err(SwitchError::SessionNotFound(id)) => session_not_found(res, &id),
+        Err(SwitchError::Other(error)) => unknown_error(res, &error),
     }
-
-    no_content(res);
 }
 
 // ---------------------------------------------------------------------------
@@ -162,66 +143,14 @@ pub(crate) async fn switch_model(req: &mut Request, depot: &mut Depot, res: &mut
         return;
     };
 
-    let session = match load_session(&app.db, &session_id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => {
-            session_not_found(res, &session_id);
-            return;
+    match switch_session_model(&app.db, &app.bus, &session_id, model).await {
+        Ok(_) => no_content(res),
+        Err(SwitchError::UnknownAgent(agent)) => {
+            invalid_request(res, &format!("Unknown agent `{agent}`"));
         }
-        Err(error) => {
-            unknown_error(res, &error);
-            return;
-        }
-    };
-
-    let previous = session
-        .model
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<ModelRef>(raw).ok());
-
-    // Upstream `Session.switchModel`: no-op when the model is unchanged.
-    let unchanged = previous.as_ref().is_some_and(|current| {
-        current.provider_id == model.provider_id
-            && current.id == model.id
-            && variant_of(current) == variant_of(&model)
-    });
-    if unchanged {
-        no_content(res);
-        return;
+        Err(SwitchError::SessionNotFound(id)) => session_not_found(res, &id),
+        Err(SwitchError::Other(error)) => unknown_error(res, &error),
     }
-
-    // Normalize the variant the way `session.get` renders it
-    // (`variant ?? "default"`, session/info.ts) so the event, the projected
-    // row, and the `model-switched` message all carry a concrete variant.
-    let mut model = model;
-    if model.variant.is_none() {
-        model.variant = Some("default".to_owned());
-    }
-    let previous = previous.map(|mut current| {
-        if current.variant.is_none() {
-            current.variant = Some("default".to_owned());
-        }
-        current
-    });
-
-    if let Err(error) = app
-        .bus
-        .publish(SessionEventData::SessionModelSelected {
-            session_id: session_id.clone(),
-            model,
-            previous,
-        })
-        .await
-    {
-        unknown_error(res, &error);
-        return;
-    }
-
-    no_content(res);
-}
-
-fn variant_of(model: &ModelRef) -> &str {
-    model.variant.as_deref().unwrap_or("default")
 }
 
 // ---------------------------------------------------------------------------

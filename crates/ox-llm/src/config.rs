@@ -834,17 +834,32 @@ impl LlmConfig {
             if route.candidates.is_empty() {
                 anyhow::bail!("models.{id}.candidates is empty: list at least one candidate");
             }
+            let mut acp_candidates = 0usize;
             for candidate in &route.candidates {
                 if candidate.model.is_empty() {
                     anyhow::bail!("models.{id}: candidate model must not be empty");
                 }
-                if self.provider(&candidate.provider).is_none() {
+                let Some(provider) = self.provider(&candidate.provider) else {
                     anyhow::bail!(
                         "models.{id}: candidate provider `{}` is neither under [providers] nor a \
                          credential-resolved builtin",
                         candidate.provider
                     );
+                };
+                if provider.protocol() == Protocol::Acp {
+                    acp_candidates += 1;
                 }
+            }
+            if acp_candidates > 0 && route.candidates.len() > 1 {
+                if acp_candidates == route.candidates.len() {
+                    anyhow::bail!(
+                        "models.{id}: multiple ACP candidates are not supported in one route"
+                    );
+                }
+                anyhow::bail!(
+                    "models.{id}: cannot mix protocol = \"acp\" candidates with non-ACP candidates \
+                     in the same route"
+                );
             }
         }
         Ok(())

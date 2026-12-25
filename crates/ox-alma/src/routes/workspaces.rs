@@ -2,6 +2,8 @@
 //! Git status endpoints for Alma's sidebar and Artifact dock.
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use salvo::http::StatusCode;
 use salvo::prelude::*;
@@ -14,6 +16,7 @@ use crate::store;
 use crate::types::workspace_from_project;
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `GET /api/workspaces` -> `AlmaWorkspace[]`
 #[handler]
@@ -72,12 +75,15 @@ pub async fn create_workspace(req: &mut Request, depot: &mut Depot, res: &mut Re
         render_error(res, StatusCode::BAD_REQUEST, "missing path");
         return;
     };
-    let path = Path::new(body.path.trim());
-    if !path.is_dir() {
+    let trimmed = body.path.trim().to_owned();
+    let is_dir = tokio::fs::metadata(&trimmed)
+        .await
+        .is_ok_and(|meta| meta.is_dir());
+    if !is_dir {
         render_error(res, StatusCode::BAD_REQUEST, "directory does not exist");
         return;
     }
-    match ox_server::project::resolve_project(&alma.app.db, path).await {
+    match ox_server::project::resolve_project(&alma.app.db, Path::new(&trimmed)).await {
         Ok(resolved) => {
             let record = store::ProjectRecord {
                 id: resolved.id,
@@ -106,8 +112,10 @@ pub async fn git_is_repo(req: &mut Request, depot: &mut Depot, res: &mut Respons
         render_error(res, StatusCode::NOT_FOUND, "workspace not found");
         return;
     };
-    let is_repo =
-        project.vcs.as_deref() == Some("git") || Path::new(&project.worktree).join(".git").exists();
+    let is_repo = project.vcs.as_deref() == Some("git")
+        || tokio::fs::try_exists(Path::new(&project.worktree).join(".git"))
+            .await
+            .unwrap_or(false);
     res.render(Json(json!({ "isGitRepo": is_repo })));
 }
 
@@ -125,12 +133,23 @@ pub async fn git_status(req: &mut Request, depot: &mut Depot, res: &mut Response
         render_error(res, StatusCode::NOT_FOUND, "workspace not found");
         return;
     };
-    let output = Command::new("git")
-        .args(["status", "--porcelain=v1", "-b"])
-        .current_dir(&project.worktree)
-        .output()
-        .await;
-    let Ok(output) = output else {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain=v1",
+        "-b",
+    ])
+    .current_dir(&project.worktree)
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    let output = tokio::time::timeout(GIT_TIMEOUT, cmd.output()).await;
+    let Ok(Ok(output)) = output else {
         res.render(Json(json!({
             "isGitRepo": false, "branch": null, "upstream": null,
             "ahead": 0, "behind": 0, "staged": [], "unstaged": [], "conflicted": []
@@ -216,13 +235,30 @@ pub async fn list_workspace_files(req: &mut Request, depot: &mut Depot, res: &mu
     };
     let root = PathBuf::from(&project.worktree);
     let rel = req.query::<String>("path").unwrap_or_default();
-    let Some(target) = safe_join(&root, &rel) else {
-        render_error(res, StatusCode::BAD_REQUEST, "invalid path");
-        return;
-    };
+    let result = tokio::task::spawn_blocking(move || {
+        let (canon_root, target) = safe_join(&root, &rel)?;
+        Some(read_dir_nodes(&canon_root, &target).unwrap_or_default())
+    })
+    .await;
+    match result {
+        Ok(Some(entries)) => res.render(Json(entries)),
+        Ok(None) => render_error(res, StatusCode::BAD_REQUEST, "invalid path"),
+        Err(error) => render_error(res, StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
 
-    let entries = read_dir_nodes(&root, &target).unwrap_or_default();
-    res.render(Json(entries));
+enum ReadFileOutcome {
+    OutsideWorkspace,
+    NotFound,
+    TooLarge {
+        size: u64,
+    },
+    NotUtf8,
+    Ok {
+        content: String,
+        language: String,
+        size: u64,
+    },
 }
 
 /// `GET /api/workspaces/{id}/file?path=...` -> read one text file safely within workspace
@@ -244,38 +280,67 @@ pub async fn read_workspace_file(req: &mut Request, depot: &mut Depot, res: &mut
         return;
     };
     let root = PathBuf::from(&project.worktree);
-    let Some(target) = safe_join(&root, &rel) else {
-        render_error(res, StatusCode::BAD_REQUEST, "path outside workspace");
-        return;
-    };
-    let Ok(meta) = std::fs::metadata(&target) else {
-        render_error(res, StatusCode::NOT_FOUND, "file not found");
-        return;
-    };
-    if meta.len() > MAX_FILE_BYTES {
-        res.render(Json(json!({
-            "content": "",
-            "language": "",
-            "path": rel,
-            "size": meta.len(),
-            "tooLarge": true,
-        })));
-        return;
-    }
-    match std::fs::read_to_string(&target) {
-        Ok(content) => {
-            let ext = target
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or_default();
+    let rel_for_io = rel.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let Some((_canon_root, target)) = safe_join(&root, &rel_for_io) else {
+            return ReadFileOutcome::OutsideWorkspace;
+        };
+        let Ok(meta) = std::fs::metadata(&target) else {
+            return ReadFileOutcome::NotFound;
+        };
+        if meta.len() > MAX_FILE_BYTES {
+            return ReadFileOutcome::TooLarge { size: meta.len() };
+        }
+        match std::fs::read_to_string(&target) {
+            Ok(content) => {
+                let language = target
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                ReadFileOutcome::Ok {
+                    content,
+                    language,
+                    size: meta.len(),
+                }
+            }
+            Err(_) => ReadFileOutcome::NotUtf8,
+        }
+    })
+    .await;
+
+    match outcome {
+        Ok(ReadFileOutcome::OutsideWorkspace) => {
+            render_error(res, StatusCode::BAD_REQUEST, "path outside workspace");
+        }
+        Ok(ReadFileOutcome::NotFound) => {
+            render_error(res, StatusCode::NOT_FOUND, "file not found");
+        }
+        Ok(ReadFileOutcome::TooLarge { size }) => {
             res.render(Json(json!({
-                "content": content,
-                "language": ext,
+                "content": "",
+                "language": "",
                 "path": rel,
-                "size": meta.len(),
+                "size": size,
+                "tooLarge": true,
             })));
         }
-        Err(_) => render_error(res, StatusCode::BAD_REQUEST, "file is not readable UTF-8"),
+        Ok(ReadFileOutcome::NotUtf8) => {
+            render_error(res, StatusCode::BAD_REQUEST, "file is not readable UTF-8");
+        }
+        Ok(ReadFileOutcome::Ok {
+            content,
+            language,
+            size,
+        }) => {
+            res.render(Json(json!({
+                "content": content,
+                "language": language,
+                "path": rel,
+                "size": size,
+            })));
+        }
+        Err(error) => render_error(res, StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
 }
 
@@ -288,42 +353,51 @@ pub async fn fs_browse(req: &mut Request, res: &mut Response) {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.clone());
-    let target = std::fs::canonicalize(&requested).unwrap_or(requested);
-    let parent = target.parent().map(|p| p.to_string_lossy().into_owned());
     let show_hidden = req.query::<bool>("showHidden").unwrap_or(false);
 
-    let mut entries: Vec<Value> = Vec::new();
-    if let Ok(read_dir) = std::fs::read_dir(&target) {
-        for entry in read_dir.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if !ft.is_dir() {
-                continue;
+    let browse = tokio::task::spawn_blocking(move || {
+        let target = std::fs::canonicalize(&requested).unwrap_or(requested);
+        let parent = target.parent().map(|p| p.to_string_lossy().into_owned());
+        let mut entries: Vec<Value> = Vec::new();
+        if let Ok(read_dir) = std::fs::read_dir(&target) {
+            for entry in read_dir.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !show_hidden && name.starts_with('.') {
+                    continue;
+                }
+                entries.push(json!({
+                    "name": name,
+                    "path": entry.path().to_string_lossy(),
+                }));
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !show_hidden && name.starts_with('.') {
-                continue;
-            }
-            entries.push(json!({
-                "name": name,
-                "path": entry.path().to_string_lossy(),
-            }));
         }
-    }
-    entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        (target, parent, entries)
+    })
+    .await;
 
-    res.render(Json(json!({
-        "path": target.to_string_lossy(),
-        "parent": parent,
-        "home": home.to_string_lossy(),
-        "entries": entries,
-        "truncated": false,
-        "drives": false,
-    })));
+    match browse {
+        Ok((target, parent, entries)) => {
+            res.render(Json(json!({
+                "path": target.to_string_lossy(),
+                "parent": parent,
+                "home": home.to_string_lossy(),
+                "entries": entries,
+                "truncated": false,
+                "drives": false,
+            })));
+        }
+        Err(error) => render_error(res, StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
-fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
+fn safe_join(root: &Path, rel: &str) -> Option<(PathBuf, PathBuf)> {
     let canon_root = std::fs::canonicalize(root).ok()?;
     let trimmed = rel.trim_start_matches('/');
     let joined = if trimmed.is_empty() {
@@ -334,11 +408,10 @@ fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
     let canon_target = std::fs::canonicalize(joined).ok()?;
     canon_target
         .starts_with(&canon_root)
-        .then_some(canon_target)
+        .then_some((canon_root, canon_target))
 }
 
-fn read_dir_nodes(root: &Path, dir: &Path) -> Option<Vec<Value>> {
-    let canon_root = std::fs::canonicalize(root).ok()?;
+fn read_dir_nodes(canon_root: &Path, dir: &Path) -> Option<Vec<Value>> {
     let mut nodes = Vec::new();
     let read_dir = std::fs::read_dir(dir).ok()?;
     for entry in read_dir.flatten() {
@@ -348,7 +421,7 @@ fn read_dir_nodes(root: &Path, dir: &Path) -> Option<Vec<Value>> {
         }
         let path = entry.path();
         let rel = path
-            .strip_prefix(&canon_root)
+            .strip_prefix(canon_root)
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| name.clone());

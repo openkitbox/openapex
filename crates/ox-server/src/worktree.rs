@@ -29,7 +29,7 @@
 //!   project worktree settings, so unnamed roots land beside the checkout in
 //!   the same `.worktrees/` directory this repository's own workflow uses.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -55,27 +55,34 @@ const GIT_MUTATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The project's checkouts: the root first (no strategy), then the linked
 /// worktrees in git's order.
 pub(crate) async fn list(directory: &str) -> Vec<WorktreeDirectory> {
-    match git_worktrees(directory).await {
-        Some(paths) if !paths.is_empty() => paths
+    match porcelain_worktrees(Path::new(directory)).await {
+        Some(paths) => paths
             .into_iter()
             .enumerate()
             .map(|(index, path)| WorktreeDirectory {
-                directory: canonical(&path),
+                directory: path.display().to_string(),
                 strategy: (index > 0).then(|| "git".to_owned()),
             })
             .collect(),
-        _ => vec![WorktreeDirectory {
-            directory: canonical(directory),
+        None => vec![WorktreeDirectory {
+            directory: canonicalize_or_raw(PathBuf::from(directory))
+                .await
+                .display()
+                .to_string(),
             strategy: None,
         }],
     }
 }
 
-/// `git -C <directory> worktree list --porcelain`, mapped to absolute paths;
-/// `None` when git is missing, fails, or times out.
-async fn git_worktrees(directory: &str) -> Option<Vec<String>> {
+/// `git --no-optional-locks -C <directory> worktree list --porcelain`, mapped
+/// to canonicalized paths (falling back to the raw path when canonicalization
+/// fails); `None` when git is missing, fails, times out, or reports no entries.
+pub(crate) async fn porcelain_worktrees(directory: &Path) -> Option<Vec<PathBuf>> {
     let running = tokio::process::Command::new("git")
-        .args(["-C", directory, "worktree", "list", "--porcelain"])
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(directory)
+        .args(["worktree", "list", "--porcelain"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -88,20 +95,24 @@ async fn git_worktrees(directory: &str) -> Option<Vec<String>> {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let paths: Vec<String> = text
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("worktree ")
-                .map(|path| path.trim().to_owned())
-        })
-        .collect();
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        if let Some(raw) = line.strip_prefix("worktree ") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                paths.push(canonicalize_or_raw(PathBuf::from(trimmed)).await);
+            }
+        }
+    }
     (!paths.is_empty()).then_some(paths)
 }
 
-/// Absolute, symlink-resolved form used by the endpoint and `directory_of`.
-fn canonical(directory: &str) -> String {
-    let path = PathBuf::from(directory);
-    path.canonicalize().unwrap_or(path).display().to_string()
+/// Resolve symlinks asynchronously, falling back to `path` on error.
+async fn canonicalize_or_raw(path: PathBuf) -> PathBuf {
+    match tokio::fs::canonicalize(&path).await {
+        Ok(resolved) => resolved,
+        Err(_) => path,
+    }
 }
 
 /// Upstream `Worktree.CreateInput` minus the strategy/config fields ox has no
@@ -191,7 +202,7 @@ pub(crate) async fn create(root: &str, input: CreateInput) -> Result<String, Fai
             stderr
         }));
     }
-    Ok(canonical(&target))
+    Ok(canonicalize_or_raw(directory).await.display().to_string())
 }
 
 /// Remove a linked checkout, reporting `forceRequired` when git refuses because
@@ -201,7 +212,10 @@ pub(crate) async fn remove(directory: &str, force: bool) -> Result<(), Failure> 
     let repository = git_toplevel(directory)
         .await
         .ok_or_else(|| Failure::message(format!("Not a git repository: {directory}")))?;
-    let target = canonical(directory);
+    let target = canonicalize_or_raw(PathBuf::from(directory))
+        .await
+        .display()
+        .to_string();
     let mut args = vec!["worktree", "remove"];
     if force {
         args.push("--force");

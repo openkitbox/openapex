@@ -7,7 +7,9 @@ use ox_core::checkpoint_window::{self, CheckpointWindow};
 use ox_core::event_bus::EventBus;
 use ox_db::Db;
 use ox_schema::event::SessionEventData;
+use ox_schema::inbox::{Delivery, Item, SyntheticPayload};
 use ox_schema::message::CompactionReason;
+use ox_schema::support::ForkBoundary;
 
 const SESSION: &str = "ses_quiet_fold";
 
@@ -599,5 +601,143 @@ async fn running_compaction_fails_closed() {
         count_rows(&db, "compaction", Some("running")).await,
         1,
         "the in-flight compaction row must be untouched"
+    );
+}
+
+#[tokio::test]
+async fn publish_fork_with_notice_scrubs_persisted_events_and_keeps_atomic_sequence() {
+    let db = seeded_session().await;
+    let bus = EventBus::new(db.clone());
+    let mut rx = bus.subscribe();
+
+    let forked = "ses_quiet_fold_forked";
+    let fork_secret = "Bearer sk-ant-api03-1234567890abcdef1234567890";
+    let notice_secret = "sk-ant-api03-abcdef1234567890abcdef1234567890";
+
+    let fork = SessionEventData::SessionForked {
+        session_id: forked.to_owned(),
+        parent_id: SESSION.to_owned(),
+        boundary: ForkBoundary::Through {
+            message_id: format!("msg_user_{LAST_ROW}"),
+        },
+        instructions: Some(serde_json::json!({
+            "auth": format!("Authorization: {fork_secret}")
+        })),
+        instruction_entries: None,
+    };
+    let notice = SessionEventData::InboxEnqueued {
+        session_id: forked.to_owned(),
+        inbox_id: format!("msg_fork_notice_{forked}"),
+        item: Item::Synthetic {
+            payload: SyntheticPayload {
+                text: format!("Forked with {notice_secret}"),
+                description: Some("Fork notice".to_owned()),
+                metadata: None,
+            },
+            delivery: Delivery::Steer,
+        },
+    };
+
+    bus.publish_fork_with_notice(fork, notice)
+        .await
+        .expect("publish fork with notice");
+
+    // Verify raw persisted rows in `event` are scrubbed and sequenced atomically.
+    let conn = db.acquire().await.expect("connection pool");
+    let mut rows = conn
+        .query(
+            "SELECT seq, type, data FROM event WHERE aggregate_id = ?1 ORDER BY seq ASC",
+            [forked],
+        )
+        .await
+        .expect("query persisted fork events");
+    let mut persisted = Vec::new();
+    while let Some(row) = rows.next().await.expect("next persisted fork event") {
+        persisted.push((
+            row.get::<i64>(0).expect("seq"),
+            row.get::<String>(1).expect("type"),
+            row.get::<String>(2).expect("data"),
+        ));
+    }
+    drop(rows);
+    drop(conn);
+
+    assert_eq!(persisted.len(), 2, "fork and notice commit as two rows");
+    assert_eq!(persisted[0].0, 0);
+    assert_eq!(persisted[0].1, "session.forked@v2");
+    assert!(
+        !persisted[0].2.contains(fork_secret),
+        "fork event.data must not persist raw secret"
+    );
+    assert!(
+        persisted[0].2.contains("Bearer [REDACTED_SECRET]"),
+        "fork event.data must contain scrubbed placeholder"
+    );
+
+    assert_eq!(persisted[1].0, 1);
+    assert_eq!(persisted[1].1, "session.inbox.enqueued@v1");
+    assert!(
+        !persisted[1].2.contains(notice_secret),
+        "notice event.data must not persist raw secret"
+    );
+    assert!(
+        persisted[1].2.contains("[REDACTED_SECRET]"),
+        "notice event.data must contain scrubbed placeholder"
+    );
+
+    // Verify `event_log` replay preserves atomic sequence numbers and redacted payloads.
+    let replayed = bus
+        .event_log(forked, -1, 10)
+        .await
+        .expect("replay fork event log");
+    assert_eq!(replayed.len(), 2);
+    assert_eq!(replayed[0].kind, "session.forked");
+    assert_eq!(replayed[0].durable.as_ref().expect("fork durable").seq, 0);
+    assert_eq!(
+        replayed[0].durable.as_ref().expect("fork durable").version,
+        2
+    );
+    assert_eq!(
+        replayed[0].data["instructions"]["auth"],
+        "Authorization: Bearer [REDACTED_SECRET]"
+    );
+
+    assert_eq!(replayed[1].kind, "session.inbox.enqueued");
+    assert_eq!(replayed[1].durable.as_ref().expect("notice durable").seq, 1);
+    assert_eq!(
+        replayed[1]
+            .durable
+            .as_ref()
+            .expect("notice durable")
+            .version,
+        1
+    );
+    assert_eq!(
+        replayed[1].data["item"]["payload"]["text"],
+        "Forked with [REDACTED_SECRET]"
+    );
+
+    // Verify live broadcast matches the scrubbed fork + notice sequence.
+    let live_fork = rx.try_recv().expect("live fork broadcast");
+    let live_notice = rx.try_recv().expect("live notice broadcast");
+    assert_eq!(
+        live_fork.durable.as_ref().expect("live fork durable").seq,
+        0
+    );
+    assert_eq!(
+        live_fork.data["instructions"]["auth"],
+        "Authorization: Bearer [REDACTED_SECRET]"
+    );
+    assert_eq!(
+        live_notice
+            .durable
+            .as_ref()
+            .expect("live notice durable")
+            .seq,
+        1
+    );
+    assert_eq!(
+        live_notice.data["item"]["payload"]["text"],
+        "Forked with [REDACTED_SECRET]"
     );
 }

@@ -101,7 +101,7 @@ impl Backend {
         Ok(None)
     }
 
-    async fn start(http: Client, config: Config) -> Result<Self> {
+    async fn start(http: Client, mut config: Config) -> Result<Self> {
         use salvo::conn::Listener as _;
 
         // Bind before composing so a bind failure cannot leave an open DB or children.
@@ -112,6 +112,7 @@ impl Backend {
         let addr = acceptor
             .local_addr()
             .context("ox acp: reading the bound port failed")?;
+        config.listen = addr.to_string();
         let (state, router) = ox_server::compose(config)
             .await
             .context("ox acp: composing the in-process server failed")?;

@@ -39,11 +39,15 @@ pub(crate) use control::{
     permission_reply, synthetic, wait_idle,
 };
 pub(crate) use environment::set as set_environment;
+pub use inbox::{AdmitError, admit_user_prompt};
 pub(crate) use inbox::{inbox_cancel, inbox_list, inbox_update};
-pub use lifecycle::delete_session_tree;
+pub use lifecycle::{
+    CreatedRootSession, RootSessionSpec, create_root_session, delete_session_tree,
+};
 pub(crate) use lifecycle::{create, fork, get, remove, update};
 pub(crate) use listing::list;
 pub(crate) use memory::{memory_clear, memory_get, memory_set};
+pub use message::load_message_with_overlays;
 pub(crate) use message::{load_message_row, message_get, message_list};
 pub(crate) use prompting::prompt;
 pub(crate) use response::{invalid_request, message_not_found, session_not_found, unknown_error};

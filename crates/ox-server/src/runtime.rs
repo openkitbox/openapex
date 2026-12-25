@@ -15,9 +15,10 @@
 //! 2. join the runner (actors and their auxiliary work);
 //! 3. stop and join the composition's shell domain (processes, pumps, sinks);
 //! 4. join the maintenance/startup producers;
-//! 5. cancel and join every MCP event subscription task;
-//! 6. shut every MCP hub this composition created down and join the transport
-//!    cleanup they handed to [`Transports`];
+//! 5. seal, cancel, and join every MCP event subscription task owned by this
+//!    composition;
+//! 6. shut every MCP hub and ACP hub this composition created down and join
+//!    the transport cleanup they handed to [`Transports`];
 //! 7. await the database's own drop-time rollback cleanup, and only then
 //!    report success.
 //!
@@ -48,6 +49,11 @@ pub struct Runtime {
     /// replaced or never installed, so a possibly-dropped hub's transports are
     /// still shut down through [`Transports`].
     hubs: Mutex<Vec<Arc<Hub>>>,
+    /// Every ACP provider hub this composition currently tracks, sealed once
+    /// shutdown drains it so late reloads cannot leak child processes.
+    acp_hubs: Mutex<AcpHubSet>,
+    /// Composition-scoped MCP event subscription registry.
+    mcp_events: Arc<crate::api::mcp_events::Registry>,
     transports: Arc<Transports>,
     /// Runs the supervision job once; every caller observes the same report.
     supervision: Supervision,
@@ -59,18 +65,17 @@ struct TaskSet {
     handles: Vec<JoinHandle<()>>,
 }
 
+#[derive(Default)]
+struct AcpHubSet {
+    sealed: bool,
+    hubs: Vec<Arc<ox_acp_client::AcpHub>>,
+}
+
 impl Runtime {
     /// A fresh composition scope: open admissions, nothing adopted.
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            stop: CancellationToken::new(),
-            closed: AtomicBool::new(false),
-            tasks: Mutex::new(TaskSet::default()),
-            hubs: Mutex::new(Vec::new()),
-            transports: Arc::new(Transports::new()),
-            supervision: Supervision::new(),
-        })
+        Arc::new(Self::default())
     }
 
     /// The stop signal maintenance producers watch. Cancelled once by
@@ -92,6 +97,12 @@ impl Runtime {
         &self.transports
     }
 
+    /// Composition-scoped MCP event subscription registry.
+    #[must_use]
+    pub(crate) fn mcp_events(&self) -> &Arc<crate::api::mcp_events::Registry> {
+        &self.mcp_events
+    }
+
     /// Create one hub whose transport cleanup belongs to this composition.
     #[must_use]
     pub fn new_hub(self: &Arc<Self>) -> Arc<Hub> {
@@ -101,6 +112,34 @@ impl Runtime {
             .unwrap_or_else(|poison| poison.into_inner())
             .push(Arc::clone(&hub));
         hub
+    }
+
+    /// Track an ACP hub so [`Runtime::shutdown`] reaps its child processes
+    /// once all runner actors have drained. Returns `Err(hub)` if shutdown has
+    /// already sealed the set so callers shut the late hub down immediately.
+    pub(crate) fn own_acp_hub(
+        &self,
+        hub: Arc<ox_acp_client::AcpHub>,
+    ) -> Result<(), Arc<ox_acp_client::AcpHub>> {
+        let mut set = self
+            .acp_hubs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if set.sealed {
+            return Err(hub);
+        }
+        set.hubs.push(hub);
+        Ok(())
+    }
+
+    /// Stop tracking an ACP hub that was retired on reload or failed to
+    /// install, preventing unbounded growth across reloads.
+    pub(crate) fn remove_acp_hub(&self, hub: &Arc<ox_acp_client::AcpHub>) {
+        let mut set = self
+            .acp_hubs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        set.hubs.retain(|entry| !Arc::ptr_eq(entry, hub));
     }
 
     /// Adopt a spawned producer. Adoption must happen while the task is being
@@ -266,12 +305,13 @@ impl Runtime {
         if let Err(error) = tools.jobs.shutdown().await {
             record(error);
         }
-        // 5. Subscription tasks are owned by the process-wide registry, not by
-        // a hub's task set. Cancel and join them before their hub and database
-        // disappear; stop_all aborts a task that ignores cancellation.
-        crate::api::mcp_events::shared().stop_all().await;
-        // 6. Every hub this composition created: current, retired and never
-        // installed alike. Shutting them down awaits each transport's IO.
+        // 5. Subscription tasks belong to this composition's registry. Seal,
+        // cancel, and join them before hubs and database disappear; any task
+        // that ignores cancellation is aborted.
+        self.mcp_events.seal_and_stop_all().await;
+        // 6. Every MCP hub and ACP hub this composition created: current,
+        // retired and never installed alike. Shutting them down awaits each
+        // transport's IO and reaps any spawned child processes.
         let hubs: Vec<Arc<Hub>> = std::mem::take(
             &mut *self
                 .hubs
@@ -285,6 +325,17 @@ impl Runtime {
         }
         if let Err(error) = self.transports.seal_and_join().await {
             record(anyhow::anyhow!(error));
+        }
+        let acp_hubs = {
+            let mut set = self
+                .acp_hubs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            set.sealed = true;
+            std::mem::take(&mut set.hubs)
+        };
+        for hub in acp_hubs {
+            hub.shutdown().await;
         }
         // 7. Drop-time rollback cleanup belongs to the database, and only now
         // is every user of it gone.
@@ -300,13 +351,15 @@ impl Runtime {
 
 impl Default for Runtime {
     fn default() -> Self {
-        // `Runtime` is shared as an `Arc`; this exists so `AppState`'s builder
-        // can use `unwrap_or_default` in tests that inject their own.
+        // `Runtime` is shared as an `Arc`; `Runtime::new` delegates here so
+        // initialization has a single producer.
         Self {
             stop: CancellationToken::new(),
             closed: AtomicBool::new(false),
             tasks: Mutex::new(TaskSet::default()),
             hubs: Mutex::new(Vec::new()),
+            acp_hubs: Mutex::new(AcpHubSet::default()),
+            mcp_events: Arc::new(crate::api::mcp_events::Registry::default()),
             transports: Arc::new(Transports::new()),
             supervision: Supervision::new(),
         }

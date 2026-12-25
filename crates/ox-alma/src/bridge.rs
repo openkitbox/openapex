@@ -5,8 +5,8 @@
 //! correlation/deduplication so Alma's `DeltaAccumulator` and optimistic send
 //! reconciliation behave identically to native `alma-server`.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
 use serde_json::{Map, Value, json};
@@ -27,6 +27,43 @@ use crate::types::{
 };
 
 const BROADCAST_CAPACITY: usize = 512;
+
+/// Maximum number of `(optimisticId, messageId)` correlations retained in
+/// memory before evicting the oldest entries in FIFO order.
+pub const MAX_OPTIMISTIC_ENTRIES: usize = 2048;
+
+#[derive(Default)]
+struct OptimisticCache {
+    seen_optimistic: HashSet<String>,
+    by_message: HashMap<String, String>,
+    order: VecDeque<(String, String)>,
+}
+
+impl OptimisticCache {
+    fn register(&mut self, optimistic_id: &str, message_id: &str, max_entries: usize) -> bool {
+        if self.seen_optimistic.contains(optimistic_id) {
+            return false;
+        }
+        while self.order.len() >= max_entries {
+            if let Some((old_opt, old_msg)) = self.order.pop_front() {
+                self.seen_optimistic.remove(&old_opt);
+                if self.by_message.get(&old_msg).map(String::as_str) == Some(old_opt.as_str()) {
+                    self.by_message.remove(&old_msg);
+                }
+            }
+        }
+        let opt = optimistic_id.to_owned();
+        let msg = message_id.to_owned();
+        self.seen_optimistic.insert(opt.clone());
+        self.by_message.insert(msg.clone(), opt.clone());
+        self.order.push_back((opt, msg));
+        true
+    }
+
+    fn optimistic_id_for(&self, message_id: &str) -> Option<String> {
+        self.by_message.get(message_id).cloned()
+    }
+}
 
 /// Tracks active streaming state for one assistant message so every emitted
 /// [`AlmaDelta`] carries a strictly increasing `seq` under a stable `streamEpoch`.
@@ -71,10 +108,8 @@ pub struct StreamHub {
     approvals_tx: broadcast::Sender<String>,
     settings_tx: broadcast::Sender<String>,
     active_streams: DashMap<String, ActiveStream>,
-    /// Maps `ox` message/inbox ID -> client `optimisticId`.
-    optimistic_by_msg: DashMap<String, String>,
-    /// Deduplicates retried client sends carrying the same `optimisticId`.
-    seen_optimistic: DashMap<String, String>,
+    /// Bounded FIFO cache correlating `optimisticId` <-> `ox` message/inbox ID.
+    optimistic: Mutex<OptimisticCache>,
 }
 
 impl StreamHub {
@@ -88,8 +123,7 @@ impl StreamHub {
             approvals_tx,
             settings_tx,
             active_streams: DashMap::new(),
-            optimistic_by_msg: DashMap::new(),
-            seen_optimistic: DashMap::new(),
+            optimistic: Mutex::new(OptimisticCache::default()),
         })
     }
 
@@ -112,22 +146,21 @@ impl StreamHub {
     /// Returns `false` if this `optimisticId` was already accepted (duplicate resend).
     #[must_use]
     pub fn register_optimistic(&self, optimistic_id: &str, message_id: &str) -> bool {
-        if self.seen_optimistic.contains_key(optimistic_id) {
-            return false;
-        }
-        self.seen_optimistic
-            .insert(optimistic_id.to_owned(), message_id.to_owned());
-        self.optimistic_by_msg
-            .insert(message_id.to_owned(), optimistic_id.to_owned());
-        true
+        let mut cache = self
+            .optimistic
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cache.register(optimistic_id, message_id, MAX_OPTIMISTIC_ENTRIES)
     }
 
     /// Look up the client `optimisticId` associated with an `ox` message ID.
     #[must_use]
     pub fn optimistic_id_for(&self, message_id: &str) -> Option<String> {
-        self.optimistic_by_msg
-            .get(message_id)
-            .map(|entry| entry.value().clone())
+        let cache = self
+            .optimistic
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cache.optimistic_id_for(message_id)
     }
 
     /// Return `(streamEpoch, lastSeq)` if `message_id` is currently streaming.

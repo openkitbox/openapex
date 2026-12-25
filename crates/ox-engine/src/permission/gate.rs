@@ -50,6 +50,19 @@ pub enum ExternalDecision {
     Cancelled,
 }
 
+impl ExternalDecision {
+    #[must_use]
+    fn into_decision(self, tool: &str) -> Decision {
+        match self {
+            Self::AllowOnce | Self::AllowAlways => Decision::Allow,
+            Self::Deny(reason) => Decision::Deny(reason),
+            Self::Cancelled => Decision::Deny(format!(
+                "Permission for `{tool}` was not granted: the turn was interrupted."
+            )),
+        }
+    }
+}
+
 /// Inputs for authorizing a tool call originated by an external runtime (ACP).
 pub(crate) struct ExternalAuthorizeParams<'a> {
     pub config: &'a Config,
@@ -137,6 +150,22 @@ pub(crate) struct AuthorizeParams<'a> {
     /// tool-name resource instead of parsing built-in arguments.
     pub is_mcp: bool,
     pub cancellation: &'a CancellationToken,
+}
+
+struct CoreAuthorizeParams<'a> {
+    config: &'a Config,
+    agent: &'static ox_tools::agent::Agent,
+    session_id: &'a str,
+    directory: &'a Path,
+    tool: &'a str,
+    action: &'a str,
+    resources: &'a [String],
+    save: &'a [String],
+    floor_key: &'a str,
+    floor_args: &'a str,
+    source: Option<SourceRef>,
+    unattended: Option<&'a [Rule]>,
+    cancellation: &'a CancellationToken,
 }
 
 struct AskParams<'a> {
@@ -336,19 +365,94 @@ impl PermissionService {
         let Some(extraction) = extract(tool, input, directory, is_mcp) else {
             return Decision::Allow;
         };
+        let raw_input = input.to_string();
+        Box::pin(self.authorize_core(CoreAuthorizeParams {
+            config,
+            agent,
+            session_id,
+            directory,
+            tool,
+            action: extraction.action,
+            resources: &extraction.resources,
+            save: &extraction.save,
+            floor_key: tool,
+            floor_args: &raw_input,
+            source,
+            unattended,
+            cancellation,
+        }))
+        .await
+        .into_decision(tool)
+    }
+
+    /// Authorize a tool call initiated by an external runtime (such as an ACP
+    /// agent) using the exact same rule layers, saved approvals, and pending
+    /// UI prompt lifecycle as built-in tools.
+    pub(crate) async fn authorize_external(
+        &self,
+        params: ExternalAuthorizeParams<'_>,
+    ) -> ExternalDecision {
+        let ExternalAuthorizeParams {
+            config,
+            agent,
+            session_id,
+            directory,
+            tool,
+            action,
+            resources,
+            save,
+            raw_input,
+            source,
+            unattended,
+            cancellation,
+        } = params;
+        Box::pin(self.authorize_core(CoreAuthorizeParams {
+            config,
+            agent,
+            session_id,
+            directory,
+            tool,
+            action,
+            resources,
+            save,
+            floor_key: action,
+            floor_args: raw_input,
+            source,
+            unattended,
+            cancellation,
+        }))
+        .await
+    }
+
+    async fn authorize_core(&self, params: CoreAuthorizeParams<'_>) -> ExternalDecision {
+        let CoreAuthorizeParams {
+            config,
+            agent,
+            session_id,
+            directory,
+            tool,
+            action,
+            resources,
+            save,
+            floor_key,
+            floor_args,
+            source,
+            unattended,
+            cancellation,
+        } = params;
         let Ok(mut facts) = self.session_facts(session_id).await else {
-            return Decision::Deny(format!(
+            return ExternalDecision::Deny(format!(
                 "Permission for `{tool}` was refused: the session could not be read."
             ));
         };
         let Ok(saved) = self.saved.rules(&facts.project_id).await else {
-            return Decision::Deny(format!(
+            return ExternalDecision::Deny(format!(
                 "Permission for `{tool}` was refused: saved approvals could not be read."
             ));
         };
-        let floor = config.permissions.tool_floor(tool, &input.to_string());
+        let floor = config.permissions.tool_floor(floor_key, floor_args);
         if floor == Some(Permission::Deny) {
-            return Decision::Deny(format!(
+            return ExternalDecision::Deny(format!(
                 "Tool `{tool}` is denied by the permissions configuration; it was not run."
             ));
         }
@@ -380,105 +484,8 @@ impl PermissionService {
             session: Arc::new(std::mem::take(&mut facts.rules)),
         };
         let layer_refs = layers.as_slices();
-        let mut effect = evaluate(
-            &layer_refs,
-            &saved,
-            unattended,
-            extraction.action,
-            &extraction.resources,
-        );
-        // The ox-specific `[permissions.tools]` floor can only tighten.
-        if floor == Some(Permission::Ask) && effect == Effect::Allow {
-            effect = Effect::Ask;
-        }
-        match effect {
-            Effect::Allow => Decision::Allow,
-            Effect::Deny => Decision::Deny(format!(
-                "Permission for `{tool}` was denied by the configured rules; it was not run."
-            )),
-            Effect::Ask if unattended.is_some() => Decision::Deny(format!(
-                "Permission for `{tool}` was denied: this unattended run has no matching allow rule."
-            )),
-            Effect::Ask => {
-                self.ask(AskParams {
-                    session_id,
-                    facts: &facts,
-                    directory,
-                    tool,
-                    action: extraction.action,
-                    resources: &extraction.resources,
-                    save: &extraction.save,
-                    source,
-                    layers,
-                    floor,
-                    cancellation,
-                })
-                .await
-            }
-        }
-    }
-
-    /// Authorize a tool call initiated by an external runtime (such as an ACP
-    /// agent) using the exact same rule layers, saved approvals, and pending
-    /// UI prompt lifecycle as built-in tools.
-    pub(crate) async fn authorize_external(
-        &self,
-        params: ExternalAuthorizeParams<'_>,
-    ) -> ExternalDecision {
-        let ExternalAuthorizeParams {
-            config,
-            agent,
-            session_id,
-            directory,
-            tool,
-            action,
-            resources,
-            save,
-            raw_input,
-            source,
-            unattended,
-            cancellation,
-        } = params;
-        let Ok(mut facts) = self.session_facts(session_id).await else {
-            return ExternalDecision::Deny(format!(
-                "Permission for `{tool}` was refused: the session could not be read."
-            ));
-        };
-        let Ok(saved) = self.saved.rules(&facts.project_id).await else {
-            return ExternalDecision::Deny(format!(
-                "Permission for `{tool}` was refused: saved approvals could not be read."
-            ));
-        };
-        let floor = config.permissions.tool_floor(action, raw_input);
-        if floor == Some(Permission::Deny) {
-            return ExternalDecision::Deny(format!(
-                "Tool `{tool}` is denied by the permissions configuration; it was not run."
-            ));
-        }
-
-        let mut config_rules = config.permissions.rules.clone();
-        let fallback = match config.permissions.default {
-            Permission::Allow => Some(Effect::Allow),
-            Permission::Deny => Some(Effect::Deny),
-            Permission::Ask => None,
-        };
-        if let Some(effect) = fallback {
-            config_rules.insert(
-                0,
-                Rule {
-                    action: "*".to_owned(),
-                    resource: "*".to_owned(),
-                    effect,
-                },
-            );
-        }
-        let layers = Layers {
-            agent: agent.permissions,
-            config: Arc::new(config_rules),
-            session: Arc::new(std::mem::take(&mut facts.rules)),
-        };
-        let layer_refs = layers.as_slices();
         let mut effect = evaluate(&layer_refs, &saved, unattended, action, resources);
+        // The ox-specific `[permissions.tools]` floor can only tighten.
         if floor == Some(Permission::Ask) && effect == Effect::Allow {
             effect = Effect::Ask;
         }
@@ -491,7 +498,7 @@ impl PermissionService {
                 "Permission for `{tool}` was denied: this unattended run has no matching allow rule."
             )),
             Effect::Ask => {
-                self.ask_external(AskParams {
+                Box::pin(self.ask_external(AskParams {
                     session_id,
                     facts: &facts,
                     directory,
@@ -503,7 +510,7 @@ impl PermissionService {
                     layers,
                     floor,
                     cancellation,
-                })
+                }))
                 .await
             }
         }
@@ -539,17 +546,6 @@ impl PermissionService {
             parent_id: row.get(1)?,
             rules,
         })
-    }
-
-    async fn ask(&self, params: AskParams<'_>) -> Decision {
-        let tool = params.tool;
-        match self.ask_external(params).await {
-            ExternalDecision::AllowOnce | ExternalDecision::AllowAlways => Decision::Allow,
-            ExternalDecision::Deny(reason) => Decision::Deny(reason),
-            ExternalDecision::Cancelled => Decision::Deny(format!(
-                "Permission for `{tool}` was not granted: the turn was interrupted."
-            )),
-        }
     }
 
     async fn ask_external(&self, params: AskParams<'_>) -> ExternalDecision {

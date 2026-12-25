@@ -137,6 +137,7 @@ pub fn run(options: TuiOptions) -> Result<()> {
             cwd: directory,
         }),
         resume_token: None,
+        updater: None,
     };
     // The TUI runs its tasks on the runtime it is entered under.
     let _guard = runtime.enter();

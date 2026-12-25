@@ -356,6 +356,28 @@ fn handle_is_active(handle: &SessionHandle) -> bool {
     lock(&handle.activity).current.is_some()
 }
 
+/// Wait until a captured session handle has no work scheduled or in flight.
+/// Returns at once for `None` or an idle handle; otherwise parks on the
+/// handle's settle notification and re-checks on every wake-up. The
+/// notification is armed *before* the activity check, so a busy period that
+/// settles between the check and the await is not missed. Because the handle
+/// is captured once up front, `forget_session` removing the registry entry
+/// while an actor is still active cannot end the wait prematurely.
+async fn wait_handle_idle(handle: Option<SessionHandle>) {
+    let Some(handle) = handle else {
+        return;
+    };
+    loop {
+        let settled = handle.settled.notified();
+        tokio::pin!(settled);
+        settled.as_mut().enable();
+        if !handle_is_active(&handle) {
+            return;
+        }
+        settled.await;
+    }
+}
+
 /// A fresh registry entry: channels and flags only, idle-clock current.
 fn new_session_handle() -> SessionHandle {
     let (tx, rx) = mpsc::channel(MAILBOX_CAPACITY);
@@ -618,30 +640,21 @@ impl Runner {
     }
 
     /// Resolve once the session has no work scheduled or in flight. Returns
-    /// at once for an idle or unknown session; otherwise parks on the entry's
-    /// settle notification and re-checks on every wake-up. The notification
-    /// is armed *before* the activity check, so a busy period that settles
-    /// between the check and the await is not missed.
-    pub async fn wait_idle(&self, session_id: &str) {
-        loop {
-            // Clone out of the shard guard: parking while holding a DashMap
-            // read guard would block the actor's own `entry` call.
-            let Some(handle) = self
-                .inner
-                .sessions
-                .get(session_id)
-                .map(|entry| entry.clone())
-            else {
-                return;
-            };
-            let settled = handle.settled.notified();
-            tokio::pin!(settled);
-            settled.as_mut().enable();
-            if !handle_is_active(&handle) {
-                return;
-            }
-            settled.await;
-        }
+    /// at once for an idle or unknown session; otherwise captures the live
+    /// handle up front and parks on its settle notification so `forget_session`
+    /// during an active run cannot mark the wait idle early.
+    pub fn wait_idle(
+        &self,
+        session_id: &str,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        // Clone out of the shard guard once up front: parking while holding a
+        // DashMap read guard would block the actor's own `entry` call.
+        let handle = self
+            .inner
+            .sessions
+            .get(session_id)
+            .map(|entry| entry.clone());
+        wait_handle_idle(handle)
     }
 
     /// Whether any session has work scheduled or in flight.
@@ -1356,12 +1369,14 @@ fn agent_of(parent_id: Option<&str>, agent: Option<&str>) -> &'static Agent {
     resolved
 }
 
-/// Resolve the session's agent + model (`context.resolveModel`): the projected
-/// selection when set, else the config's default model (`default_model`,
+/// Resolve the session's effective runtime agent + model
+/// (`context.resolveModel`): the projected selection resolved through
+/// [`agent_of`] (so child sessions never run a primary agent), and the
+/// projected model when set, else the config's default model (`default_model`,
 /// falling back to the first catalogue entry). A catalogue with no resolvable
 /// entry is an error, not a placeholder identity.
 ///
-/// Shared state, shared reader: the turn loop, compaction and title
+/// Shared state, shared reader: the turn loop, generate, compaction and title
 /// generation all ask the same question, so the resolver lives here rather
 /// than in any one caller.
 pub(crate) async fn resolve_selection(
@@ -1369,20 +1384,24 @@ pub(crate) async fn resolve_selection(
     session_id: &str,
     config: &Config,
     model_catalog: &ox_llm::model_catalog::ModelCatalog,
-) -> Result<(String, ox_schema::support::ModelRef)> {
-    let row: Option<(Option<String>, Option<String>)> = {
+) -> Result<(&'static Agent, ox_schema::support::ModelRef)> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = {
         let conn = db.acquire().await?;
         let mut stmt = conn
-            .prepare("SELECT agent, model FROM session_v2 WHERE id = ?1")
+            .prepare("SELECT parent_id, agent, model FROM session_v2 WHERE id = ?1")
             .await?;
         ox_db::optional(&mut stmt, [session_id])
             .await?
             .map(|row| -> Result<_> {
-                Ok((row.get::<Option<String>>(0)?, row.get::<Option<String>>(1)?))
+                Ok((
+                    row.get::<Option<String>>(0)?,
+                    row.get::<Option<String>>(1)?,
+                    row.get::<Option<String>>(2)?,
+                ))
             })
             .transpose()?
     };
-    let Some((agent, model)) = row else {
+    let Some((parent_id, agent, model)) = row else {
         bail!("session `{session_id}` is not projected");
     };
     let model = match model.and_then(|raw| serde_json::from_str(&raw).ok()) {
@@ -1398,10 +1417,7 @@ pub(crate) async fn resolve_selection(
             ),
         },
     };
-    Ok((
-        agent.unwrap_or_else(|| agent::DEFAULT_AGENT.to_owned()),
-        model,
-    ))
+    Ok((agent_of(parent_id.as_deref(), agent.as_deref()), model))
 }
 
 // ---------------------------------------------------------------------------
@@ -1515,20 +1531,7 @@ impl ox_tools::subagent::SubagentSpawner for WeakRunner {
             .0
             .upgrade()
             .and_then(|inner| inner.sessions.get(session_id).map(|entry| entry.clone()));
-        Box::pin(async move {
-            let Some(handle) = handle else {
-                return;
-            };
-            loop {
-                let notified = handle.settled.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if !handle_is_active(&handle) {
-                    return;
-                }
-                notified.await;
-            }
-        })
+        Box::pin(wait_handle_idle(handle))
     }
     fn settled_tail<'a>(&'a self, session_id: &'a str) -> ox_tools::subagent::SettledTail<'a> {
         Box::pin(async move {

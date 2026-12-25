@@ -366,10 +366,11 @@ pub(crate) static METHODS: &[MethodSpec] = &[
         "/api/session/{sessionID}/message",
         "fx parity; message_list reads query params",
     ),
-    hidden(
+    exposed(
+        "session.message.get",
         "GET",
         "/api/session/{sessionID}/message/{messageID}",
-        "not exposed (api.rs:1128)",
+        "reconnect rebuild contract (REBUILD_READ_METHODS)",
     ),
     exposed(
         "session.submit",
@@ -500,15 +501,32 @@ pub(crate) static METHODS: &[MethodSpec] = &[
     ),
 ];
 
+fn exposed_rpc_name(method: &MethodSpec) -> Option<&'static str> {
+    let shape_ok =
+        (method.http == "-" && method.path == "-") || (method.http != "-" && method.path != "-");
+    (method.exposed && shape_ok && !method.note.is_empty())
+        .then_some(method.rpc)
+        .flatten()
+}
+
 /// Look up an exposed RPC method. A row that is not exposed cannot be invoked
 /// even if its name happens to be present in another catalog entry.
 #[must_use]
 pub(crate) fn find(name: &str) -> Option<&'static MethodSpec> {
-    METHODS.iter().find(|method| {
-        let shape_ok = (method.http == "-" && method.path == "-")
-            || (method.http != "-" && method.path != "-");
-        method.exposed && method.rpc == Some(name) && shape_ok && !method.note.is_empty()
-    })
+    METHODS
+        .iter()
+        .find(|method| exposed_rpc_name(method) == Some(name))
+}
+
+/// Return whether `name` is an exposed RPC method in [`METHODS`].
+#[must_use]
+pub(crate) fn is_exposed(name: &str) -> bool {
+    find(name).is_some()
+}
+
+/// Every exposed RPC method name from [`METHODS`], in catalog order.
+pub(crate) fn exposed_method_names() -> impl Iterator<Item = &'static str> {
+    METHODS.iter().filter_map(exposed_rpc_name)
 }
 
 /// Resolve the `hello` location exactly as `GET /api/location` does: the raw

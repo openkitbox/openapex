@@ -3,11 +3,11 @@
 //! All provider/model/MCP/skill data is read directly from `ox`'s authoritative
 //! live services (`AppState::services()` + `ox_tools::skills::discover`).
 
-use std::path::Path;
-
 use salvo::http::StatusCode;
 use salvo::prelude::*;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+
+use ox_server::api::catalog_view::model_type_matches;
 
 use super::{render_error, state};
 use crate::types::{format_model_key, model_from_entry, providers_from_entries, skill_from_ox};
@@ -18,8 +18,13 @@ pub async fn get_models(depot: &mut Depot, res: &mut Response) {
     let Some(alma) = state(depot, res) else {
         return;
     };
-    let entries = alma.app.services().model_catalog.entries().await;
-    let data: Vec<_> = entries.iter().map(model_from_entry).collect();
+    let svc = alma.app.services();
+    let entries = svc.model_catalog.entries().await;
+    let data: Vec<_> = entries
+        .iter()
+        .filter(|entry| model_type_matches(entry, None))
+        .map(|entry| model_from_entry(entry, &svc.model_catalog))
+        .collect();
     res.render(Json(json!({ "data": data })));
 }
 
@@ -39,7 +44,7 @@ pub async fn get_settings(depot: &mut Depot, res: &mut Response) {
     let Some(alma) = state(depot, res) else {
         return;
     };
-    let default_model = resolve_default_model_key(alma).await;
+    let default_model = default_model_key(alma).await;
     res.render(Json(alma.settings.snapshot(default_model.as_deref())));
 }
 
@@ -57,7 +62,7 @@ pub async fn put_settings(req: &mut Request, depot: &mut Depot, res: &mut Respon
         render_error(res, StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         return;
     }
-    let default_model = resolve_default_model_key(alma).await;
+    let default_model = default_model_key(alma).await;
     let snapshot = alma.settings.snapshot(default_model.as_deref());
     alma.hub.broadcast_settings_changed(&snapshot);
     res.render(Json(snapshot));
@@ -127,46 +132,42 @@ pub async fn get_mcp_servers(depot: &mut Depot, res: &mut Response) {
         .mcp
         .servers()
         .into_iter()
-        .map(|s| {
-            json!({
-                "id": s.name,
-                "name": s.name,
-                "enabled": true,
-                "status": format!("{:?}", s.status).to_lowercase(),
-            })
+        .map(|server| {
+            let (enabled, status, error) = match server.status {
+                ox_mcp::Status::Connected => (true, "connected", None),
+                ox_mcp::Status::Pending => (true, "pending", None),
+                ox_mcp::Status::Disabled => (false, "disabled", None),
+                ox_mcp::Status::Failed { error } => (true, "failed", Some(error)),
+            };
+            let mut obj = Map::new();
+            obj.insert("id".to_owned(), json!(server.name));
+            obj.insert("name".to_owned(), json!(server.name));
+            obj.insert("enabled".to_owned(), json!(enabled));
+            obj.insert("status".to_owned(), json!(status));
+            if let Some(error) = error {
+                obj.insert("error".to_owned(), json!(error));
+            }
+            Value::Object(obj)
         })
         .collect();
     res.render(Json(servers));
 }
 
-/// `GET /api/mcp-client/resources` -> `[]`
+/// `GET /api/mcp-client/resources` -> `ResourceInfo[]` from `ox`'s live MCP hub
 #[handler]
-pub async fn get_mcp_resources(res: &mut Response) {
-    res.render(Json(json!([])));
+pub async fn get_mcp_resources(depot: &mut Depot, res: &mut Response) {
+    let Some(alma) = state(depot, res) else {
+        return;
+    };
+    let (resources, _templates) = alma.app.services().mcp.resources();
+    res.render(Json(resources));
 }
 
-/// Resolve `ox`'s default model into Alma's `"provider:model"` string.
-pub(crate) async fn resolve_default_model_key(alma: &crate::AlmaState) -> Option<String> {
+/// Resolve `ox`'s authoritative default model into Alma's `"provider:model"` key.
+async fn default_model_key(alma: &crate::AlmaState) -> Option<String> {
     let svc = alma.app.services();
-    let entries = svc.model_catalog.entries().await;
-    if let Some(configured) = svc.config.llm.default_model.as_deref() {
-        if let Some((p, m)) = configured.split_once('/') {
-            return Some(format_model_key(p, m));
-        }
-        if let Some((p, m)) = configured.split_once(':') {
-            return Some(format_model_key(p, m));
-        }
-        if let Some(found) = entries.iter().find(|e| e.id == configured) {
-            return Some(format_model_key(&found.provider, &found.id));
-        }
-    }
-    entries
-        .first()
-        .map(|e| format_model_key(&e.provider, &e.id))
-}
-
-/// Check whether `dir` is a valid directory on disk.
-pub(crate) fn existing_dir(path: &str) -> Option<&Path> {
-    let p = Path::new(path);
-    p.is_dir().then_some(p)
+    let _ = svc.model_catalog.entries().await;
+    svc.model_catalog
+        .default_entry(&svc.config.llm)
+        .map(|entry| format_model_key(&entry.provider, &entry.id))
 }

@@ -34,20 +34,21 @@ struct CreateInput {
     metadata: Record,
 }
 
-fn resolve_workdir_impl(base: &Path, requested: Option<&str>) -> Result<PathBuf, String> {
-    let path = requested.map_or_else(|| base.to_path_buf(), |cwd| base.join(cwd));
-    let canonical = path
-        .canonicalize()
+async fn resolve_workdir(base: &Path, requested: Option<&str>) -> Result<PathBuf, String> {
+    let path = match requested.filter(|cwd| !cwd.is_empty()) {
+        Some(cwd) => ox_core::home_paths::resolve_workspace_path(base, cwd),
+        None => base.to_path_buf(),
+    };
+    let canonical = tokio::fs::canonicalize(&path)
+        .await
         .map_err(|error| format!("working directory cannot be resolved: {error}"))?;
-    if !canonical.is_dir() {
+    let metadata = tokio::fs::metadata(&canonical)
+        .await
+        .map_err(|error| format!("working directory cannot be resolved: {error}"))?;
+    if !metadata.is_dir() {
         return Err("working directory is not a directory".to_owned());
     }
     Ok(canonical)
-}
-
-fn resolve_workdir(base: &Path, requested: Option<&str>) -> Result<PathBuf, String> {
-    let requested = requested.filter(|cwd| !cwd.is_empty());
-    resolve_workdir_impl(base, requested)
 }
 
 fn request_error(res: &mut Response, message: impl Into<String>) {
@@ -81,8 +82,7 @@ pub(crate) async fn create(req: &mut Request, depot: &mut Depot, res: &mut Respo
         return;
     }
     let requested_directory = crate::api::compat::directory_of(req);
-    let base = PathBuf::from(&requested_directory);
-    let cwd = match resolve_workdir(&base, body.cwd.as_deref()) {
+    let cwd = match resolve_workdir(Path::new(&requested_directory), body.cwd.as_deref()).await {
         Ok(cwd) => cwd,
         Err(error) => {
             request_error(res, error);

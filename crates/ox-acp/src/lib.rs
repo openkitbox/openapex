@@ -30,6 +30,7 @@ use agent_client_protocol::v1::schema::{
 use ox_core::config::Config;
 
 use self::backend::Backend;
+pub use self::bridge::Bridge;
 
 /// Entry point of `ox acp [--server <url>]`.
 ///
@@ -44,13 +45,13 @@ pub async fn run(explicit_base: Option<String>, config: Config) -> anyhow::Resul
     outcome
 }
 
-/// The ACP loop over stdin/stdout NDJSON.
+/// The ACP loop over any transport (stdio, duplex stream, socket, …).
 ///
-/// Each handler is a thin closure over [`bridge::Bridge`]; long-running work
+/// Each handler is a thin closure over [`Bridge`]; long-running work
 /// (a whole prompt turn) is spawned off the dispatch loop per the crate's
 /// ordering contract, and the deferred `Responder` settles when the turn does.
-async fn serve(
-    bridge: bridge::Bridge,
+pub async fn serve(
+    bridge: Bridge,
     transport: impl acp::ConnectTo<acp::Agent>,
 ) -> anyhow::Result<()> {
     acp::Agent
@@ -166,13 +167,17 @@ async fn serve(
                 async move |request: PromptRequest,
                             responder: acp::v1::Responder<PromptResponse>,
                             connection: acp::v1::ConnectionTo<acp::Client>| {
+                    let active = match bridge.begin_prompt(&request) {
+                        Ok(active) => active,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
                     // The turn outlives the dispatch loop: stream updates from
                     // the spawned task and answer `session/prompt` on settle.
                     connection.spawn({
                         let connection = connection.clone();
                         let bridge = bridge.clone();
                         async move {
-                            match bridge.run_prompt(&request, &connection).await {
+                            match bridge.run_prompt(&request, active, &connection).await {
                                 Ok(stop) => responder.respond(PromptResponse::new(stop)),
                                 Err(error) => responder.respond_with_error(error),
                             }

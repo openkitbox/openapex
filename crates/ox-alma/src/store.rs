@@ -152,28 +152,21 @@ pub async fn load_messages(
     Ok(messages)
 }
 
-/// Load a single message row by ID within a session.
+/// Load a single message row by ID within a session, applying `ox`'s
+/// transcript drop overlay and live tool metadata via the single producer.
 pub async fn load_message(
     db: &Db,
     live_tool_metadata: &LiveToolMetadata,
     session_id: &str,
     message_id: &str,
 ) -> Result<Option<OxMessage>> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare("SELECT id, type, data FROM session_message WHERE session_id = ?1 AND id = ?2")
-        .await?;
-    let Some(row) = ox_db::optional(&mut stmt, (session_id, message_id)).await? else {
-        return Ok(None);
-    };
-    let id: String = row.get(0)?;
-    let kind: String = row.get(1)?;
-    let data: String = row.get(2)?;
-    let mut value: Value = serde_json::from_str(&data).context("decode session_message.data")?;
-    OxMessage::merge_row_columns(&id, &kind, &mut value);
-    let mut messages = vec![OxMessage::from_merged_row(value).context("decode message row")?];
-    live_tool_metadata.overlay(&mut messages);
-    Ok(messages.into_iter().next())
+    ox_server::api::session::load_message_with_overlays(
+        db,
+        live_tool_metadata,
+        session_id,
+        message_id,
+    )
+    .await
 }
 
 /// List non-archived projects ordered by most recently active first.

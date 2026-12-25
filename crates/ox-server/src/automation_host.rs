@@ -264,53 +264,7 @@ impl Authorizer for GrantBook {
     }
 }
 
-/// The set of automation ids currently executing in this process. An RAII
-/// guard keeps the marker until execution settles.
-#[derive(Default)]
-pub(crate) struct RunningBook {
-    running: Mutex<HashSet<String>>,
-}
-
-#[must_use = "dropping the guard releases the automation"]
-pub(crate) struct RunningGuard {
-    book: Arc<RunningBook>,
-    id: String,
-}
-
-impl RunningBook {
-    #[must_use]
-    pub(crate) fn contains(&self, id: &str) -> bool {
-        self.running
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(id)
-    }
-
-    #[must_use = "dropping the guard releases the automation"]
-    pub(crate) fn try_begin(self: &Arc<Self>, id: &str) -> Option<RunningGuard> {
-        let mut running = self
-            .running
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !running.insert(id.to_owned()) {
-            return None;
-        }
-        Some(RunningGuard {
-            book: Arc::clone(self),
-            id: id.to_owned(),
-        })
-    }
-}
-
-impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        self.book
-            .running
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.id);
-    }
-}
+pub(crate) use ox_automation::running::RunningBook;
 
 // ---------------------------------------------------------------------------
 // Tool host

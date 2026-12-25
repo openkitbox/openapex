@@ -17,15 +17,12 @@ impl ContentTracker {
         Self { last }
     }
 
-    fn update(&mut self, current: io::Result<Vec<u8>>) -> bool {
-        let Ok(current) = current else {
-            return false;
-        };
-        if self.last.as_ref() == Some(&current) {
-            return false;
-        }
+    fn is_changed(&self, current: &[u8]) -> bool {
+        self.last.as_deref() != Some(current)
+    }
+
+    fn commit(&mut self, current: Vec<u8>) {
         self.last = Some(current);
-        true
     }
 }
 
@@ -45,8 +42,8 @@ fn event_targets_config(event: &Event, parent: &Path, config_path: &Path) -> boo
     ) && event.paths.iter().any(|path| path == config_path)
 }
 
-fn read_config(path: &Path) -> io::Result<Vec<u8>> {
-    std::fs::read(path)
+async fn read_config(path: &Path) -> io::Result<Vec<u8>> {
+    tokio::fs::read(path).await
 }
 
 fn log_read_failure(path: &Path, error: &io::Error) {
@@ -94,7 +91,7 @@ pub(crate) fn spawn(
             return;
         }
 
-        let initial = match read_config(&config_path) {
+        let initial = match read_config(&config_path).await {
             Ok(bytes) => Some(bytes),
             Err(error) => {
                 log_read_failure(&config_path, &error);
@@ -110,19 +107,21 @@ pub(crate) fn spawn(
                         return;
                     }
                     while pending.try_recv().is_ok() {}
-                    let current = read_config(&config_path);
-                    let changed = match current {
-                        Ok(bytes) => contents.update(Ok(bytes)),
+                    let bytes = match read_config(&config_path).await {
+                        Ok(bytes) => bytes,
                         Err(error) => {
                             log_read_failure(&config_path, &error);
-                            false
+                            continue;
                         }
                     };
-                    if !changed {
+                    if !contents.is_changed(&bytes) {
                         continue;
                     }
-                    if let Err(error) = crate::reload::run(&state, &directory).await {
-                        tracing::warn!(error = %format!("{error:#}"), "config watcher reload failed");
+                    match crate::reload::run_with_bytes(&state, &directory, &bytes).await {
+                        Ok(()) => contents.commit(bytes),
+                        Err(error) => {
+                            tracing::warn!(error = %format!("{error:#}"), "config watcher reload failed");
+                        }
                     }
                 }
             }

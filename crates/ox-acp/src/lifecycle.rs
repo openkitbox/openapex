@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::bridge::Bridge;
-use super::session::{setup_directory, validate_directory, validate_id};
+use super::session::{TurnState, setup_directory, validate_directory, validate_id};
 
 pub(super) fn capabilities() -> SessionCapabilities {
     SessionCapabilities::new()
@@ -194,34 +194,31 @@ async fn close_link(
     base: &str,
     link: &super::session::Detach<'_>,
 ) -> Result<(), Error> {
-    let id = link.id.to_owned();
-    let turn = link.turn.clone();
-    if let Some(turn) = &turn {
-        turn.cancel.notify_one();
-    }
-    let request = http.post(format!("{base}/api/session/{id}/interrupt"));
-    Bridge::send(request, &link.directory).await?;
-    if let Some(turn) = &turn {
-        // A detach concurrent with admission interrupts after the prompt is on the server.
-        turn.admission_done.cancelled().await;
-        Bridge::send(
-            http.post(format!("{base}/api/session/{id}/interrupt")),
-            &link.directory,
-        )
-        .await?;
+    let id = link.id;
+    let needs_interrupt = if let Some(turn) = &link.turn {
+        // Delegate interruption to the active turn so it either exits
+        // pre-admission or sends the single post-admission `/interrupt`.
+        turn.detached.cancel();
+        turn.finished.cancelled().await;
+        match turn.state() {
+            TurnState::PreAdmission | TurnState::Interrupted | TurnState::Settled => false,
+            TurnState::Admitted => true,
+            TurnState::InterruptFailed(message) => {
+                return Err(Error::internal_error().data(message));
+            }
+        }
+    } else {
+        true
+    };
+    if needs_interrupt {
+        let request = http.post(format!("{base}/api/session/{id}/interrupt"));
+        Bridge::send(request, &link.directory).await?;
     }
     Bridge::send(
         http.post(format!("{base}/api/experimental/session/{id}/wait")),
         &link.directory,
     )
     .await?;
-    if turn.is_some() {
-        link.turn
-            .as_ref()
-            .expect("turn checked above")
-            .detached
-            .cancel();
-    }
     Ok(())
 }
 

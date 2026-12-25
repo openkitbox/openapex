@@ -25,7 +25,9 @@ use super::client_requests;
 use super::client_requests::PermissionCall;
 use super::config_options::{Catalog, Change};
 use super::internal;
-use super::session::{SessionInfo, Sessions, Turn, setup_directory, validate_id};
+use super::session::{
+    CancelTarget, SessionInfo, Sessions, Turn, TurnState, setup_directory, validate_id,
+};
 use super::stream::{self, Frame};
 use super::translate;
 use super::wire_error;
@@ -41,6 +43,14 @@ enum TurnEnd {
     Failed(String),
 }
 
+/// Synchronously admitted prompt turn whose `finished` guard is armed before
+/// spawning the async driver so pipelined cancel/close frames see an active turn.
+pub(crate) struct ActivePrompt {
+    directory: String,
+    turn: Arc<Turn>,
+    _finished: tokio_util::sync::DropGuard,
+}
+
 /// Shared bridge state: cheap to clone into every ACP handler.
 #[derive(Clone)]
 pub struct Bridge {
@@ -51,6 +61,7 @@ pub struct Bridge {
 }
 
 impl Bridge {
+    #[must_use]
     pub fn new(http: reqwest::Client, base: String) -> Self {
         Self {
             http,
@@ -63,6 +74,7 @@ impl Bridge {
     /// `initialize` — echo the negotiated protocol version and advertise the
     /// v1 surface (load, image + embedded context prompts, session lifecycle;
     /// no MCP).
+    #[must_use]
     pub fn initialize(&self, request: InitializeRequest) -> InitializeResponse {
         self.client_requests
             .set_capabilities(request.client_capabilities);
@@ -367,15 +379,39 @@ impl Bridge {
         Ok(())
     }
 
-    /// `session/cancel` — wake the in-flight turn and interrupt ox. The turn
-    /// loop sees the interrupt frame and answers `StopReason::Cancelled`.
+    /// `session/cancel` — signal the in-flight turn (which owns the single
+    /// `/interrupt` POST once admitted), or send one out-of-band interrupt when
+    /// no ACP turn is active.
     pub async fn cancel(&self, session_id: &SessionId) {
         let session = &session_id.0;
-        if let Ok(directory) = self.sessions.cancel(session)
-            && let Err(error) = self.post_interrupt(session, &directory).await
-        {
-            tracing::warn!(session = %session, error = %error, "ACP cancel interrupt failed");
+        match self.sessions.cancel(session) {
+            Ok(CancelTarget::ActiveTurn) => {
+                tracing::debug!(session = %session, "ACP cancel delegated to active turn");
+            }
+            Ok(CancelTarget::Idle(directory)) => {
+                if let Err(error) = self.post_interrupt(session, &directory).await {
+                    tracing::warn!(
+                        session = %session,
+                        error = %error,
+                        "ACP cancel interrupt failed"
+                    );
+                }
+            }
+            Err(_) => {}
         }
+    }
+
+    /// Synchronously reserve the turn on the ACP dispatch loop before spawning
+    /// its async driver so pipelined `session/cancel` / `session/close` frames
+    /// always coordinate with this turn.
+    pub(crate) fn begin_prompt(&self, request: &PromptRequest) -> Result<ActivePrompt, acp::Error> {
+        let (directory, turn) = self.sessions.begin_turn(&request.session_id.0)?;
+        let finished = turn.finished.clone().drop_guard();
+        Ok(ActivePrompt {
+            directory,
+            turn,
+            _finished: finished,
+        })
     }
 
     /// Run one prompt turn: subscribe → POST → translate → settle.
@@ -384,12 +420,15 @@ impl Bridge {
     pub(crate) async fn run_prompt(
         &self,
         request: &PromptRequest,
+        active: ActivePrompt,
         connection: &acp::v1::ConnectionTo<acp::Client>,
     ) -> Result<StopReason, acp::Error> {
+        let ActivePrompt {
+            directory,
+            turn,
+            _finished,
+        } = active;
         let session = &request.session_id.0;
-        let directory = self.sessions.directory(session)?;
-        let turn = self.sessions.begin_turn(session)?;
-        let _finished = turn.finished.clone().drop_guard();
         let turn_token = self.client_requests.request_token();
         let _turn_cleanup = turn_token.clone().drop_guard();
         let result = self
@@ -413,12 +452,19 @@ impl Bridge {
         turn: &Turn,
         turn_token: &tokio_util::sync::CancellationToken,
     ) -> Result<StopReason, acp::Error> {
-        let mut stream = {
-            let _admission_done = turn.admission_done.clone().drop_guard();
-            let stream = stream::open(&self.http, &self.base, Some(session), None).await?;
-            self.post_prompt(session, directory, request).await?;
-            stream
+        if turn.is_cancelled() {
+            return Ok(StopReason::Cancelled);
+        }
+        let mut stream = tokio::select! {
+            biased;
+            () = turn.wait_cancel() => return Ok(StopReason::Cancelled),
+            result = stream::open(&self.http, &self.base, Some(session), None) => result?,
         };
+        if turn.is_cancelled() {
+            return Ok(StopReason::Cancelled);
+        }
+        self.post_prompt(session, directory, request).await?;
+        turn.set_state(TurnState::Admitted);
 
         let mut tool_names = translate::ToolNames::new();
         let mut compaction_ids = translate::CompactionIds::new();
@@ -428,17 +474,18 @@ impl Bridge {
 
         loop {
             tokio::select! {
-                    _ = turn.detached.cancelled(), if !interrupt_requested => {
-                        // The cancel handler also POSTs interrupt; doing it here
-                        // too keeps the ordering deterministic for this turn.
-                        interrupt_requested = true;
-                        self.post_interrupt(session, directory).await?;
+                biased;
+                () = turn.wait_cancel(), if !interrupt_requested => {
+                    interrupt_requested = true;
+                    match self.post_interrupt(session, directory).await {
+                        Ok(()) => turn.set_state(TurnState::Interrupted),
+                        Err(error) => {
+                            turn.set_state(TurnState::InterruptFailed(error.to_string()));
+                            return Err(error);
+                        }
                     }
-                    _ = turn.cancel.notified(), if !interrupt_requested => {
-                        interrupt_requested = true;
-                        self.post_interrupt(session, directory).await?;
-                    }
-                    frame = stream.next() => match frame {
+                }
+                frame = stream.next() => match frame {
                         Err(error) => {
                             return Err(internal(format!("event stream frame failed: {error}")));
                         }
@@ -586,8 +633,12 @@ impl Bridge {
                                 request,
                                 connection,
                             )? {
-                                Some(TurnEnd::Settle(stop)) => return Ok(stop),
+                                Some(TurnEnd::Settle(stop)) => {
+                                    turn.set_state(TurnState::Settled);
+                                    return Ok(stop);
+                                }
                                 Some(TurnEnd::Failed(message)) => {
+                                    turn.set_state(TurnState::Settled);
                                     return Err(acp::Error::internal_error().data(message));
                                 }
                                 None => {}

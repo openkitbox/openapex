@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema::{McpServer, SystemPrompt};
 use serde::Deserialize;
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use ox_schema::support::ModelRef;
@@ -48,14 +47,55 @@ struct Link {
     detaching: bool,
 }
 
+#[derive(Clone, Default)]
+pub(super) enum TurnState {
+    #[default]
+    PreAdmission,
+    Admitted,
+    Interrupted,
+    Settled,
+    InterruptFailed(String),
+}
+
 #[derive(Default)]
 pub(super) struct Turn {
-    pub(super) cancel: Notify,
-    // A successfully admitted prompt cannot be interrupted before its POST completes.
-    pub(super) admission_done: CancellationToken,
     pub(super) detached: CancellationToken,
     pub(super) finished: CancellationToken,
     pub(super) cancelled: CancellationToken,
+    state: Mutex<TurnState>,
+}
+
+impl Turn {
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.is_cancelled() || self.detached.is_cancelled()
+    }
+
+    pub(super) async fn wait_cancel(&self) {
+        tokio::select! {
+            () = self.cancelled.cancelled() => {}
+            () = self.detached.cancelled() => {}
+        }
+    }
+
+    pub(super) fn set_state(&self, next: TurnState) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = next;
+        }
+    }
+
+    pub(super) fn state(&self) -> TurnState {
+        self.state
+            .lock()
+            .map(|state| state.clone())
+            .unwrap_or_else(|_| {
+                TurnState::InterruptFailed("ACP turn state is unavailable".to_owned())
+            })
+    }
+}
+
+pub(crate) enum CancelTarget {
+    ActiveTurn,
+    Idle(String),
 }
 
 /// Reserves a link while its backend work is being settled. An error leaves
@@ -184,7 +224,7 @@ impl Sessions {
         self.with_link(id, |link| link.directory_header.clone())
     }
 
-    pub(super) fn begin_turn(&self, id: &str) -> Result<Arc<Turn>, Error> {
+    pub(super) fn begin_turn(&self, id: &str) -> Result<(String, Arc<Turn>), Error> {
         self.with_link(id, |link| {
             if link
                 .turn
@@ -195,7 +235,7 @@ impl Sessions {
             }
             let turn = Arc::new(Turn::default());
             link.turn = Some(turn.clone());
-            Ok(turn)
+            Ok((link.directory_header.clone(), turn))
         })?
     }
 
@@ -220,13 +260,18 @@ impl Sessions {
         }))
     }
 
-    pub(crate) fn cancel(&self, id: &str) -> Result<String, Error> {
+    pub(crate) fn cancel(&self, id: &str) -> Result<CancelTarget, Error> {
         self.with_link(id, |link| {
-            if let Some(turn) = &link.turn {
-                turn.cancel.notify_one();
+            if let Some(turn) = link
+                .turn
+                .as_ref()
+                .filter(|turn| !turn.finished.is_cancelled())
+            {
                 turn.cancelled.cancel();
+                CancelTarget::ActiveTurn
+            } else {
+                CancelTarget::Idle(link.directory_header.clone())
             }
-            link.directory_header.clone()
         })
     }
 

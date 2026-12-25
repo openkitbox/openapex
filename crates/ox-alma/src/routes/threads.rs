@@ -1,7 +1,6 @@
 //! Thread (session) CRUD, windowed message reads, turns, title regeneration,
 //! context usage, and search endpoints mapped directly onto `ox`'s sessions.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use salvo::http::StatusCode;
@@ -10,11 +9,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use ox_schema::event::SessionEventData;
-use ox_schema::id;
 use ox_schema::message::Message as OxMessage;
-use ox_schema::support::{LocationRef, ModelRef};
+use ox_schema::support::ModelRef;
+use ox_server::api::session::{RootSessionSpec, create_root_session, delete_session_tree};
+use ox_tools::session_ops::{SwitchError, switch_model};
 
-use super::catalog::existing_dir;
 use super::{render_error, state};
 use crate::store;
 use crate::types::{
@@ -206,47 +205,35 @@ pub async fn create_thread(req: &mut Request, depot: &mut Depot, res: &mut Respo
         .unwrap_or_default();
 
     let directory = resolve_create_directory(alma, &body).await;
-    let project =
-        match ox_server::project::resolve_project(&alma.app.db, Path::new(&directory)).await {
-            Ok(project) => project,
-            Err(error) => {
-                render_error(res, StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-                return;
-            }
-        };
-
     let catalog = alma.app.services().model_catalog.entries().await;
     let model = body
         .model
         .as_deref()
         .and_then(|raw| parse_model_key(raw, &catalog, body.reasoning_effort.as_deref()));
 
-    let session_id = id::id("ses");
-    let event = SessionEventData::SessionCreated {
-        session_id: session_id.clone(),
-        project_id: project.id.clone(),
-        location: LocationRef {
-            directory: project.directory.to_string_lossy().into_owned(),
+    let created = match create_root_session(
+        &alma.app,
+        RootSessionSpec {
+            session_id: None,
+            directory: Some(directory),
             workspace_id: None,
+            title: body.title.filter(|t| !t.trim().is_empty()),
+            agent: None,
+            model,
+            metadata: None,
+            permissions: None,
         },
-        subpath: None,
-        parent_id: None,
-        slug: ox_schema::slug::create(),
-        title: body.title.filter(|t| !t.trim().is_empty()),
-        agent: None,
-        model,
-        metadata: None,
-        permissions: None,
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+    )
+    .await
+    {
+        Ok(created) => created,
+        Err(error) => {
+            render_error(res, StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+            return;
+        }
     };
 
-    if let Err(error) = alma.app.bus.publish(event).await {
-        render_error(res, StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-        return;
-    }
-    let _ = ox_server::project::activate_project(&alma.app.db, &project.id, id::now_millis()).await;
-
-    match store::load_session(&alma.app.db, &session_id).await {
+    match store::load_session(&alma.app.db, &created.session_id).await {
         Ok(Some(row)) => {
             let thread = thread_from_session(&row, false);
             res.status_code(StatusCode::CREATED);
@@ -261,13 +248,21 @@ pub async fn create_thread(req: &mut Request, depot: &mut Depot, res: &mut Respo
     }
 }
 
+async fn is_existing_dir(path: &str) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+}
+
 async fn resolve_create_directory(alma: &crate::AlmaState, body: &CreateThreadBody) -> String {
-    if let Some(path) = body.workspace_path.as_deref().and_then(existing_dir) {
-        return path.to_string_lossy().into_owned();
+    if let Some(path) = body.workspace_path.as_deref()
+        && is_existing_dir(path).await
+    {
+        return path.to_owned();
     }
     if let Some(ws_id) = body.workspace_id.as_deref()
         && let Ok(Some(project)) = store::load_project(&alma.app.db, ws_id).await
-        && existing_dir(&project.worktree).is_some()
+        && is_existing_dir(&project.worktree).await
     {
         return project.worktree;
     }
@@ -331,38 +326,33 @@ pub async fn update_thread(req: &mut Request, depot: &mut Depot, res: &mut Respo
 
     if body.model.is_some() || body.reasoning_effort.is_some() {
         let catalog = alma.app.services().model_catalog.entries().await;
-        let current = session
-            .model
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<ModelRef>(raw).ok());
         let next = match body.model.as_deref() {
             Some(raw) => parse_model_key(raw, &catalog, body.reasoning_effort.as_deref()),
-            None => current.clone().map(|mut m| {
-                m.variant = body
-                    .reasoning_effort
-                    .as_deref()
-                    .filter(|s| !s.is_empty() && *s != "off")
-                    .map(str::to_owned)
-                    .or_else(|| Some("default".to_owned()));
-                m
-            }),
+            None => session
+                .model
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<ModelRef>(raw).ok())
+                .map(|mut m| {
+                    m.variant = body
+                        .reasoning_effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "off")
+                        .map(str::to_owned);
+                    m
+                }),
         };
-        if let Some(mut model) = next {
-            if model.variant.is_none() {
-                model.variant = Some("default".to_owned());
-            }
-            if let Err(error) = alma
-                .app
-                .bus
-                .publish(SessionEventData::SessionModelSelected {
-                    session_id: thread_id.clone(),
-                    model,
-                    previous: current,
-                })
-                .await
-            {
-                render_error(res, StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-                return;
+        if let Some(model) = next {
+            match switch_model(&alma.app.db, &alma.app.bus, &thread_id, model).await {
+                Ok(_) => {}
+                Err(SwitchError::SessionNotFound(_)) => {
+                    render_error(res, StatusCode::NOT_FOUND, "thread not found");
+                    return;
+                }
+                Err(error) => {
+                    render_error(res, StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+                    return;
+                }
             }
         }
     }
@@ -418,7 +408,7 @@ pub async fn delete_thread(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
     }
-    if let Err(error) = ox_server::api::session::delete_session_tree(&alma.app, &thread_id).await {
+    if let Err(error) = delete_session_tree(&alma.app, &thread_id).await {
         render_error(res, StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         return;
     }
@@ -480,11 +470,12 @@ pub async fn get_context_usage(req: &mut Request, depot: &mut Depot, res: &mut R
         }
     };
 
-    let catalog = alma.app.services().model_catalog.entries().await;
+    let svc = alma.app.services();
+    let entries = svc.model_catalog.entries().await;
     let query_model = req.query::<String>("model");
     let model_ref = query_model
         .as_deref()
-        .and_then(|raw| parse_model_key(raw, &catalog, None))
+        .and_then(|raw| parse_model_key(raw, &entries, None))
         .or_else(|| {
             session
                 .model
@@ -495,10 +486,15 @@ pub async fn get_context_usage(req: &mut Request, depot: &mut Depot, res: &mut R
     let context_window = model_ref
         .as_ref()
         .and_then(|m| {
-            catalog
-                .iter()
-                .find(|e| e.provider == m.provider_id && e.id == m.id)
-                .and_then(|e| e.context.or(e.input))
+            svc.model_catalog
+                .window_of_for(&m.provider_id, &m.id)
+                .map(i64::from)
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .find(|e| e.provider == m.provider_id && e.id == m.id)
+                        .and_then(|e| e.context.or(e.input))
+                })
         })
         .unwrap_or(200_000);
 

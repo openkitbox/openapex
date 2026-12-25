@@ -273,17 +273,18 @@ fn walk(root: &std::path::Path, limit: usize) -> Vec<(String, &'static str)> {
 }
 
 /// `GET /api/fs/list?location[directory]=X[&path=Y]` — upstream `fs.list`:
-/// relative entries under the directory. `path` is absolute or relative to
-/// the requested location (`Path::join` replaces the base for absolute
-/// paths), never relative to the server process.
+/// relative entries under the directory. `path` expands leading `~`, accepts
+/// absolute paths as-is, and resolves relative paths against the requested
+/// location, never relative to the server process.
 #[handler] // operation_id: fs.list
 pub(crate) async fn fs_list(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let Some(app) = super::state(depot, res) else {
         return;
     };
     let directory = directory_of(req);
+    let raw_path = req.query::<String>("path").unwrap_or_default();
     let root =
-        std::path::Path::new(&directory).join(req.query::<String>("path").unwrap_or_default());
+        ox_core::home_paths::resolve_workspace_path(std::path::Path::new(&directory), &raw_path);
     let limit = req.query::<usize>("limit").unwrap_or(200).min(2_000);
     // The walk is plain filesystem I/O; keep it off the async workers.
     let entries = app

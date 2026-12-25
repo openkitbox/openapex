@@ -33,12 +33,10 @@ use super::drain::{DrainCtx, TurnOutcome};
 pub(crate) fn resolve_acp_target(ctx: &DrainCtx, model: &ModelRef) -> Option<(String, String)> {
     let routes = ox_llm::config::Routes::new(&ctx.config.llm);
     match routes.resolve(Some(&model.provider_id), &model.id) {
-        ox_llm::config::Targets::Explicit(candidates) => candidates.iter().find_map(|candidate| {
-            ctx.config
-                .llm
-                .is_acp_provider(&candidate.provider)
-                .then(|| (candidate.provider.clone(), candidate.model.clone()))
-        }),
+        ox_llm::config::Targets::Explicit(candidates) => candidates
+            .first()
+            .filter(|candidate| ctx.config.llm.is_acp_provider(&candidate.provider))
+            .map(|candidate| (candidate.provider.clone(), candidate.model.clone())),
         ox_llm::config::Targets::Endpoint {
             provider,
             model: wire_model,
@@ -315,13 +313,8 @@ async fn publish_translated(
     provider: &str,
     translated: translate::TranslatedUpdate,
 ) -> Result<()> {
-    if let Some(options) = translated.config_options {
-        let discovered = discover_from_config_options(provider, &options);
-        if !discovered.models.is_empty() {
-            ctx.model_catalog
-                .update_provider_entries(provider, discovered.models.clone());
-        }
-        ctx.acp.record_discovered(provider, discovered);
+    if let Some(options) = translated.config_options.as_deref() {
+        record_catalog_options(ctx, provider, options);
     }
     for event in translated.events {
         ctx.bus.publish(event).await?;
@@ -416,8 +409,7 @@ async fn ensure_remote_session(
         .await?;
     let mut remote_model = None;
     if let Some(options) = response.config_options.as_deref() {
-        let discovered = record_catalog_options(ctx, provider, options);
-        remote_model = discovered.current_model;
+        remote_model = record_catalog_options(ctx, provider, options);
     }
     let remote_mode = response
         .modes
@@ -470,14 +462,15 @@ fn record_catalog_options(
     ctx: &DrainCtx,
     provider: &str,
     options: &[ox_acp_client::schema::SessionConfigOption],
-) -> ox_acp_client::DiscoveredConfig {
+) -> Option<String> {
     let discovered = discover_from_config_options(provider, options);
+    let current_model = discovered.current_model.clone();
     if !discovered.models.is_empty() {
         ctx.model_catalog
             .update_provider_entries(provider, discovered.models.clone());
     }
-    ctx.acp.record_discovered(provider, discovered.clone());
-    discovered
+    ctx.acp.record_discovered(provider, discovered);
+    current_model
 }
 
 async fn sync_session_options(

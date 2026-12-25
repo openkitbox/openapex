@@ -15,11 +15,10 @@ use salvo::http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use salvo::http::uri::{Scheme, Uri};
 use salvo::http::{Body as _, Method, ReqBody, Request, Response, StatusCode};
 use salvo::{ConnCtrl, Service};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::api::AppState;
-use ox_llm::config::builtin;
-use ox_llm::model_catalog::{ModelCatalog, ModelEntry};
+use crate::api::{AppState, catalog_view};
 
 use super::methods;
 use super::protocol::{ErrorCode, RpcError, reject_unknown_params};
@@ -164,6 +163,13 @@ pub(crate) fn prepare(name: &str, params: &Map<String, Value>) -> Result<Prepare
     Ok(PreparedCall { method, uri, body })
 }
 
+#[derive(Serialize)]
+struct CatalogResponse {
+    models: Vec<catalog_view::ModelInfo>,
+    agents: Vec<catalog_view::AgentInfo>,
+    providers: Vec<catalog_view::ProviderInfo>,
+}
+
 /// Read-only synthetic catalog for local RPC clients. A single config snapshot
 /// feeds all three lists so models and providers cannot disagree; the projection
 /// mirrors the HTTP catalog envelopes minus their `location` wrapper.
@@ -175,103 +181,19 @@ pub(crate) async fn catalog_list(
     reject_unknown_params(params.unwrap_or(&empty), &[])?;
     let services = state.services();
     let entries = services.model_catalog.entries().await;
-    catalog_value(&entries, &services.model_catalog)
-}
-
-fn catalog_value(entries: &[ModelEntry], catalog: &ModelCatalog) -> Result<Value, RpcError> {
     let models = entries
         .iter()
-        .map(|entry| model_value(entry, catalog))
-        .collect::<Vec<_>>();
-    let mut providers = Vec::new();
-    for entry in entries {
-        if providers
-            .iter()
-            .any(|provider: &Value| provider["id"].as_str() == Some(entry.provider.as_str()))
-        {
-            continue;
-        }
-        providers.push(json!({
-            "id": entry.provider,
-            "name": provider_name(&entry.provider),
-            "activation": "auto",
-            "package": "@ai-sdk/openai-compatible",
-        }));
-    }
-    let mut agents = Vec::new();
-    for agent in ox_tools::agent::all() {
-        let permissions = serde_json::to_value(agent.permissions)
-            .map_err(|_| RpcError::new(ErrorCode::InternalError))?;
-        let mode = match agent.mode {
-            ox_tools::agent::Mode::Primary => "primary",
-            ox_tools::agent::Mode::Subagent => "subagent",
-        };
-        agents.push(json!({
-            "id": agent.id,
-            "name": agent.id,
-            "request": { "settings": {}, "headers": {}, "body": {} },
-            "mode": mode,
-            "hidden": false,
-            "permissions": permissions,
-        }));
-    }
-    Ok(json!({ "models": models, "agents": agents, "providers": providers }))
-}
-
-fn model_value(model: &ModelEntry, catalog: &ModelCatalog) -> Value {
-    let variants: Vec<Value> = if model.reasoning {
-        model
-            .supported_reasoning_levels
-            .iter()
-            .map(|level| json!({ "id": level.effort }))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    json!({
-        "id": model.id,
-        "modelID": model.id,
-        "providerID": model.provider,
-        "name": model.name.clone().unwrap_or_else(|| model.id.clone()),
-        "type": model.model_type.clone().unwrap_or_else(|| "chat".to_owned()),
-        "capabilities": {
-            "tools": true,
-            "temperature": model.temperature.unwrap_or(false),
-            "input": modalities(&model.input_modalities),
-            "output": modalities(&model.output_modalities),
-        },
-        "variants": variants,
-        "time": { "released": 0 },
-        "cost": [],
-        "status": "active",
-        "enabled": true,
-        "limit": {
-            "context": catalog
-                .window_of_for(&model.provider, &model.id)
-                .map_or_else(|| model.context.unwrap_or(0), i64::from),
-            "input": model.input.unwrap_or(0),
-            "output": model.output.unwrap_or(0),
-        },
+        .filter(|entry| catalog_view::model_type_matches(entry, None))
+        .map(|entry| catalog_view::model_info(entry, &services.model_catalog))
+        .collect();
+    let providers = catalog_view::provider_infos(&entries);
+    let agents = catalog_view::agent_infos();
+    serde_json::to_value(CatalogResponse {
+        models,
+        agents,
+        providers,
     })
-}
-
-fn modalities(reported: &[String]) -> Vec<String> {
-    if reported.is_empty() {
-        vec!["text".to_owned()]
-    } else {
-        reported.to_vec()
-    }
-}
-
-fn provider_name(provider: &str) -> String {
-    if let Some(builtin) = builtin(provider) {
-        return builtin.label.to_owned();
-    }
-    let mut chars = provider.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
+    .map_err(|_| RpcError::new(ErrorCode::InternalError))
 }
 
 /// Unwrap the HTTP envelope: RPC results carry `data`, not the catalog-shaped
@@ -380,6 +302,7 @@ fn allowed_params(name: &str) -> Result<&'static [&'static str], RpcError> {
         "mcp.connect" | "mcp.disconnect" => &["server"],
         "session.stats" => &["from", "to", "project", "timezone", "tools"],
         "session.message.list" => &["sessionID", "cursor", "order", "limit", "type"],
+        "session.message.get" => &["sessionID", "messageID"],
         "session.revert.stage" => &["sessionID", "messageID"],
         "session.revert.commit" | "session.revert.clear" => SESSION,
         "session.shell" => &["sessionID", "id", "command"],

@@ -32,7 +32,7 @@ use tokio::io::split;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::AppState;
@@ -41,9 +41,9 @@ use super::bridge;
 use super::frame::{FrameDecoder, FrameError, parse_frame};
 use super::methods;
 use super::protocol::{
-    CANCEL_METHOD, CancelEffect, ErrorCode, METHODS, PROTOCOL, RequestId, RequestState, RpcError,
-    VERSION, cancel_effect, cancel_id, classify, error_response, ok_response,
-    reject_unknown_fields, reject_unknown_params, validate_hello_params,
+    CANCEL_METHOD, CancelEffect, ErrorCode, PROTOCOL, RequestId, RequestState, RpcError, VERSION,
+    cancel_effect, cancel_id, classify, error_response, ok_response, reject_unknown_fields,
+    reject_unknown_params, validate_hello_params,
 };
 use super::stream::{EndReason, FeedOptions, Subscription, event_feed_with_report};
 
@@ -79,6 +79,13 @@ impl RpcServer {
     /// the same inode that was probed. A live socket or a changed inode is
     /// refused rather than unlinked.
     pub async fn bind(path: &Path) -> io::Result<Self> {
+        Self::bind_with_stop(path, CancellationToken::new()).await
+    }
+
+    /// Bind `path` using an externally controlled cancellation token (for
+    /// example, a child of [`crate::runtime::Runtime::stop`]) so closing
+    /// admissions immediately stops accepting and drains connections.
+    pub async fn bind_with_stop(path: &Path, stop: CancellationToken) -> io::Result<Self> {
         check_peer_cred_support()?;
         let parent = path
             .parent()
@@ -155,7 +162,7 @@ impl RpcServer {
         Ok(Self {
             listener,
             socket,
-            stop: CancellationToken::new(),
+            stop,
         })
     }
 
@@ -270,12 +277,22 @@ struct RequestContext {
     text: Option<Arc<ox_llm::plain_text_service::DevelopmentTextService>>,
 }
 
+fn closing_rpc_error() -> RpcError {
+    RpcError {
+        code: ErrorCode::InternalError,
+        data: Some(json!({ "message": "server is shutting down" })),
+    }
+}
+
 impl RequestContext {
     async fn call(
         &self,
         name: &str,
         params: Option<&Map<String, Value>>,
     ) -> Result<Value, RpcError> {
+        if self.state.is_closing() {
+            return Err(closing_rpc_error());
+        }
         let empty = Map::new();
         let params = params.unwrap_or(&empty);
         if name == "catalog.list" {
@@ -319,6 +336,33 @@ impl RequestContext {
 struct SubscriptionHandle {
     subscription: Subscription,
     stop: CancellationToken,
+    feed_task: JoinHandle<()>,
+    forward_task: JoinHandle<()>,
+}
+
+async fn stop_and_join_subscription(
+    mut handle: SubscriptionHandle,
+    cancel_writer_on_timeout: Option<&CancellationToken>,
+) {
+    handle.stop.cancel();
+    handle.subscription.close();
+    if tokio::time::timeout(WRITER_DRAIN, &mut handle.feed_task)
+        .await
+        .is_err()
+    {
+        handle.feed_task.abort();
+        let _ = handle.feed_task.await;
+    }
+    if tokio::time::timeout(WRITER_DRAIN, &mut handle.forward_task)
+        .await
+        .is_err()
+    {
+        if let Some(writer_stop) = cancel_writer_on_timeout {
+            writer_stop.cancel();
+        }
+        handle.forward_task.abort();
+        let _ = handle.forward_task.await;
+    }
 }
 
 struct Connection {
@@ -326,6 +370,7 @@ struct Connection {
     writer: Option<Writer>,
     writer_stop: CancellationToken,
     subscriptions: std::collections::HashMap<String, SubscriptionHandle>,
+    call_tasks: JoinSet<()>,
     pending: PendingCalls,
     completed: SharedCompletedCalls,
     shutdown: CancellationToken,
@@ -344,6 +389,9 @@ impl Connection {
     }
 
     async fn hello(&mut self, params: Option<&Map<String, Value>>) -> Result<Value, RpcError> {
+        if self.context.state.is_closing() {
+            return Err(closing_rpc_error());
+        }
         let params = params.ok_or_else(|| RpcError::new(ErrorCode::InvalidParams))?;
         validate_hello_params(params)?;
         let directory = params
@@ -365,9 +413,7 @@ impl Connection {
             .directory
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(directory.to_owned());
-        let methods: Vec<&str> = METHODS
-            .iter()
-            .copied()
+        let methods: Vec<&str> = methods::exposed_method_names()
             .filter(|method| {
                 *method != CANCEL_METHOD
                     && (*method != "development.text" || self.context.text.is_some())
@@ -387,6 +433,9 @@ impl Connection {
     }
 
     async fn subscribe(&mut self, params: Option<&Map<String, Value>>) -> Result<Value, RpcError> {
+        if self.context.state.is_closing() {
+            return Err(closing_rpc_error());
+        }
         let params = params.ok_or_else(|| RpcError::new(ErrorCode::InvalidParams))?;
         reject_unknown_params(params, &["after", "filter", "session"])?;
         let filter = match params.get("filter") {
@@ -457,11 +506,13 @@ impl Connection {
         let bus = self.context.state.bus.clone();
         let stop_for_feed = stop.clone();
         let subscription_for_writer = subscription.clone();
-        let writer = self.writer.clone().expect("writer is live while reading");
+        let Some(writer) = self.writer.clone() else {
+            return Err(closing_rpc_error());
+        };
         let writer_stop = self.writer_stop.clone();
         let only = session.map(str::to_owned);
         let (report_tx, report_rx) = oneshot::channel();
-        tokio::spawn(async move {
+        let feed_task = tokio::spawn(async move {
             event_feed_with_report(
                 bus,
                 FeedOptions {
@@ -479,7 +530,7 @@ impl Connection {
             )
             .await;
         });
-        tokio::spawn(async move {
+        let forward_task = tokio::spawn(async move {
             loop {
                 let frame = tokio::select! {
                     () = writer_stop.cancelled() => break,
@@ -505,14 +556,29 @@ impl Connection {
         let (replayed, latest_seq) = match report {
             Ok(report) => report,
             Err(reason) => {
-                stop.cancel();
-                subscription.close();
+                stop_and_join_subscription(
+                    SubscriptionHandle {
+                        subscription,
+                        stop,
+                        feed_task,
+                        forward_task,
+                    },
+                    None,
+                )
+                .await;
                 tracing::warn!(%reason, "replay report unavailable; subscription is closed");
                 return Err(RpcError::new(ErrorCode::InternalError));
             }
         };
-        self.subscriptions
-            .insert(id.clone(), SubscriptionHandle { subscription, stop });
+        self.subscriptions.insert(
+            id.clone(),
+            SubscriptionHandle {
+                subscription,
+                stop,
+                feed_task,
+                forward_task,
+            },
+        );
         Ok(json!({ "subscriptionID": id, "latestSeq": latest_seq, "replayed": replayed }))
     }
 
@@ -572,6 +638,10 @@ impl Connection {
     }
 
     fn spawn_call(&mut self, id: Value, name: &str, params: Option<Map<String, Value>>) -> bool {
+        while self.call_tasks.try_join_next().is_some() {}
+        let Some(writer) = self.writer.clone() else {
+            return false;
+        };
         let key = RequestId::from(&id);
         let token = CancellationToken::new();
         {
@@ -587,13 +657,12 @@ impl Connection {
             pending.insert(key.clone(), token.clone());
         }
         let context = self.context.clone();
-        let writer = self.writer.clone().expect("writer is live while reading");
         let writer_stop = self.writer_stop.clone();
         let pending = Arc::clone(&self.pending);
         let completed = Arc::clone(&self.completed);
         let name = name.to_owned();
         let task_key = key.clone();
-        let task = tokio::spawn(async move {
+        self.call_tasks.spawn(async move {
             let outcome = tokio::select! {
                 () = token.cancelled() => None,
                 () = writer_stop.cancelled() => None,
@@ -624,7 +693,6 @@ impl Connection {
                     .insert(task_key);
             }
         });
-        drop(task);
         true
     }
 
@@ -635,20 +703,39 @@ impl Connection {
         }
     }
 
-    fn cleanup(&mut self) {
-        for (_, handle) in self.subscriptions.drain() {
-            handle.stop.cancel();
-            handle.subscription.close();
+    async fn cleanup(&mut self) {
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            for token in pending.values() {
+                token.cancel();
+            }
+            pending.clear();
         }
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        for token in pending.values() {
-            token.cancel();
+        let handles: Vec<SubscriptionHandle> = self
+            .subscriptions
+            .drain()
+            .map(|(_, handle)| handle)
+            .collect();
+        for handle in handles {
+            stop_and_join_subscription(handle, Some(&self.writer_stop)).await;
         }
-        pending.clear();
-        drop(pending);
+        if tokio::time::timeout(WRITER_DRAIN, async {
+            while let Some(result) = self.call_tasks.join_next().await {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "rpc call task failed during connection cleanup");
+                }
+            }
+        })
+        .await
+        .is_err()
+        {
+            self.writer_stop.cancel();
+            self.call_tasks.abort_all();
+            while self.call_tasks.join_next().await.is_some() {}
+        }
         self.writer = None;
     }
 }
@@ -679,6 +766,7 @@ pub(crate) async fn serve_connection(
         writer: Some(writer_tx),
         writer_stop: writer_stop.clone(),
         subscriptions: std::collections::HashMap::new(),
+        call_tasks: JoinSet::new(),
         pending: Arc::new(Mutex::new(std::collections::HashMap::new())),
         completed: Arc::new(Mutex::new(CompletedCalls::default())),
         shutdown,
@@ -727,7 +815,7 @@ pub(crate) async fn serve_connection(
     }
 
     connection.end_subscriptions();
-    connection.cleanup();
+    connection.cleanup().await;
     drop(connection);
     if tokio::time::timeout(WRITER_DRAIN, &mut writer_task)
         .await
@@ -788,8 +876,7 @@ async fn handle_frame(connection: &mut Connection, value: &Value) -> bool {
                 && let Some(id) = params.get("subscriptionID").and_then(Value::as_str)
                 && let Some(handle) = connection.subscriptions.remove(id)
             {
-                handle.stop.cancel();
-                handle.subscription.close();
+                stop_and_join_subscription(handle, None).await;
             }
             result
         }

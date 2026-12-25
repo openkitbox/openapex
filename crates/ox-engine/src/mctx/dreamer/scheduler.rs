@@ -7,9 +7,8 @@ use anyhow::Result;
 use crate::completion::collect_text;
 use crate::mctx::historian::{HISTORIAN_COMPLETION_TIMEOUT, ModelChain};
 use crate::mctx::memory;
-use ox_core::config::Config;
+use crate::runner::Live;
 use ox_db::Db;
-use ox_llm::chat_completions::chat::Chat;
 use ox_llm::chat_completions::wire::{ChatMessage, ChatRequest};
 use ox_schema::id::now_millis;
 
@@ -69,17 +68,14 @@ pub fn dreamer_request(
 // The scheduler
 // ---------------------------------------------------------------------------
 
-/// The dreamer: the store, the config (interval and model), and the hidden
-/// completion seam. Construct one and [`Dreamer::tick`] it, or
-/// [`Dreamer::spawn`] the interval loop.
+/// The dreamer: the store and live server services handle. Construct one and
+/// [`Dreamer::tick`] it, or [`Dreamer::spawn`] the interval loop.
 pub struct Dreamer {
     db: Db,
-    /// Shared with the server: the dreamer outlives no config reload, so a
-    /// handle is all it needs.
-    config: Arc<Config>,
-    chat: Arc<dyn Chat>,
-    /// Default-model resolution for the hidden completion.
-    catalog: Arc<ox_llm::model_catalog::ModelCatalog>,
+    /// Shared live services handle (`config`, `chat`, `model_catalog`).
+    /// Snapshotted on each tick and completion so hot-reloaded endpoints and
+    /// models take effect without restarting the server.
+    live: Arc<Live>,
     /// The `(project, task)` pairs currently running in this process. The
     /// re-entrancy guard: a tick that fires while another is still inside a
     /// task sees the key and leaves it alone. See the module docs for why this
@@ -107,22 +103,15 @@ impl Drop for TaskGuard<'_> {
 }
 
 impl Dreamer {
-    /// A dreamer over `db`, configured by `config.magic_context`, issuing its
-    /// hidden completions through `chat`.
+    /// A dreamer over `db`, reading its config, chat transport, and model
+    /// catalog from `live` on every tick and completion.
     ///
     /// Returns `Arc<Self>`: the tick loop outlives its spawner and holds the
     /// object weakly, so nobody may own a bare `Dreamer`.
-    pub fn new(
-        db: Db,
-        config: Arc<Config>,
-        chat: Arc<dyn Chat>,
-        catalog: Arc<ox_llm::model_catalog::ModelCatalog>,
-    ) -> Arc<Self> {
+    pub fn new(db: Db, live: Arc<Live>) -> Arc<Self> {
         Arc::new(Self {
             db,
-            config,
-            chat,
-            catalog,
+            live,
             in_flight: Mutex::new(HashSet::new()),
         })
     }
@@ -131,7 +120,8 @@ impl Dreamer {
     /// config that skipped [`crate::mctx::MctxConfig::validated`] still cannot
     /// turn the loop into a hot reseed.
     fn interval_millis(&self) -> i64 {
-        (self.config.magic_context.dreamer_interval_minutes.max(1) as i64).saturating_mul(60_000)
+        let svc = self.live.current();
+        (svc.config.magic_context.dreamer_interval_minutes.max(1) as i64).saturating_mul(60_000)
     }
 
     /// Spawn the interval loop. The first tick fires immediately, then every
@@ -174,10 +164,12 @@ impl Dreamer {
     /// and never fails the tick, the project, or a sibling task.
     pub async fn tick(&self, now: i64) -> Result<TickReport> {
         let mut report = TickReport::default();
-        if !self.config.magic_context.enabled || !self.config.magic_context.dreamer_enabled {
+        let svc = self.live.current();
+        if !svc.config.magic_context.enabled || !svc.config.magic_context.dreamer_enabled {
             return Ok(report);
         }
-        let interval = self.interval_millis();
+        let interval = (svc.config.magic_context.dreamer_interval_minutes.max(1) as i64)
+            .saturating_mul(60_000);
         // A provider that just throttled gets no background completions for
         // the cool-down: the model-free tasks still run, the rest wait for
         // the next tick (their due slot is unchanged, so nothing is lost).
@@ -405,7 +397,8 @@ impl Dreamer {
     }
 
     async fn complete_chain(&self, system: &str, user_prompt: &str) -> Result<String, TaskFailure> {
-        let models = crate::runner::model_roles::dreamer_models(&self.config, &self.catalog)
+        let svc = self.live.current();
+        let models = crate::runner::model_roles::dreamer_models(&svc.config, &svc.model_catalog)
             .map_err(|error| TaskFailure {
                 class: FailureClass::NoModels,
                 message: error.root_cause().to_string(),
@@ -416,7 +409,7 @@ impl Dreamer {
             let request = dreamer_request(model, system, user_prompt);
             // Dreamer has no parent session policy; the request carries no
             // reasoning effort deliberately, leaving the provider's default.
-            match collect_text(&self.chat, &request, Some(&model.provider_id), "dreamer").await {
+            match collect_text(&svc.chat, &request, Some(&model.provider_id), "dreamer").await {
                 Ok(text) => break text,
                 Err(error) => {
                     let Some(next) = chain.next_after(model) else {

@@ -185,6 +185,10 @@ impl DrainCtx {
             return;
         }
         let svc = self.live.current();
+        self.apply_services(&svc);
+    }
+
+    fn apply_services(&mut self, svc: &super::Services) {
         self.config = Arc::clone(&svc.config);
         self.chat = Arc::clone(&svc.chat);
         self.model_catalog = Arc::clone(&svc.model_catalog);
@@ -567,7 +571,10 @@ async fn run_turn(
     unattended: Option<&[Rule]>,
 ) -> Result<TurnOutcome> {
     let mut local = busy.clone();
-    local.refresh();
+    let svc = local.live.current();
+    if svc.generation != local.generation {
+        local.apply_services(&svc);
+    }
     // The marker belongs to one inbox item, so it rides on this turn's copy
     // only. Later prompts in the same busy period start unmarked.
     local.unattended = unattended.map(<[Rule]>::to_vec);
@@ -582,12 +589,17 @@ async fn run_turn(
         Ok(selection) => selection,
         Err(error) => return Ok(TurnOutcome::Failed(unknown_error(error.to_string()))),
     };
+    if local.agent.id != agent.id {
+        local.agent = agent;
+        local.tools = svc.tools_for(agent);
+    }
     // The snapshot is taken from the refreshed generation, the same one the
     // agent selection above came from, so the two cannot cross revisions.
     let model =
         super::model_roles::turn_model(&local.model_catalog, requested, session_model.clone());
     if let Some((provider, target_model)) = super::acp::resolve_acp_target(&local, &model) {
-        return super::acp::run_turn(&local, token, &agent, &model, &provider, &target_model).await;
+        return super::acp::run_turn(&local, token, agent.id, &model, &provider, &target_model)
+            .await;
     }
     let mut tool_view = if local.relief.is_active(&local.db, &local.session_id).await? {
         ToolView::Relief
@@ -608,7 +620,7 @@ async fn run_turn(
         let final_step = is_final_step(progress.completed, ctx.config.turn.max_steps, wrap_up);
         let mut params = super::step::StepParams {
             assistant_message_id: id::id("msg"),
-            agent: &agent,
+            agent: agent.id,
             model: &model,
             final_step,
             tool_view,

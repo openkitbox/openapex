@@ -61,6 +61,50 @@ fn chat_transport(config: &Config) -> Result<Arc<dyn runner::Chat>> {
     Ok(Arc::new(router))
 }
 
+/// Build an [`ox_acp_client::AcpHub`] and its discovery-wired
+/// [`model_catalog::ModelCatalog`] from `config`. Shared by startup and
+/// hot-reload so both construct identical catalog discovery wiring.
+pub(crate) fn build_acp_and_catalog(
+    config: &Config,
+    directory: PathBuf,
+    acp_permissions: Arc<dyn ox_acp_client::PermissionHandler>,
+) -> (Arc<ox_acp_client::AcpHub>, Arc<model_catalog::ModelCatalog>) {
+    let acp = Arc::new(ox_acp_client::AcpHub::new(
+        directory,
+        config.llm.acp_providers.clone(),
+        Some(acp_permissions),
+    ));
+    let model_catalog = model_catalog::ModelCatalog::new_with_discovery(
+        &config.llm,
+        Some(Arc::clone(&acp) as Arc<dyn model_catalog::ModelDiscovery>),
+    );
+    (acp, model_catalog)
+}
+
+/// Chat transport, ACP hub, and discovery-wired model catalog built together
+/// from a config snapshot.
+pub(crate) struct ChatAndCatalog {
+    pub(crate) chat: Arc<dyn runner::Chat>,
+    pub(crate) acp: Arc<ox_acp_client::AcpHub>,
+    pub(crate) model_catalog: Arc<model_catalog::ModelCatalog>,
+}
+
+/// Build the chat transport, ACP hub, and discovery-wired model catalog from
+/// `config`. Shared by startup and hot-reload.
+pub(crate) fn build_chat_and_catalog(
+    config: &Config,
+    directory: PathBuf,
+    acp_permissions: Arc<dyn ox_acp_client::PermissionHandler>,
+) -> Result<ChatAndCatalog> {
+    let chat = chat_transport(config)?;
+    let (acp, model_catalog) = build_acp_and_catalog(config, directory, acp_permissions);
+    Ok(ChatAndCatalog {
+        chat,
+        acp,
+        model_catalog,
+    })
+}
+
 /// Apply the keys `/connect` stored (the `credential` table) to the endpoint
 /// config.
 ///
@@ -70,7 +114,7 @@ fn chat_transport(config: &Config) -> Result<Arc<dyn runner::Chat>> {
 /// catalogue entry with no route behind it. A database read failure is
 /// propagated, not swallowed — running without the user's credentials would
 /// silently drop their providers.
-async fn apply_credentials(db: &Db, config: &mut Config) -> Result<()> {
+pub(crate) async fn apply_credentials(db: &Db, config: &mut Config) -> Result<()> {
     let credentials = ox_core::credential::load(db)
         .await
         .map_err(|error| anyhow::anyhow!("loading stored credentials failed: {error:#}"))?;
@@ -225,19 +269,15 @@ async fn build_state_with_mode(
     // the listener first and install the handshakes through a generation swap.
     let runtime = crate::runtime::Runtime::new();
     let mcp = runtime.new_hub();
-    if mcp_startup == McpStartup::Await {
-        register_mcp_tools(&mcp, &config.mcp, &directory, &mut tools).await;
-    }
     let acp_permissions = Arc::new(runner::AcpPermissionBridge::new());
-    let acp = Arc::new(ox_acp_client::AcpHub::new(
+    let (acp, model_catalog) = build_acp_and_catalog(
+        &config,
         directory.clone(),
-        config.llm.acp_providers.clone(),
-        Some(Arc::clone(&acp_permissions) as Arc<dyn ox_acp_client::PermissionHandler>),
-    ));
-    let model_catalog = model_catalog::ModelCatalog::new_with_discovery(
-        &config.llm,
-        Some(Arc::clone(&acp) as Arc<dyn model_catalog::ModelDiscovery>),
+        Arc::clone(&acp_permissions) as Arc<dyn ox_acp_client::PermissionHandler>,
     );
+    if let Err(hub) = runtime.own_acp_hub(Arc::clone(&acp)) {
+        hub.shutdown().await;
+    }
     // The TUI renders its question dialog purely from the ephemeral
     // `form.created` / `form.replied` / `form.cancelled` frames, so the
     // process-wide form registry must broadcast on this same bus (the one
@@ -257,9 +297,16 @@ async fn build_state_with_mode(
         Arc::clone(&automation_running),
     );
     tools.register_automations(automation_host);
+    // Register MCP tools AFTER all builtin/non-MCP tools (including
+    // `automation_*`) so `Await`, `Deferred`, and hot-reload all arbitrate MCP
+    // tool names in the exact same non-destructive order.
+    if mcp_startup == McpStartup::Await {
+        register_mcp_tools(&mcp, &config.mcp, &directory, &mut tools).await;
+    }
     let tools = Arc::new(tools);
     let db_handle = db.clone();
     let bus_handle = bus.clone();
+    let advertised_urls = vec![format!("http://{}", config.listen)];
     let runner = Runner::from_parts(runner::RunnerParts {
         config: std::sync::Arc::clone(&config),
         directory: directory.clone(),
@@ -279,7 +326,7 @@ async fn build_state_with_mode(
     let permissions = runner.permission_service();
     let live = runner.live();
     let _ = automation_live.set(Arc::clone(&live));
-    Ok(AppState {
+    let state = AppState {
         db: db_handle,
         bus: bus_handle,
         directory,
@@ -291,9 +338,18 @@ async fn build_state_with_mode(
         embedder,
         runtime,
         service_password: None,
+        advertised_urls,
         automation_grants,
         automation_running,
-    })
+    };
+    if mcp_startup == McpStartup::Await
+        && !state.is_closing()
+        && !state.services().config.mcp.servers.is_empty()
+        && let Err(error) = crate::api::mcp_events::restart(&state).await
+    {
+        tracing::warn!(%error, "MCP event subscription startup failed");
+    }
+    Ok(state)
 }
 
 /// Connect every configured MCP server through `hub` and register its tools.
@@ -400,7 +456,7 @@ impl RpcListener {
         } else {
             None
         };
-        let server = RpcServer::bind(path).await?;
+        let server = RpcServer::bind_with_stop(path, state.runtime.stop().child_token()).await?;
         let stop = server.stop_token();
         let shutdown = Arc::new(CancellationToken::new());
         let service = Arc::new(Service::new(build_router(state.clone())));
@@ -466,6 +522,122 @@ pub async fn run_with(config: Config, opts: ServeOptions) -> Result<()> {
     run_with_companion(config, opts, None).await
 }
 
+struct ManagedRegistration {
+    path: PathBuf,
+    registration: service::Registration,
+}
+
+struct ServePlan<'a> {
+    config: Config,
+    service_password: Option<String>,
+    advertised_urls: Vec<String>,
+    rpc_socket_path: &'a Path,
+    idle: Option<Duration>,
+    companion: Option<CompanionStarter>,
+    managed: Option<ManagedRegistration>,
+}
+
+/// Shared orchestration for normal, idle, and managed service modes.
+///
+/// On both normal shutdown and any startup failure after [`compose`], admissions
+/// close first, then any started companion and RPC listeners drain while
+/// `Runtime`/DB/MCP are still alive, then managed registration is released, and
+/// finally [`runtime::Runtime::shutdown`] tears down owned background resources.
+async fn serve_composed(acceptor: impl salvo::conn::Acceptor, plan: ServePlan<'_>) -> Result<()> {
+    let ServePlan {
+        config,
+        service_password,
+        advertised_urls,
+        rpc_socket_path,
+        idle,
+        companion,
+        managed,
+    } = plan;
+    let (state, router) =
+        compose_with_options(config, service_password, Some(advertised_urls)).await?;
+    let mut first_error: Option<anyhow::Error> = None;
+
+    let mut registration_guard: Option<service::RegistrationGuard> = None;
+    let mut rpc: Option<RpcListener> = None;
+    let mut finish_companion: Option<CompanionFinish> = None;
+
+    let managed_info = if let Some(managed) = managed {
+        match service::write_registration(&managed.path, managed.registration.clone()) {
+            Ok(guard) => {
+                registration_guard = Some(guard);
+                Some((managed.path, managed.registration))
+            }
+            Err(error) => {
+                let _ = first_error.get_or_insert(error.into());
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if first_error.is_none() {
+        match RpcListener::start(&state, rpc_socket_path).await {
+            Ok(listener) => rpc = Some(listener),
+            Err(error) => {
+                let _ = first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    if first_error.is_none()
+        && let Some(start) = companion
+    {
+        match start(state.clone()).await {
+            Ok(finish) => finish_companion = Some(finish),
+            Err(error) => {
+                let _ = first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    if first_error.is_none()
+        && let Some((registration_path, registration)) = managed_info
+    {
+        let runtime = Arc::clone(&state.runtime);
+        let stop = runtime.stop().clone();
+        let runtime_for_watch = Arc::clone(&runtime);
+        let watcher = tokio::spawn(service::watch_registration(
+            registration_path,
+            registration,
+            stop,
+            move || runtime_for_watch.stop().cancel(),
+        ));
+        if let Err(watcher) = state.runtime.adopt(watcher)
+            && let Err(error) = watcher.await
+        {
+            let _ = first_error.get_or_insert(anyhow::anyhow!("service watcher failed: {error}"));
+        }
+    }
+
+    if first_error.is_none() {
+        serve_listener(acceptor, &state, router, idle, Signals::Handle).await;
+    }
+
+    state.runtime.close_admissions(&state);
+    if let Some(finish) = finish_companion {
+        finish.await;
+    }
+    if let Some(rpc) = rpc {
+        rpc.finish().await;
+    }
+    if let Some(guard) = registration_guard
+        && let Err(error) = guard.release()
+    {
+        let _ = first_error.get_or_insert(error.into());
+    }
+    if let Err(error) = state.runtime.shutdown(&state).await {
+        let _ = first_error.get_or_insert(error);
+    }
+
+    first_error.map_or(Ok(()), Err)
+}
+
 /// [`run_with`] plus an optional companion listener that shares the same
 /// composed [`AppState`] and graceful shutdown lifecycle.
 pub async fn run_with_companion(
@@ -477,39 +649,35 @@ pub async fn run_with_companion(
     let uds = instance::bind_unix(&opts.socket_path).await?;
     let outcome = async {
         if opts.exit_when_idle {
-            let (state, router) = compose(config).await?;
-            let rpc = RpcListener::start(&state, &opts.rpc_socket_path).await?;
-            let finish_companion = match companion {
-                Some(start) => Some(start(state.clone()).await?),
-                None => None,
-            };
-            let outcome = serve_with(uds, state, router, Some(opts.grace), Signals::Handle).await;
-            if let Some(finish) = finish_companion {
-                finish.await;
-            }
-            rpc.finish().await;
-            outcome
+            serve_composed(
+                uds,
+                ServePlan {
+                    config,
+                    service_password: None,
+                    advertised_urls: Vec::new(),
+                    rpc_socket_path: &opts.rpc_socket_path,
+                    idle: Some(opts.grace),
+                    companion,
+                    managed: None,
+                },
+            )
+            .await
         } else {
             let tcp = TcpListener::new(config.listen.clone()).try_bind().await?;
-            let (state, router) = compose(config).await?;
-            let rpc = RpcListener::start(&state, &opts.rpc_socket_path).await?;
-            let finish_companion = match companion {
-                Some(start) => Some(start(state.clone()).await?),
-                None => None,
-            };
-            let outcome = serve_with(
+            let bound_addr = tcp.local_addr()?;
+            serve_composed(
                 JoinedAcceptor::new(tcp, uds),
-                state,
-                router,
-                None,
-                Signals::Handle,
+                ServePlan {
+                    config,
+                    service_password: None,
+                    advertised_urls: vec![format!("http://{bound_addr}")],
+                    rpc_socket_path: &opts.rpc_socket_path,
+                    idle: None,
+                    companion,
+                    managed: None,
+                },
             )
-            .await;
-            if let Some(finish) = finish_companion {
-                finish.await;
-            }
-            rpc.finish().await;
-            outcome
+            .await
         }
     }
     .await;
@@ -517,47 +685,6 @@ pub async fn run_with_companion(
     // so the file is ours to remove.
     let _ = std::fs::remove_file(&opts.socket_path);
     outcome
-}
-
-/// The listener and shutdown policy for a managed service. A managed service
-/// always joins the configured TCP listener with the ox unix socket; `idle`
-/// only changes when the shared serving loop stops itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ServiceServePlan {
-    idle: Option<Duration>,
-    joins_unix_socket: bool,
-}
-
-fn service_serve_plan(idle: Option<Duration>) -> ServiceServePlan {
-    ServiceServePlan {
-        idle,
-        joins_unix_socket: true,
-    }
-}
-
-/// Complete the portion of managed startup that owns a registration. Every
-/// outcome after registration is written still attempts release; the first
-/// failure remains the returned error.
-async fn run_after_registration<Adoption, Serve, Release>(
-    adoption: Adoption,
-    serve: Serve,
-    release: Release,
-) -> Result<()>
-where
-    Adoption: std::future::Future<Output = Result<()>>,
-    Serve: std::future::Future<Output = Result<()>>,
-    Release: FnOnce() -> std::io::Result<()>,
-{
-    let mut first_error = adoption.await.err();
-    if first_error.is_none() {
-        first_error = serve.await.err();
-    }
-    if let Err(error) = release()
-        && first_error.is_none()
-    {
-        first_error = Some(error.into());
-    }
-    first_error.map_or(Ok(()), Err)
 }
 
 /// Run an OpenCode-managed service on its configured TCP endpoint and the ox
@@ -590,65 +717,32 @@ pub async fn run_service_with_companion(
     let uds = instance::bind_unix(&opts.socket_path).await?;
     config.listen = address.to_string();
     let password = service_config.password.clone();
-    let plan = service_serve_plan(idle);
-    let outcome = async {
-        let (state, router) = compose_with_service_password(config, Some(password.clone())).await?;
-        let registration = service::Registration {
-            id: service::new_registration_id(),
-            version: service::UPSTREAM_COMPAT_VERSION.to_owned(),
-            url: format!(
-                "http://{}",
-                service::format_host_port(&address.ip().to_string(), address.port())
-            ),
-            pid: std::process::id(),
-            password,
-        };
-        let registration_guard =
-            match service::write_registration(&registration_path, registration.clone()) {
-                Ok(guard) => guard,
-                Err(error) => {
-                    if let Err(shutdown_error) = state.runtime.shutdown(&state).await {
-                        tracing::warn!(
-                            error = %shutdown_error,
-                            "managed service cleanup failed after registration write failure"
-                        );
-                    }
-                    return Err(error.into());
-                }
-            };
-        let rpc = RpcListener::start(&state, &opts.rpc_socket_path).await?;
-        let finish_companion = match companion {
-            Some(start) => Some(start(state.clone()).await?),
-            None => None,
-        };
-        let runtime = Arc::clone(&state.runtime);
-        let stop = runtime.stop().clone();
-        let runtime_for_watch = Arc::clone(&runtime);
-        let watcher = tokio::spawn(service::watch_registration(
-            registration_path,
-            registration,
-            stop,
-            move || runtime_for_watch.stop().cancel(),
-        ));
-        let adoption_runtime = Arc::clone(&state.runtime);
-        let adoption = async move {
-            if let Err(watcher) = adoption_runtime.adopt(watcher) {
-                watcher
-                    .await
-                    .map_err(|error| anyhow::anyhow!("service watcher failed: {error}"))?;
-            }
-            Ok(())
-        };
-        let acceptor = JoinedAcceptor::new(tcp, uds);
-        let serve = async { serve_with(acceptor, state, router, plan.idle, Signals::Handle).await };
-        let outcome =
-            run_after_registration(adoption, serve, || registration_guard.release()).await;
-        if let Some(finish) = finish_companion {
-            finish.await;
-        }
-        rpc.finish().await;
-        outcome
-    }
+    let url = format!(
+        "http://{}",
+        service::format_host_port(&address.ip().to_string(), address.port())
+    );
+    let registration = service::Registration {
+        id: service::new_registration_id(),
+        version: service::UPSTREAM_COMPAT_VERSION.to_owned(),
+        url: url.clone(),
+        pid: std::process::id(),
+        password: password.clone(),
+    };
+    let outcome = serve_composed(
+        JoinedAcceptor::new(tcp, uds),
+        ServePlan {
+            config,
+            service_password: Some(password),
+            advertised_urls: vec![url],
+            rpc_socket_path: &opts.rpc_socket_path,
+            idle,
+            companion,
+            managed: Some(ManagedRegistration {
+                path: registration_path,
+                registration,
+            }),
+        },
+    )
     .await;
     let _ = std::fs::remove_file(&opts.socket_path);
     outcome
@@ -658,13 +752,21 @@ pub async fn run_service_with_companion(
 /// the shared seam between [`run`] (binds `config.listen`) and `ox acp`
 /// own-mode (binds an ephemeral port and reports the real address).
 pub async fn compose(config: Config) -> Result<(AppState, Router)> {
-    compose_with_service_password(config, None).await
+    compose_with_options(config, None, None).await
 }
 
 /// Compose the full server state with an optional managed-service credential.
 pub async fn compose_with_service_password(
     config: Config,
     service_password: Option<String>,
+) -> Result<(AppState, Router)> {
+    compose_with_options(config, service_password, None).await
+}
+
+async fn compose_with_options(
+    config: Config,
+    service_password: Option<String>,
+    advertised_urls: Option<Vec<String>>,
 ) -> Result<(AppState, Router)> {
     let mut tools = runner::ToolRegistry::with_builtins();
     // Tests that inject their own registry keep a deterministic toolset.
@@ -702,6 +804,9 @@ pub async fn compose_with_service_password(
     )
     .await?;
     state.service_password = service_password;
+    if let Some(urls) = advertised_urls {
+        state = state.with_advertised_urls(urls);
+    }
     let stop = state.runtime.stop().clone();
     // Startup producers are adopted before the listener exists: `compose`
     // never runs once shutdown has started, but an adopted handle that the
@@ -757,13 +862,8 @@ pub async fn compose_with_service_password(
     // it, and deliberately not part of `build_state_with`: tests must not
     // acquire a background loop that writes to their database.
     if svc.config.magic_context.enabled && svc.config.magic_context.dreamer_enabled {
-        let dreamer = mctx::dreamer::Dreamer::new(
-            state.db.clone(),
-            Arc::clone(&svc.config),
-            state.runner.chat(),
-            Arc::clone(&svc.model_catalog),
-        )
-        .spawn(stop.clone());
+        let dreamer = mctx::dreamer::Dreamer::new(state.db.clone(), Arc::clone(&state.live))
+            .spawn(stop.clone());
         adopt(&state, Some(dreamer)).await;
     }
     // A fold that was in flight when the previous process died left its
@@ -861,25 +961,24 @@ fn announce_mcp_status_changes(bus: &EventBus, hub: &ox_mcp::Hub, directory: &st
 /// generation 1; this task then steps aside rather than overwriting it with a
 /// handshake built from the config it started with.
 fn spawn_mcp_startup(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
-    let runtime = Arc::clone(&state.runtime);
-    let live = Arc::clone(&state.live);
-    let bus = state.bus.clone();
-    let directory = state.directory.clone();
+    let state = state.clone();
     let servers = state.services().config.mcp.clone();
     Some(tokio::spawn(async move {
-        let base = live.current();
+        let base = state.live.current();
         let none: [&str; 0] = [];
         let mut tools = base.tools.without(&none);
-        let mcp = runtime.new_hub();
-        register_mcp_tools(&mcp, &servers, &directory, &mut tools).await;
-        if runtime.is_closing() {
+        let mcp = state.runtime.new_hub();
+        let mcp_for_cleanup = Arc::clone(&mcp);
+        register_mcp_tools(&mcp, &servers, &state.directory, &mut tools).await;
+        if state.runtime.is_closing() {
             if let Err(error) = mcp.shutdown().await {
                 tracing::warn!(error = %error, "MCP startup cleanup failed during shutdown");
             }
             return;
         }
         let registered = mcp.tool_names().len();
-        let installed = live
+        let installed = state
+            .live
             .replace(move |old| async move {
                 if old.generation != 0 {
                     anyhow::bail!("MCP startup superseded by a config reload");
@@ -896,13 +995,26 @@ fn spawn_mcp_startup(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
             .await;
         match installed {
             Ok(installed) => {
-                announce_mcp_status_changes(&bus, &installed.mcp, &directory);
+                announce_mcp_status_changes(&state.bus, &installed.mcp, &state.directory);
+                if !state.is_closing()
+                    && let Err(error) = crate::api::mcp_events::restart(&state).await
+                {
+                    tracing::warn!(%error, "MCP event subscription startup failed");
+                }
                 tracing::info!(
                     tools = registered,
                     "MCP servers connected; their tools are live"
                 );
             }
-            Err(error) => tracing::info!(%error, "MCP startup left the current generation alone"),
+            Err(error) => {
+                if let Err(cleanup_error) = mcp_for_cleanup.shutdown().await {
+                    tracing::warn!(
+                        error = %cleanup_error,
+                        "MCP startup cleanup failed after superseded install"
+                    );
+                }
+                tracing::info!(%error, "MCP startup left the current generation alone");
+            }
         }
     }))
 }
@@ -1017,24 +1129,13 @@ pub enum Signals {
     Ignore,
 }
 
-/// Serve on `acceptor`. With `idle = Some(grace)` the server stops itself
-/// once [`lifecycle::Lifecycle::try_close`] says no lease, no turn and a full
-/// `grace` of quiet. With [`Signals::Handle`], SIGINT and SIGTERM stop it
-/// gracefully too. Cancelling [`runtime::Runtime::stop`] also stops it, which
-/// is how an embedding caller (`ox acp` own mode) asks the listener to end.
-///
-/// However serving ends, [`runtime::Runtime::shutdown`] then closes
-/// admissions and awaits everything the composition owns: actors, the shell
-/// domain, maintenance producers, MCP transports and the database's rollback
-/// cleanup. A SIGKILL of ox cannot be handled. Never composes state or reads
-/// the real home.
-pub async fn serve_with(
+async fn serve_listener(
     acceptor: impl salvo::conn::Acceptor,
-    state: AppState,
+    state: &AppState,
     router: Router,
     idle: Option<Duration>,
     signals: Signals,
-) -> Result<()> {
+) {
     let server = Server::new(acceptor);
     let runtime = Arc::clone(&state.runtime);
     let watcher = idle.map(|grace| {
@@ -1094,7 +1195,28 @@ pub async fn serve_with(
         task.abort();
         let _ = task.await;
     }
-    runtime.shutdown(&state).await
+}
+
+/// Serve on `acceptor`. With `idle = Some(grace)` the server stops itself
+/// once [`lifecycle::Lifecycle::try_close`] says no lease, no turn and a full
+/// `grace` of quiet. With [`Signals::Handle`], SIGINT and SIGTERM stop it
+/// gracefully too. Cancelling [`runtime::Runtime::stop`] also stops it, which
+/// is how an embedding caller (`ox acp` own mode) asks the listener to end.
+///
+/// However serving ends, [`runtime::Runtime::shutdown`] then closes
+/// admissions and awaits everything the composition owns: actors, the shell
+/// domain, maintenance producers, MCP transports and the database's rollback
+/// cleanup. A SIGKILL of ox cannot be handled. Never composes state or reads
+/// the real home.
+pub async fn serve_with(
+    acceptor: impl salvo::conn::Acceptor,
+    state: AppState,
+    router: Router,
+    idle: Option<Duration>,
+    signals: Signals,
+) -> Result<()> {
+    serve_listener(acceptor, &state, router, idle, signals).await;
+    state.runtime.shutdown(&state).await
 }
 
 /// Resolve with the name of the first shutdown signal: SIGINT (ctrl+c) or

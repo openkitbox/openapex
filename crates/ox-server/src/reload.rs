@@ -20,83 +20,148 @@
 //!
 //! Known deviations from upstream: a failed reload keeps the old services
 //! (upstream has already invalidated them); pending forms are not cancelled;
-//! refresh events are stamped with the requesting directory only; the
-//! Dreamer keeps the chat/catalog it was spawned with until restart.
+//! refresh events are stamped with the requesting directory only.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use ox_core::config::Config;
 use ox_engine::runner::ServiceSet;
-use ox_llm::model_catalog::ModelCatalog;
 use serde_json::{Value, json};
 
 use crate::api::AppState;
-use crate::{chat_transport, register_mcp_tools};
+use crate::{ChatAndCatalog, apply_credentials, build_chat_and_catalog, register_mcp_tools};
 
-/// Reload the configuration and swap the services; on success announce the
+enum ConfigSource<'a> {
+    Disk,
+    Bytes(&'a [u8]),
+}
+
+/// Reload the configuration from disk (strict: fails closed if `ox.toml` is
+/// missing or unreadable) and swap the services; on success announce the
 /// change to clients of `directory`.
 pub(crate) async fn run(state: &AppState, directory: &str) -> Result<()> {
-    // The file is read inside the gate, so a reload that reads later always
+    run_with_source(state, directory, ConfigSource::Disk).await
+}
+
+/// Reload the configuration from already-read bytes (eliminating double-read
+/// TOCTOU in the config watcher) and swap the services; on success announce
+/// the change to clients of `directory`.
+pub(crate) async fn run_with_bytes(state: &AppState, directory: &str, raw: &[u8]) -> Result<()> {
+    run_with_source(state, directory, ConfigSource::Bytes(raw)).await
+}
+
+async fn run_with_source(
+    state: &AppState,
+    directory: &str,
+    source: ConfigSource<'_>,
+) -> Result<()> {
+    // The config load runs inside the gate, so a reload that reads later always
     // installs later and pins against the generation it replaces.
     let mut was: BTreeSet<String> = BTreeSet::new();
+    let mut candidate_acp: Option<Arc<ox_acp_client::AcpHub>> = None;
+    let mut retired_acp: Option<Arc<ox_acp_client::AcpHub>> = None;
+    let mut candidate_mcp: Option<Arc<ox_mcp::Hub>> = None;
     let was_slot = &mut was;
-    let after = state
+    let candidate_acp_slot = &mut candidate_acp;
+    let retired_acp_slot = &mut retired_acp;
+    let candidate_mcp_slot = &mut candidate_mcp;
+    let outcome = state
         .live
         .replace(|old| async move {
-            let mut next = Config::load_from(state.config_path.clone())
-                .with_context(|| format!("reload {}", state.config_path.display()))?;
-            next.attach_privacy()
-                .with_context(|| format!("reload privacy {}", state.config_path.display()))?;
+            let next = match source {
+                ConfigSource::Disk => {
+                    let raw = tokio::fs::read(&state.config_path)
+                        .await
+                        .with_context(|| format!("read config {}", state.config_path.display()))?;
+                    Config::parse_from_bytes(state.config_path.clone(), &raw)
+                        .with_context(|| format!("reload {}", state.config_path.display()))?
+                }
+                ConfigSource::Bytes(raw) => {
+                    Config::parse_from_bytes(state.config_path.clone(), raw)
+                        .with_context(|| format!("reload {}", state.config_path.display()))?
+                }
+            };
+            let config_path_display = state.config_path.display().to_string();
+            let mut next = tokio::task::spawn_blocking(move || {
+                let mut next = next;
+                next.attach_privacy()?;
+                Ok::<Config, anyhow::Error>(next)
+            })
+            .await
+            .context("join privacy reload task")?
+            .with_context(|| format!("reload privacy {config_path_display}"))?;
             // Keys `/connect` stored live in the database, not in `ox.toml`, so
             // every reload re-reads them before the transport is rebuilt —
             // otherwise a hot reload would forget a provider connected in this
             // process' lifetime.
-            let credentials = ox_core::credential::load(&state.db)
-                .await
-                .context("loading stored credentials")?;
-            next.llm.apply_credentials(&credentials);
+            apply_credentials(&state.db, &mut next).await?;
             for name in next.pin_restart_only(&old.config) {
                 tracing::warn!(
                     key = name,
                     "config key requires a restart; keeping the running value"
                 );
             }
-            if old.config.magic_context.dreamer_enabled {
-                tracing::warn!(
-                    "the dreamer keeps its previous chat transport and catalog until restart"
-                );
-            }
-            let chat = chat_transport(&next)?;
-            let acp = std::sync::Arc::new(ox_acp_client::AcpHub::new(
+            let ChatAndCatalog {
+                chat,
+                acp,
+                model_catalog,
+            } = build_chat_and_catalog(
+                &next,
                 state.directory.clone(),
-                next.llm.acp_providers.clone(),
-                Some(state.runner.acp_permission_bridge()
-                    as std::sync::Arc<dyn ox_acp_client::PermissionHandler>),
-            ));
-            let model_catalog = ModelCatalog::new_with_discovery(
-                &next.llm,
-                Some(std::sync::Arc::clone(&acp)
-                    as std::sync::Arc<dyn ox_llm::model_catalog::ModelDiscovery>),
-            );
+                state.runner.acp_permission_bridge() as Arc<dyn ox_acp_client::PermissionHandler>,
+            )?;
+            if let Err(hub) = state.runtime.own_acp_hub(Arc::clone(&acp)) {
+                hub.shutdown().await;
+                anyhow::bail!("server is shutting down");
+            }
+            *candidate_acp_slot = Some(Arc::clone(&acp));
             model_catalog.refresh().await?;
             let mcp = state.runtime.new_hub();
+            *candidate_mcp_slot = Some(Arc::clone(&mcp));
             let stale = old.mcp.tool_names();
             let stale: Vec<&str> = stale.iter().map(String::as_str).collect();
             let mut tools = old.tools.without(&stale);
             register_mcp_tools(&mcp, &next.mcp, &state.directory, &mut tools).await;
             *was_slot = old.mcp.servers().into_iter().map(|s| s.name).collect();
+            *retired_acp_slot = Some(Arc::clone(&old.acp));
             Ok(ServiceSet {
-                config: std::sync::Arc::new(next),
+                config: Arc::new(next),
                 chat,
                 model_catalog,
                 mcp,
                 acp,
-                tools: std::sync::Arc::new(tools),
+                tools: Arc::new(tools),
             })
         })
-        .await?;
+        .await;
 
+    let after = match outcome {
+        Ok(after) => after,
+        Err(error) => {
+            if let Some(acp) = candidate_acp {
+                state.runtime.remove_acp_hub(&acp);
+                acp.shutdown().await;
+            }
+            if let Some(mcp) = candidate_mcp
+                && let Err(cleanup_error) = mcp.shutdown().await
+            {
+                tracing::warn!(
+                    error = %cleanup_error,
+                    "reload candidate MCP hub cleanup failed"
+                );
+            }
+            return Err(error);
+        }
+    };
+
+    if let Some(retired) = retired_acp
+        && !Arc::ptr_eq(&retired, &after.acp)
+    {
+        state.runtime.remove_acp_hub(&retired);
+        retired.shutdown().await;
+    }
     announce(state, directory, &was, &after);
     if let Err(error) = crate::api::mcp_events::restart(state).await {
         tracing::warn!(%error, "MCP event subscription rebuild failed");

@@ -18,6 +18,7 @@ use crate::decision::{
     schedule_finished, settle,
 };
 use crate::lease::Lease;
+use crate::running::RunningBook;
 use crate::store::{AutomationStore, Completion, FinishResult};
 use crate::types::{Info, Outcome, Status, Trigger};
 
@@ -147,6 +148,7 @@ pub struct Scheduler<'a> {
     config: SchedulerConfig,
     enabled: bool,
     claim_guard: Option<ClaimGuard>,
+    running: Option<Arc<RunningBook>>,
 }
 
 impl<'a> Scheduler<'a> {
@@ -159,15 +161,26 @@ impl<'a> Scheduler<'a> {
             config: SchedulerConfig::new(),
             enabled: true,
             claim_guard: None,
+            running: None,
         }
     }
 
     /// Check whether a due id may be claimed. Returning `false` skips the id
     /// without touching its ticket or schedule, so in-flight manual runs keep
-    /// their claim; the handler still guards against races after the claim.
+    /// their claim; prefer [`Self::with_running_book`] to hold the exclusion
+    /// continuously from pre-claim through settlement.
     #[must_use]
     pub fn with_claim_guard(mut self, guard: ClaimGuard) -> Self {
         self.claim_guard = Some(guard);
+        self
+    }
+
+    /// Share the process-local running book so each due id acquires its
+    /// [`crate::running::RunningGuard`] before claiming or settling in the
+    /// store and holds it until settlement finishes.
+    #[must_use]
+    pub fn with_running_book(mut self, running: Arc<RunningBook>) -> Self {
+        self.running = Some(running);
         self
     }
 
@@ -236,13 +249,24 @@ impl<'a> Scheduler<'a> {
                 expires_at: info.expires_at,
                 retry_at,
             });
-            if !matches!(decision, Decision::Skip)
-                && let Some(guard) = &self.claim_guard
+            if matches!(decision, Decision::Skip) {
+                continue;
+            }
+            if let Some(guard) = &self.claim_guard
                 && !guard(id.as_str())
             {
                 report.already_running += 1;
                 continue;
             }
+            let running_guard = if let Some(running) = &self.running {
+                let Some(guard) = running.try_begin(&info.id) else {
+                    report.already_running += 1;
+                    continue;
+                };
+                Some(guard)
+            } else {
+                None
+            };
             match decision {
                 Decision::Skip => {}
                 Decision::Expire => {
@@ -267,6 +291,7 @@ impl<'a> Scheduler<'a> {
                         FinishResult::Applied => report.expired += 1,
                         FinishResult::MissingTicket => report.stale_finish += 1,
                     }
+                    drop(running_guard);
                 }
                 Decision::Missed => {
                     let at = matches!(info.trigger, Trigger::At { .. });
@@ -294,20 +319,20 @@ impl<'a> Scheduler<'a> {
                         FinishResult::Applied => report.missed += 1,
                         FinishResult::MissingTicket => report.stale_finish += 1,
                     }
+                    drop(running_guard);
                 }
                 Decision::Fire { late } => {
-                    if self.store.claim(&id, now_ms, info.run_count).await? {
-                        // `claim` issues a new ticket; settle must carry that
-                        // number, not the revision observed before claiming.
-                        if let Some(claimed) = self.store.get(&id).await? {
-                            claims.push(ClaimedRun {
+                    if let Some(claimed) = self.store.claim_due(&id, now_ms, info.run_count).await?
+                    {
+                        claims.push((
+                            ClaimedRun {
                                 info: claimed,
                                 late,
-                            });
-                        } else {
-                            report.missing += 1;
-                        }
+                            },
+                            running_guard,
+                        ));
                     } else {
+                        drop(running_guard);
                         report.not_claimed += 1;
                     }
                 }
@@ -320,24 +345,29 @@ impl<'a> Scheduler<'a> {
 
         let mut aborts = Vec::with_capacity(claims.len());
         let mut futures = Vec::with_capacity(claims.len());
-        for run in claims {
+        for (run, running_guard) in claims {
             let future = handler(&run.info);
             let (future, abort) = futures_util::future::abortable(future);
             aborts.push(abort);
-            futures.push(async move { (run, future.await) });
+            futures.push(async move { (run, running_guard, future.await) });
         }
-        let mut running = stream::iter(futures).buffer_unordered(self.config.concurrency);
+        let mut in_flight = stream::iter(futures).buffer_unordered(self.config.concurrency);
         let heartbeat = tokio::time::sleep(self.config.heartbeat);
         tokio::pin!(heartbeat);
         loop {
             tokio::select! {
-                next = running.next() => {
-                    let Some((run, outcome)) = next else { break; };
+                next = in_flight.next() => {
+                    let Some((run, running_guard, outcome)) = next else { break; };
                     // An aborted handler produced no result; never settle it.
-                    let Ok(result) = outcome else { continue; };
+                    let Ok(result) = outcome else {
+                        drop(running_guard);
+                        continue;
+                    };
                     let result = result?;
                     let cancelled = result.cancelled;
-                    if self.complete(clock, &run, result).await? {
+                    let applied = self.complete(clock, &run, result).await?;
+                    drop(running_guard);
+                    if applied {
                         if cancelled {
                             report.cancelled += 1;
                         } else {

@@ -2,6 +2,7 @@
 //! serialization boundary for durable event sequencing. Ephemeral events skip
 //! persistence and only broadcast.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -160,14 +161,18 @@ fn now_millis() -> i64 {
     id::now_millis()
 }
 
+/// One durable event queued for atomic commit inside [`EventBus::publish_batch_durable`].
+struct PendingDurable {
+    data: SessionEventData,
+    event_id: Option<String>,
+}
+
 /// An event bus with per-aggregate durable sequencing and broadcast.
 #[derive(Clone)]
 pub struct EventBus {
     db: Db,
     tx: broadcast::Sender<EventEnvelope>,
-    /// Reserved for the ordinary durable publish path's in-process ordering.
-    /// The fork+notice path uses the database transaction directly because its
-    /// two-event atomicity must not hold an async guard across awaits.
+    /// Per-aggregate in-process serialization across durable publish batches.
     locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Monotonic counter so `id::id("evt")` is strictly ascending within a
     /// process even when multiple events share the same millisecond. Shared
@@ -226,18 +231,58 @@ impl EventBus {
     /// broadcast channel (never cloned): callers observe the event through
     /// the bus, not through the return value.
     pub async fn publish(&self, data: SessionEventData) -> Result<()> {
-        self.publish_durable(data, true, None, None)
-            .await
-            .map(|_| ())
+        if is_ephemeral(data.kind()) {
+            self.send_ephemeral(data);
+            return Ok(());
+        }
+        self.publish_batch_durable(
+            [PendingDurable {
+                data,
+                event_id: None,
+            }],
+            true,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// [`Self::publish`] with a caller-supplied envelope id, so a client can
     /// correlate the event it caused (upstream `bus.publish(.., { id })`).
     /// Ephemeral kinds ignore the id and get a fresh one.
     pub async fn publish_as(&self, data: SessionEventData, event_id: String) -> Result<()> {
-        self.publish_durable(data, true, Some(event_id), None)
-            .await
-            .map(|_| ())
+        if is_ephemeral(data.kind()) {
+            self.send_ephemeral(data);
+            return Ok(());
+        }
+        self.publish_batch_durable(
+            [PendingDurable {
+                data,
+                event_id: Some(event_id),
+            }],
+            true,
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Publish an event and return the authoritative `created` timestamp
+    /// committed on the event envelope.
+    pub async fn publish_with_created(&self, data: SessionEventData) -> Result<i64> {
+        if is_ephemeral(data.kind()) {
+            return Ok(self.send_ephemeral(data));
+        }
+        self.publish_batch_durable(
+            [PendingDurable {
+                data,
+                event_id: None,
+            }],
+            true,
+            None,
+        )
+        .await?
+        .ok_or_else(|| anyhow!("publish returned no timestamp"))
     }
 
     /// Persist a fork and its synthetic notice in one transaction.
@@ -252,130 +297,25 @@ impl EventBus {
         fork: SessionEventData,
         notice: SessionEventData,
     ) -> Result<()> {
-        if coverage_marker(&fork).is_some() || coverage_marker(&notice).is_some() {
-            bail!("a marked checkpoint requires a verified prefix");
+        if !matches!(fork, SessionEventData::SessionForked { .. }) {
+            bail!("fork event must be session.forked");
         }
-        let aggregate_id = session_id_of(&fork)
-            .ok_or_else(|| anyhow!("fork event has no sessionID field"))?
-            .to_owned();
-        if session_id_of(&notice) != Some(aggregate_id.as_str()) {
-            bail!("fork notice must target the forked session");
-        }
-        if is_ephemeral(fork.kind()) || is_ephemeral(notice.kind()) {
-            bail!("fork and notice must be durable events");
-        }
-        // The transaction is the serialization boundary: Turso admits one
-        // writer transaction at a time, so sequence allocation and both
-        // projections observe one ordered snapshot without holding an async
-        // mutex across database awaits.
-        let tx = self.db.begin().await?;
-        let first_seq = {
-            let mut rows = tx
-                .query(
-                    "SELECT COALESCE((SELECT seq FROM event_sequence WHERE aggregate_id = ?1), -1)",
-                    [aggregate_id.as_str()],
-                )
-                .await?;
-            rows.next()
-                .await?
-                .context("fork sequence query returned no row")?
-                .get::<i64>(0)?
-                + 1
-        };
-        let fork_id = self.next_evt_id();
-        let notice_id = self.next_evt_id();
-        let fork_created = now_millis();
-        let notice_created = now_millis();
-        let notice_kind = notice.kind().to_owned();
-        let fork_env = EventEnvelope {
-            id: fork_id.clone(),
-            created: fork_created,
-            kind: fork.kind().to_owned(),
-            data: fork,
-            durable: Some(DurableEnvelope {
-                aggregate_id: aggregate_id.clone(),
-                seq: first_seq,
-                version: 2,
-            }),
-            location: None,
-            metadata: None,
-        };
-        let notice_env = EventEnvelope {
-            id: notice_id.clone(),
-            created: notice_created,
-            kind: notice_kind.clone(),
-            data: notice,
-            durable: Some(DurableEnvelope {
-                aggregate_id: aggregate_id.clone(),
-                seq: first_seq + 1,
-                version: durable_version(&notice_kind) as i64,
-            }),
-            location: None,
-            metadata: None,
-        };
-        let fork_data = fork_env.data.to_data();
-        let notice_data = notice_env.data.to_data();
-        let mut post_commit = project(&tx, &fork_env).await?;
-        post_commit.extend(project(&tx, &notice_env).await?);
-        tx.execute(
-            "INSERT INTO event_sequence (aggregate_id, seq) VALUES (?1, ?2)
-             ON CONFLICT(aggregate_id) DO UPDATE SET seq = max(seq, excluded.seq)",
-            (aggregate_id.as_str(), first_seq + 1),
+        self.publish_batch_durable(
+            [
+                PendingDurable {
+                    data: fork,
+                    event_id: None,
+                },
+                PendingDurable {
+                    data: notice,
+                    event_id: None,
+                },
+            ],
+            true,
+            None,
         )
         .await
-        .context("commit fork events")?;
-        tx.execute(
-            "INSERT INTO event (id, aggregate_id, seq, created, type, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            (
-                fork_id.as_str(),
-                aggregate_id.as_str(),
-                first_seq,
-                fork_created,
-                "session.forked@v2",
-                fork_data.to_string(),
-            ),
-        )
-        .await
-        .context("commit fork events")?;
-        tx.execute(
-            "INSERT INTO event (id, aggregate_id, seq, created, type, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            (
-                notice_id.as_str(),
-                aggregate_id.as_str(),
-                first_seq + 1,
-                notice_created,
-                format!("{notice_kind}@v{}", durable_version(&notice_kind)),
-                notice_data.to_string(),
-            ),
-        )
-        .await
-        .context("commit fork events")?;
-        tx.commit().await.context("commit fork events")?;
-        let _ = self.tx.send(scrubbed_envelope(fork_env));
-        let _ = self.tx.send(scrubbed_envelope(notice_env));
-        for action in post_commit {
-            let PostCommit::PublishUsage { session_id } = action;
-            if let Ok((cost, tokens)) = self.read_usage(&session_id).await {
-                let usage = SessionEventData::SessionUsageUpdated {
-                    session_id,
-                    cost,
-                    tokens,
-                };
-                let uenv = EventEnvelope {
-                    id: self.next_evt_id(),
-                    created: now_millis(),
-                    kind: usage.kind().to_owned(),
-                    data: usage,
-                    durable: None,
-                    location: None,
-                    metadata: None,
-                };
-                let _ = self.tx.send(scrubbed_envelope(uenv));
-            }
-        }
-        Ok(())
+        .map(|_| ())
     }
 
     /// Publish an event without broadcasting it to live subscribers.
@@ -393,9 +333,20 @@ impl EventBus {
     /// reconnecting client replaying the event log still sees the event
     /// (deliberate: sequence integrity is never sacrificed for silence).
     pub async fn publish_quiet(&self, data: SessionEventData) -> Result<()> {
-        self.publish_durable(data, false, None, None)
-            .await
-            .map(|_| ())
+        if is_ephemeral(data.kind()) {
+            self.send_ephemeral(data);
+            return Ok(());
+        }
+        self.publish_batch_durable(
+            [PendingDurable {
+                data,
+                event_id: None,
+            }],
+            false,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Publish an idle checkpoint only while its inputs remain unchanged and
@@ -420,179 +371,239 @@ impl EventBus {
                 "quiet checkpoint requires an idle compaction without usage"
             ));
         }
-        self.publish_durable(data, false, None, Some(window)).await
+        self.publish_batch_durable(
+            [PendingDurable {
+                data,
+                event_id: None,
+            }],
+            false,
+            Some(window),
+        )
+        .await
+        .map(|created| created.is_some())
     }
 
-    /// Shared publish path. `fanout == false` suppresses only the post-commit
-    /// broadcast of the published envelope itself; the post-commit secondary
-    /// effects below are shared verbatim (they fire only when the projector
-    /// reports recorded usage, which no quiet caller produces). `event_id`
-    /// overrides the generated id of a durable envelope.
-    async fn publish_durable(
-        &self,
-        data: SessionEventData,
-        fanout: bool,
-        event_id: Option<String>,
-        checkpoint_window: Option<&CheckpointWindow>,
-    ) -> Result<bool> {
-        let coverage = coverage_marker(&data);
-        if coverage.is_some() && checkpoint_window.is_none() {
-            bail!("a marked checkpoint requires a verified prefix");
-        }
-        let kind = data.kind().to_string();
+    /// Broadcast an ephemeral event synchronously without allocating a durable
+    /// transaction future, returning its envelope `created` timestamp.
+    fn send_ephemeral(&self, data: SessionEventData) -> i64 {
         let created = now_millis();
-
-        if is_ephemeral(&kind) {
-            let env = EventEnvelope {
-                id: self.next_evt_id(),
-                created,
-                kind,
-                data,
-                durable: None,
-                location: None,
-                metadata: None,
-            };
-            // Ignore SendError: no subscribers is fine.
-            let _ = self.tx.send(scrubbed_envelope(env));
-            return Ok(true);
-        }
-
-        let aggregate_id = session_id_of(&data)
-            .ok_or_else(|| anyhow!("durable event `{kind}` has no sessionID field"))?
-            .to_string();
-
-        // Per-aggregate serialization across the whole DB call.
-        let lock = self
-            .locks
-            .entry(aggregate_id.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let _guard = lock.lock().await;
-
-        let env_id = event_id.unwrap_or_else(|| self.next_evt_id());
-        let version = durable_version(&kind) as i64;
-        let data_value = data.to_data();
-        let type_str = format!("{kind}@v{version}");
-
-        // One transaction, projector included: the event log and the read
-        // model it feeds must not be able to disagree.
-        let tx = self.db.begin().await?;
-
-        if let Some(window) = checkpoint_window {
-            let session_offers_publish = {
-                let mut rows = tx
-                    .query(
-                        "SELECT EXISTS (SELECT 1 FROM session_v2 WHERE id = ?1)
-                       AND NOT EXISTS (SELECT 1 FROM session_message
-                         WHERE session_id = ?1 AND type = 'compaction'
-                           AND json_extract(data, '$.status') = 'running')",
-                        [aggregate_id.as_str()],
-                    )
-                    .await?;
-                rows.next()
-                    .await?
-                    .context("checkpoint guard returned no row")?
-                    .get::<i64>(0)?
-                    != 0
-            };
-            let summarized_rows_unchanged =
-                session_offers_publish && window.matches(&tx, &aggregate_id, coverage).await?;
-            if !summarized_rows_unchanged {
-                tx.rollback()
-                    .await
-                    .context("discard quiet checkpoint whose summarized rows changed")?;
-                return Ok(false);
-            }
-        }
-
-        let latest = {
-            let mut stmt = tx
-                .prepare("SELECT seq FROM event_sequence WHERE aggregate_id = ?1")
-                .await?;
-            let mut rows = stmt.query([aggregate_id.as_str()]).await?;
-            match rows.next().await? {
-                Some(row) => Some(row.get::<i64>(0)?),
-                None => None,
-            }
-        };
-        let seq = latest.map_or(0, |s| s + 1);
-
-        // Built once, with the payload moved in: `project` borrows it, the
-        // INSERT below uses the originals (`env_id`/`aggregate_id` — only
-        // their clones went into the envelope), and after COMMIT the
-        // envelope moves to the broadcast channel. No clone of `data` or
-        // `kind` anywhere on this path.
         let env = EventEnvelope {
-            id: env_id.clone(),
+            id: self.next_evt_id(),
             created,
-            kind,
+            kind: data.kind().to_owned(),
             data,
-            durable: Some(DurableEnvelope {
-                aggregate_id: aggregate_id.clone(),
-                seq,
-                version,
-            }),
+            durable: None,
             location: None,
             metadata: None,
         };
+        // Ignore SendError: no subscribers is fine.
+        let _ = self.tx.send(scrubbed_envelope(env));
+        created
+    }
 
-        let post_commit = project(&tx, &env).await?;
+    /// Unified durable commit path shared by single-event publishes and atomic
+    /// multi-event batches targeting one aggregate.
+    ///
+    /// Boxed so callers awaiting [`Self::publish`] at many points inside large
+    /// async state machines do not inline the durable transaction and projector
+    /// state into every caller's stack frame.
+    ///
+    /// `fanout == false` suppresses only the post-commit broadcast of the
+    /// committed envelopes; post-commit usage effects still run whenever a
+    /// projection records usage. Returns `Ok(Some(created))` with the first
+    /// envelope's authoritative `created` timestamp, or `Ok(None)` when a
+    /// checkpoint guard rejects the publish before any writes commit.
+    fn publish_batch_durable<'a, const N: usize>(
+        &'a self,
+        events: [PendingDurable; N],
+        fanout: bool,
+        checkpoint_window: Option<&'a CheckpointWindow>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<i64>>> + Send + 'a>> {
+        Box::pin(async move {
+            if events.is_empty() {
+                bail!("durable batch must contain at least one event");
+            }
+            if checkpoint_window.is_some() && events.len() != 1 {
+                bail!("checkpoint guard only supports a single event");
+            }
 
-        tx.execute(
-            "INSERT INTO event_sequence (aggregate_id, seq) VALUES (?1, ?2)
-             ON CONFLICT(aggregate_id) DO UPDATE SET seq = max(seq, excluded.seq)",
-            (aggregate_id.as_str(), seq),
-        )
-        .await
-        .context("commit durable event")?;
-
-        tx.execute(
-            "INSERT INTO event (id, aggregate_id, seq, created, type, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            (
-                env_id.as_str(),
-                aggregate_id.as_str(),
-                seq,
-                created,
-                type_str.as_str(),
-                ox_context::redact::scrub_json_to_string(&data_value),
-            ),
-        )
-        .await
-        .context("commit durable event")?;
-
-        tx.commit().await.context("commit durable event")?;
-
-        if fanout {
-            let _ = self.tx.send(scrubbed_envelope(env));
-        }
-
-        // Post-commit secondary effects (ephemeral usage broadcasts).
-        for action in post_commit {
-            match action {
-                PostCommit::PublishUsage { session_id } => {
-                    if let Ok((cost, tokens)) = self.read_usage(&session_id).await {
-                        let usage = SessionEventData::SessionUsageUpdated {
-                            session_id,
-                            cost,
-                            tokens,
-                        };
-                        let uenv = EventEnvelope {
-                            id: self.next_evt_id(),
-                            created: now_millis(),
-                            kind: usage.kind().to_string(),
-                            data: usage,
-                            durable: None,
-                            location: None,
-                            metadata: None,
-                        };
-                        let _ = self.tx.send(scrubbed_envelope(uenv));
+            let mut aggregate_id: Option<&str> = None;
+            for pending in &events {
+                if checkpoint_window.is_none() && coverage_marker(&pending.data).is_some() {
+                    bail!("a marked checkpoint requires a verified prefix");
+                }
+                let kind = pending.data.kind();
+                if is_ephemeral(kind) {
+                    bail!("durable event `{kind}` cannot be ephemeral");
+                }
+                let event_aggregate_id = session_id_of(&pending.data)
+                    .ok_or_else(|| anyhow!("durable event `{kind}` has no sessionID field"))?;
+                match aggregate_id {
+                    Some(expected) if expected != event_aggregate_id => {
+                        bail!("durable batch events must target the same session");
                     }
+                    Some(_) => {}
+                    None => aggregate_id = Some(event_aggregate_id),
                 }
             }
-        }
+            let aggregate_id = aggregate_id
+                .ok_or_else(|| anyhow!("durable batch must contain at least one event"))?
+                .to_owned();
 
-        Ok(true)
+            // Per-aggregate serialization across the whole DB call.
+            let lock = self
+                .locks
+                .entry(aggregate_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone();
+            let _guard = lock.lock().await;
+
+            // One transaction, projector included: the event log and the read
+            // model it feeds must not be able to disagree.
+            let tx = self.db.begin().await?;
+
+            if let Some(window) = checkpoint_window {
+                let coverage = events
+                    .first()
+                    .and_then(|pending| coverage_marker(&pending.data));
+                let session_offers_publish = {
+                    let mut rows = tx
+                        .query(
+                            "SELECT EXISTS (SELECT 1 FROM session_v2 WHERE id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM session_message
+                         WHERE session_id = ?1 AND type = 'compaction'
+                           AND json_extract(data, '$.status') = 'running')",
+                            [aggregate_id.as_str()],
+                        )
+                        .await?;
+                    rows.next()
+                        .await?
+                        .context("checkpoint guard returned no row")?
+                        .get::<i64>(0)?
+                        != 0
+                };
+                let summarized_rows_unchanged =
+                    session_offers_publish && window.matches(&tx, &aggregate_id, coverage).await?;
+                if !summarized_rows_unchanged {
+                    tx.rollback()
+                        .await
+                        .context("discard quiet checkpoint whose summarized rows changed")?;
+                    return Ok(None);
+                }
+            }
+
+            let latest = {
+                let mut stmt = tx
+                    .prepare("SELECT seq FROM event_sequence WHERE aggregate_id = ?1")
+                    .await?;
+                let mut rows = stmt.query([aggregate_id.as_str()]).await?;
+                match rows.next().await? {
+                    Some(row) => Some(row.get::<i64>(0)?),
+                    None => None,
+                }
+            };
+            let first_seq = latest.map_or(0, |s| s + 1);
+
+            // Built once per event, with payloads moved in: `project` and the
+            // `INSERT` borrow from `envelopes`, and after COMMIT the envelopes
+            // move straight to the broadcast channel.
+            let mut envelopes = Vec::with_capacity(N);
+            let mut post_commit = Vec::new();
+            let mut last_seq = first_seq;
+            for (offset, pending) in events.into_iter().enumerate() {
+                let kind = pending.data.kind().to_owned();
+                let version = durable_version(&kind) as i64;
+                let seq = first_seq + offset as i64;
+                last_seq = seq;
+                let env = EventEnvelope {
+                    id: pending.event_id.unwrap_or_else(|| self.next_evt_id()),
+                    created: now_millis(),
+                    kind,
+                    data: pending.data,
+                    durable: Some(DurableEnvelope {
+                        aggregate_id: aggregate_id.clone(),
+                        seq,
+                        version,
+                    }),
+                    location: None,
+                    metadata: None,
+                };
+                let actions = project(&tx, &env).await?;
+                if !actions.is_empty() {
+                    post_commit.extend(actions);
+                }
+                envelopes.push((env, seq, version));
+            }
+
+            tx.execute(
+                "INSERT INTO event_sequence (aggregate_id, seq) VALUES (?1, ?2)
+             ON CONFLICT(aggregate_id) DO UPDATE SET seq = max(seq, excluded.seq)",
+                (aggregate_id.as_str(), last_seq),
+            )
+            .await
+            .context("commit durable event")?;
+
+            for (env, seq, version) in &envelopes {
+                let data_value = env.data.to_data();
+                let type_str = format!("{}@v{version}", env.kind);
+                tx.execute(
+                    "INSERT INTO event (id, aggregate_id, seq, created, type, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    (
+                        env.id.as_str(),
+                        aggregate_id.as_str(),
+                        *seq,
+                        env.created,
+                        type_str.as_str(),
+                        ox_context::redact::scrub_json_to_string(&data_value),
+                    ),
+                )
+                .await
+                .context("commit durable event")?;
+            }
+
+            tx.commit().await.context("commit durable event")?;
+
+            let first_created = envelopes
+                .first()
+                .map(|(env, _, _)| env.created)
+                .ok_or_else(|| anyhow!("durable batch committed no envelopes"))?;
+
+            if fanout {
+                for (env, _, _) in envelopes {
+                    let _ = self.tx.send(scrubbed_envelope(env));
+                }
+            }
+
+            self.emit_post_commit_usage(post_commit).await;
+
+            Ok(Some(first_created))
+        })
+    }
+
+    /// Broadcast authoritative cumulative session usage after a durable
+    /// commit whose projection recorded usage.
+    async fn emit_post_commit_usage(&self, post_commit: Vec<PostCommit>) {
+        for action in post_commit {
+            let PostCommit::PublishUsage { session_id } = action;
+            if let Ok((cost, tokens)) = self.read_usage(&session_id).await {
+                let usage = SessionEventData::SessionUsageUpdated {
+                    session_id,
+                    cost,
+                    tokens,
+                };
+                let uenv = EventEnvelope {
+                    id: self.next_evt_id(),
+                    created: now_millis(),
+                    kind: usage.kind().to_owned(),
+                    data: usage,
+                    durable: None,
+                    location: None,
+                    metadata: None,
+                };
+                let _ = self.tx.send(scrubbed_envelope(uenv));
+            }
+        }
     }
 
     /// The database handle (read-only fixtures in tests).

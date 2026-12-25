@@ -1,8 +1,9 @@
 use ox_automation::decision::{
     Decision, DueInput, LATE_AFTER_MS, MAX_ATTEMPTS, MISSED_AFTER_MS, RETRY_BASE_MS, RETRY_MAX_MS,
-    RunOutcome, SettleInput, TriggerKind, due_decision, eligible, expire_due, next_due,
-    retry_delay, settle,
+    RunOutcome, SettleInput, TriggerKind, due_decision, eligible, expire_due, manual_completion,
+    next_due, parse_every, retry_delay, settle,
 };
+use ox_automation::scheduler::RunResult;
 use ox_automation::types::{Info, Outcome, Status, Trigger};
 use serde_json::json;
 
@@ -215,4 +216,108 @@ fn next_due_comes_from_cron_every_and_at_single_sources() {
         "cron next slot must be after now: {next} <= {now}"
     );
     assert_eq!(next % 3_600_000, 0, "cron slot lands on an hour boundary");
+}
+
+#[test]
+fn parse_every_accepts_unit_durations_and_bare_milliseconds_and_rejects_invalid() {
+    let valid = [
+        ("5 minutes", 300_000),
+        ("1800000ms", 1_800_000),
+        ("1w", 604_800_000),
+        ("1.5h", 5_400_000),
+        ("1800000", 1_800_000),
+        ("30m", 1_800_000),
+        (" 5 minutes ", 300_000),
+        (" 1800000 ", 1_800_000),
+    ];
+    for (input, expected) in valid {
+        assert_eq!(
+            parse_every(input).expect("valid every duration"),
+            expected,
+            "every {input:?} should parse to {expected} ms"
+        );
+    }
+
+    let invalid = [
+        "",
+        "   ",
+        "0",
+        "0m",
+        "-5m",
+        "-100",
+        "1.5",
+        "abc",
+        "10 fortnights",
+        "1..2s",
+        "99999999999999999999999",
+    ];
+    for input in invalid {
+        assert!(
+            parse_every(input).is_err(),
+            "every {input:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn manual_completion_preserves_repeating_schedule_and_completes_one_shot() {
+    let mut repeating = info(Trigger::Every {
+        every: "5 minutes".to_owned(),
+        tz: None,
+    });
+    repeating.run_count = 3;
+    repeating.next_due_at = Some(500_000);
+    repeating.expires_at = Some(900_000);
+
+    let mut succeeded = RunResult::success(Some("0123456789abcdefghij".to_owned()));
+    succeeded.state = Some(json!({"step": 2}));
+    let settled = manual_completion(&repeating, succeeded, 15, 42_000);
+    assert_eq!(settled.id, "a");
+    assert_eq!(settled.run_count, 3);
+    assert_eq!(settled.status, Status::Active);
+    assert_eq!(settled.next_due_at, Some(500_000));
+    assert_eq!(settled.retry_at, None);
+    assert_eq!(settled.outcome, Outcome::Fired);
+    assert_eq!(settled.output.as_deref(), Some("0123[truncated]"));
+    assert_eq!(settled.state, Some(json!({"step": 2})));
+    assert_eq!(settled.now_ms, 42_000);
+    assert!(!settled.count_failure);
+    assert_eq!(settled.expires_snapshot, Some(900_000));
+
+    let failed = manual_completion(
+        &repeating,
+        RunResult::failed(Some("boom".to_owned())),
+        1024,
+        43_000,
+    );
+    assert_eq!(failed.status, Status::Active);
+    assert_eq!(failed.next_due_at, Some(500_000));
+    assert_eq!(failed.retry_at, None);
+    assert_eq!(failed.outcome, Outcome::Failed);
+    assert_eq!(failed.output.as_deref(), Some("boom"));
+    assert!(!failed.count_failure);
+
+    let mut terminal_result = RunResult::success(Some("done".to_owned()));
+    terminal_result.terminal = true;
+    let terminal = manual_completion(&repeating, terminal_result, 1024, 44_000);
+    assert_eq!(terminal.status, Status::Done);
+    assert_eq!(terminal.next_due_at, None);
+    assert_eq!(terminal.outcome, Outcome::Fired);
+
+    let mut one_shot = info(Trigger::At {
+        at: "2026-12-20T00:00".to_owned(),
+        tz: None,
+    });
+    one_shot.next_due_at = Some(100_000);
+    let at_failed = manual_completion(
+        &one_shot,
+        RunResult::failed(Some("err".to_owned())),
+        1024,
+        45_000,
+    );
+    assert_eq!(at_failed.status, Status::Done);
+    assert_eq!(at_failed.next_due_at, None);
+    assert_eq!(at_failed.retry_at, None);
+    assert_eq!(at_failed.outcome, Outcome::Failed);
+    assert!(!at_failed.count_failure);
 }

@@ -10,6 +10,10 @@ use ox_schema::id;
 use ox_schema::permission::Rule;
 use ox_schema::support::{ForkBoundary, LocationRef, ModelRef, SessionMetadata};
 use ox_tools::jobs::JobStatus;
+use ox_tools::session_ops::{
+    AgentConstraint, ChildMetadataPolicy, ChildModelPolicy, ChildPermissionsPolicy,
+    ChildSessionSpec, CreateChildError, create_child_session,
+};
 
 use super::fork_notice::notice_event;
 use super::response::{
@@ -41,6 +45,111 @@ struct CreateBody {
     metadata: Option<SessionMetadata>,
     #[serde(default)]
     permissions: Option<Vec<Rule>>,
+}
+
+/// Specification for creating a new root session (no `parent_id`).
+#[derive(Debug, Clone, Default)]
+pub struct RootSessionSpec {
+    pub session_id: Option<String>,
+    pub directory: Option<String>,
+    pub workspace_id: Option<String>,
+    pub title: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<ModelRef>,
+    pub metadata: Option<SessionMetadata>,
+    pub permissions: Option<Vec<Rule>>,
+}
+
+/// Authoritative result returned by [`create_root_session`].
+#[derive(Debug, Clone)]
+pub struct CreatedRootSession {
+    pub session_id: String,
+    pub project_id: String,
+    pub info: serde_json::Value,
+}
+
+/// Create a root session through the single authoritative write entry point:
+/// canonicalizes the workspace directory, resolves the canonical project,
+/// computes the project subpath, publishes `SessionCreated` (recovering from a
+/// concurrent projection race idempotently), and records project activity.
+pub async fn create_root_session(
+    app: &crate::api::AppState,
+    spec: RootSessionSpec,
+) -> Result<CreatedRootSession> {
+    if let Some(agent) = spec.agent.as_deref()
+        && ox_tools::agent::get(agent).is_none()
+    {
+        anyhow::bail!("Unknown agent `{agent}`");
+    }
+
+    let session_id = spec.session_id.unwrap_or_else(|| id::id("ses"));
+
+    if let Some(row) = load_session(&app.db, &session_id).await? {
+        return Ok(CreatedRootSession {
+            session_id: row.id.clone(),
+            project_id: row.project_id.clone(),
+            info: row.info(),
+        });
+    }
+
+    let directory = spec
+        .directory
+        .unwrap_or_else(|| app.directory.to_string_lossy().into_owned());
+    let directory = canonical_directory(&directory).await?;
+    let project =
+        crate::project::resolve_project_canonical(&app.db, std::path::Path::new(&directory))
+            .await?;
+    let subpath = subpath_of(&directory, &project.directory.to_string_lossy());
+
+    let event = SessionEventData::SessionCreated {
+        session_id: session_id.clone(),
+        project_id: project.id.clone(),
+        location: LocationRef {
+            directory,
+            workspace_id: spec.workspace_id,
+        },
+        subpath,
+        parent_id: None,
+        slug: ox_schema::slug::create(),
+        title: spec.title,
+        agent: spec.agent,
+        model: spec.model,
+        metadata: spec.metadata,
+        permissions: spec.permissions,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+
+    if let Err(error) = app.bus.publish(event).await {
+        // A concurrent create that lost the projection race is not an error:
+        // the existing row wins.
+        if let Ok(Some(row)) = load_session(&app.db, &session_id).await {
+            return Ok(CreatedRootSession {
+                session_id: row.id.clone(),
+                project_id: row.project_id.clone(),
+                info: row.info(),
+            });
+        }
+        return Err(error);
+    }
+
+    let row = load_session(&app.db, &session_id)
+        .await?
+        .ok_or_else(|| anyhow!("session `{session_id}` missing after create"))?;
+    if let Err(error) =
+        crate::project::activate_project(&app.db, &project.id, ox_schema::id::now_millis()).await
+    {
+        tracing::warn!(
+            error = %error,
+            project = %project.id,
+            "unable to record project activity after session create"
+        );
+    }
+
+    Ok(CreatedRootSession {
+        session_id: row.id.clone(),
+        project_id: row.project_id.clone(),
+        info: row.info(),
+    })
 }
 
 #[handler] // operation_id: session.create
@@ -81,133 +190,120 @@ pub(crate) async fn create(req: &mut Request, depot: &mut Depot, res: &mut Respo
     // server's directory.
     let request_directory = crate::api::compat::request_directory(req);
 
+    let Some(parent_id) = body.parent_id else {
+        let directory = body
+            .location
+            .as_ref()
+            .map(|l| l.directory.clone())
+            .or(request_directory);
+        let spec = RootSessionSpec {
+            session_id: Some(session_id),
+            directory,
+            workspace_id: body.location.and_then(|l| l.workspace_id),
+            title: body.title,
+            agent: body.agent,
+            model: body.model,
+            metadata: body.metadata,
+            permissions: body.permissions,
+        };
+        match create_root_session(app, spec).await {
+            Ok(created) => res.render(Json(json!({ "data": created.info }))),
+            Err(error) => unknown_error(res, &error),
+        }
+        return;
+    };
+
     // Location, metadata and permissions are inherited from the parent the way
     // upstream inherits them in `Session.create`.
-    let (location, subpath, project_id, parent_metadata, parent_permissions) = match &body.parent_id
+    let parent = match load_session(&app.db, &parent_id).await {
+        Ok(Some(parent)) => parent,
+        Ok(None) => {
+            session_not_found(res, &parent_id);
+            return;
+        }
+        Err(error) => {
+            unknown_error(res, &error);
+            return;
+        }
+    };
+    let project = match crate::project::resolve_project_canonical(
+        &app.db,
+        std::path::Path::new(&parent.directory),
+    )
+    .await
     {
-        Some(parent_id) => match load_session(&app.db, parent_id).await {
-            Ok(Some(parent)) => {
-                let project = match crate::project::resolve_project_canonical(
-                    &app.db,
-                    std::path::Path::new(&parent.directory),
-                )
-                .await
-                {
-                    Ok(project) => project,
-                    Err(error) => {
-                        unknown_error(res, &error);
-                        return;
-                    }
-                };
-                let metadata = parent
-                    .metadata
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<SessionMetadata>(raw).ok());
-                let permissions = parent
-                    .permission
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Vec<Rule>>(raw).ok());
-                let subpath = subpath_of(&parent.directory, &project.directory.to_string_lossy());
-                (
-                    LocationRef {
-                        directory: parent.directory.clone(),
-                        workspace_id: parent.workspace_id.clone(),
-                    },
-                    subpath,
-                    project.id,
-                    metadata,
-                    permissions,
-                )
-            }
-            Ok(None) => {
-                session_not_found(res, parent_id);
-                return;
-            }
-            Err(error) => {
-                unknown_error(res, &error);
-                return;
-            }
+        Ok(project) => project,
+        Err(error) => {
+            unknown_error(res, &error);
+            return;
+        }
+    };
+    let subpath = subpath_of(&parent.directory, &project.directory.to_string_lossy());
+    let created = match create_child_session(
+        &app.db,
+        &app.bus,
+        ChildSessionSpec {
+            parent_id,
+            session_id: Some(session_id.clone()),
+            project_override: Some((project.id, subpath)),
+            title: body.title,
+            agent: body.agent,
+            agent_constraint: AgentConstraint::AnyBuiltIn,
+            model_policy: ChildModelPolicy::Explicit(body.model),
+            metadata_policy: ChildMetadataPolicy::ExplicitOrInherit(body.metadata),
+            permissions_policy: ChildPermissionsPolicy::ExplicitOrInherit(body.permissions),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
         },
-        None => {
-            let directory = body
-                .location
-                .as_ref()
-                .map(|l| l.directory.clone())
-                .or(request_directory)
-                .unwrap_or_else(|| app.directory.to_string_lossy().into_owned());
-            let directory = match canonical_directory(&directory).await {
-                Ok(directory) => directory,
-                Err(error) => {
-                    unknown_error(res, &error);
-                    return;
+    )
+    .await
+    {
+        Ok(created) => created,
+        Err(CreateChildError::ParentNotFound(id)) => {
+            session_not_found(res, &id);
+            return;
+        }
+        Err(CreateChildError::UnknownAgent(agent)) => {
+            invalid_request(res, &format!("Unknown agent `{agent}`"));
+            return;
+        }
+        Err(CreateChildError::AgentNotSubagent(agent)) => {
+            invalid_request(res, &format!("Agent `{agent}` cannot run as a subagent"));
+            return;
+        }
+        Err(CreateChildError::Other(error)) => {
+            // A concurrent create that lost the projection race is not an error:
+            // the existing row wins.
+            match load_session(&app.db, &session_id).await {
+                Ok(Some(row)) => {
+                    res.render(Json(json!({ "data": row.info() })));
                 }
-            };
-            let project = match crate::project::resolve_project_canonical(
+                _ => unknown_error(res, &error),
+            }
+            return;
+        }
+    };
+
+    match load_session(&app.db, &created.session_id).await {
+        Ok(Some(row)) => {
+            if let Err(error) = crate::project::activate_project(
                 &app.db,
-                std::path::Path::new(&directory),
+                &created.project_id,
+                ox_schema::id::now_millis(),
             )
             .await
             {
-                Ok(project) => project,
-                Err(error) => {
-                    unknown_error(res, &error);
-                    return;
-                }
-            };
-            (
-                LocationRef {
-                    directory: directory.clone(),
-                    workspace_id: body.location.as_ref().and_then(|l| l.workspace_id.clone()),
-                },
-                subpath_of(&directory, &project.directory.to_string_lossy()),
-                project.id,
-                None,
-                None,
-            )
-        }
-    };
-
-    let event = SessionEventData::SessionCreated {
-        session_id: session_id.clone(),
-        project_id: project_id.clone(),
-        location,
-        subpath,
-        parent_id: body.parent_id.clone(),
-        slug: ox_schema::slug::create(),
-        title: body.title.clone(),
-        agent: body.agent.clone(),
-        model: body.model.clone(),
-        metadata: body.metadata.clone().or(parent_metadata),
-        permissions: body.permissions.clone().or(parent_permissions),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-    };
-
-    if let Err(error) = app.bus.publish(event).await {
-        // A concurrent create that lost the projection race is not an error:
-        // the existing row wins.
-        match load_session(&app.db, &session_id).await {
-            Ok(Some(row)) => {
-                res.render(Json(json!({ "data": row.info() })));
-            }
-            _ => unknown_error(res, &error),
-        }
-        return;
-    }
-    match load_session(&app.db, &session_id).await {
-        Ok(Some(row)) => {
-            if let Err(error) =
-                crate::project::activate_project(&app.db, &project_id, ox_schema::id::now_millis())
-                    .await
-            {
                 tracing::warn!(
                     error = %error,
-                    project = %project_id,
+                    project = %created.project_id,
                     "unable to record project activity after session create"
                 );
             }
             res.render(Json(json!({ "data": row.info() })));
         }
-        Ok(None) => unknown_error(res, &anyhow!("session `{session_id}` missing after create")),
+        Ok(None) => unknown_error(
+            res,
+            &anyhow!("session `{}` missing after create", created.session_id),
+        ),
         Err(error) => unknown_error(res, &error),
     }
 }

@@ -1,15 +1,13 @@
+use std::convert::Infallible;
+
 use salvo::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Mutex;
 
-use ox_core::event_bus::EventBus;
-use ox_db::Db;
-use ox_schema::event::SessionEventData;
 use ox_schema::id;
-use ox_schema::inbox::{CompactionPayload, Delivery, Info, Item};
+use ox_schema::inbox::{CompactionPayload, Delivery, Item};
 
-use super::inbox::load_inbox_row;
+use super::inbox::{AdmitError, AdmitKind, ReconcileError, info_id, reconcile_or_admit};
 use super::response::{
     conflict_error, invalid_request, parse_body, session_not_found, unknown_error,
 };
@@ -28,26 +26,6 @@ struct CompactBody {
     id: Option<String>,
     #[serde(default)]
     delivery: Option<Delivery>,
-}
-
-/// Serializes compaction admission process-wide, so two concurrent compacts
-/// cannot both miss the pending-compaction check and enqueue twice (upstream
-/// serializes per session; compaction requests are rare enough that one lock
-/// costs nothing).
-static ADMISSION: Mutex<()> = Mutex::const_new(());
-
-/// Why an admission was refused.
-#[derive(Debug)]
-enum AdmitError {
-    /// The input id already names a different durable record.
-    Conflict,
-    Other(anyhow::Error),
-}
-
-impl From<anyhow::Error> for AdmitError {
-    fn from(error: anyhow::Error) -> Self {
-        Self::Other(error)
-    }
 }
 
 /// Upstream `Session.compact`. Deviation: `SessionRevert.commit` is skipped,
@@ -77,9 +55,24 @@ pub(crate) async fn compact(req: &mut Request, depot: &mut Depot, res: &mut Resp
     }
     let input_id = body.id.unwrap_or_else(|| id::id("msg"));
     let delivery = body.delivery.unwrap_or(Delivery::Steer);
-    let admitted = match admit(&app.db, &app.bus, &session_id, &input_id, delivery).await {
-        Ok(info) => info,
-        Err(AdmitError::Conflict) => {
+    let admitted = match reconcile_or_admit(
+        &app.db,
+        &app.bus,
+        &session_id,
+        &input_id,
+        AdmitKind::Compaction,
+        delivery,
+        || async move {
+            Ok::<_, Infallible>(Item::Compaction {
+                payload: CompactionPayload {},
+                delivery,
+            })
+        },
+    )
+    .await
+    {
+        Ok(outcome) => outcome.into_info(),
+        Err(ReconcileError::Admit(AdmitError::Conflict)) => {
             conflict_error(
                 res,
                 &format!(
@@ -89,10 +82,11 @@ pub(crate) async fn compact(req: &mut Request, depot: &mut Depot, res: &mut Resp
             );
             return;
         }
-        Err(AdmitError::Other(error)) => {
+        Err(ReconcileError::Admit(AdmitError::Other(error))) => {
             unknown_error(res, &error);
             return;
         }
+        Err(ReconcileError::Prepare(never)) => match never {},
     };
     // Upstream `execution.wake`: every successful admission wakes the
     // session, including an idempotent replay.
@@ -102,97 +96,4 @@ pub(crate) async fn compact(req: &mut Request, depot: &mut Depot, res: &mut Resp
         return;
     }
     res.render(Json(json!({ "data": admitted })));
-}
-
-/// The inbox id of an admitted item.
-fn info_id(info: &Info) -> &str {
-    match info {
-        Info::User { id, .. }
-        | Info::Synthetic { id, .. }
-        | Info::Compaction { id, .. }
-        | Info::Move { id, .. } => id,
-    }
-}
-
-/// Upstream `SessionInbox.admitCompaction`, in its order: an exact inbox
-/// replay returns the stored item (conflict if it is not this session's
-/// compaction); an id already used by a message conflicts; an already
-/// pending compaction is returned instead of enqueueing a second; otherwise
-/// a fresh compaction item is enqueued.
-async fn admit(
-    db: &Db,
-    bus: &EventBus,
-    session_id: &str,
-    input_id: &str,
-    delivery: Delivery,
-) -> Result<Info, AdmitError> {
-    let _serialized = ADMISSION.lock().await;
-    if let Some((owner, kind)) = inbox_owner(db, input_id).await? {
-        if owner != session_id || kind != "compaction" {
-            return Err(AdmitError::Conflict);
-        }
-        return stored(db, session_id, input_id).await;
-    }
-    if message_exists(db, input_id).await? {
-        return Err(AdmitError::Conflict);
-    }
-    if let Some(pending) = pending_compaction(db, session_id).await? {
-        return stored(db, session_id, &pending).await;
-    }
-    bus.publish(SessionEventData::InboxEnqueued {
-        session_id: session_id.to_owned(),
-        inbox_id: input_id.to_owned(),
-        item: Item::Compaction {
-            payload: CompactionPayload {},
-            delivery,
-        },
-    })
-    .await?;
-    stored(db, session_id, input_id).await
-}
-
-/// The decoded inbox row the projector wrote (or kept) for `inbox_id`.
-async fn stored(db: &Db, session_id: &str, inbox_id: &str) -> Result<Info, AdmitError> {
-    match load_inbox_row(db, session_id, inbox_id).await? {
-        Some(row) => Ok(row.info),
-        None => Err(AdmitError::Other(anyhow::anyhow!(
-            "compaction `{inbox_id}` is missing from the inbox of `{session_id}`"
-        ))),
-    }
-}
-
-/// `(session_id, type)` of an inbox row with this id, in any session.
-async fn inbox_owner(db: &Db, inbox_id: &str) -> anyhow::Result<Option<(String, String)>> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare("SELECT session_id, type FROM session_inbox WHERE id = ?1")
-        .await?;
-    let Some(row) = ox_db::optional(&mut stmt, [inbox_id]).await? else {
-        return Ok(None);
-    };
-    Ok(Some((row.get::<String>(0)?, row.get::<String>(1)?)))
-}
-
-/// Whether any session already has a message with this id.
-async fn message_exists(db: &Db, message_id: &str) -> anyhow::Result<bool> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare("SELECT id FROM session_message WHERE id = ?1")
-        .await?;
-    Ok(ox_db::optional(&mut stmt, [message_id]).await?.is_some())
-}
-
-/// The id of the session's first pending compaction item, if any.
-async fn pending_compaction(db: &Db, session_id: &str) -> anyhow::Result<Option<String>> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id FROM session_inbox WHERE session_id = ?1 AND type = 'compaction'
-             ORDER BY enqueued_seq ASC LIMIT 1",
-        )
-        .await?;
-    let Some(row) = ox_db::optional(&mut stmt, [session_id]).await? else {
-        return Ok(None);
-    };
-    Ok(Some(row.get::<String>(0)?))
 }

@@ -2,15 +2,15 @@ use std::path::Path;
 
 use anyhow::Result;
 use ox_acp_client::schema::{
-    ContentBlock, ContentChunk, SessionUpdate, TextContent, ToolCall, ToolCallId, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    ContentBlock, ContentChunk, Cost, SessionUpdate, TextContent, ToolCall, ToolCallId,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use ox_core::event_bus::EventBus;
 use ox_db::Db;
 use ox_llm::config::AcpInstructionMode;
 use ox_schema::event::SessionEventData;
 use ox_schema::message::{AssistantContent, Message, ToolState};
-use ox_schema::support::{FinishReason, LocationRef, ModelRef};
+use ox_schema::support::{FinishReason, Finite, LocationRef, ModelRef};
 use ox_tools::agent;
 
 use super::store::{self, AcpSessionBinding};
@@ -260,4 +260,26 @@ fn external_prompt_shares_ox_workflow_and_agents_md() -> Result<()> {
     assert!(none_rendered.is_none());
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
+}
+
+#[test]
+fn usage_update_records_final_usage_and_cost_without_emitting_usage_event() {
+    let mut translator = AcpTranslator::new("ses-acp-usage".to_owned(), "msg-acp-usage".to_owned());
+
+    let translated = translator.on_update(SessionUpdate::UsageUpdate(
+        UsageUpdate::new(4_200, 128_000).cost(Cost::new(0.125, "USD")),
+    ));
+
+    assert!(
+        translated.events.is_empty(),
+        "ACP UsageUpdate must not emit session.usage.updated directly"
+    );
+
+    let (tokens, cost) = translator.final_usage_and_cost(None);
+    assert_eq!(tokens.input, 4_200);
+    assert_eq!(tokens.output, 0);
+    assert_eq!(tokens.reasoning, 0);
+    assert_eq!(tokens.cache.read, 0);
+    assert_eq!(tokens.cache.write, 0);
+    assert_eq!(cost, Finite::Float(0.125));
 }

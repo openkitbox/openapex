@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use ox_automation::decision::{LATE_AFTER_MS, MISSED_AFTER_MS, RETRY_BASE_MS};
 use ox_automation::lease::Lease;
+use ox_automation::running::RunningBook;
 use ox_automation::scheduler::{ClaimedRun, Clock, RunResult, Scheduler};
 use ox_automation::store::AutomationStore;
 use ox_automation::types::{Info, Outcome, Status, Trigger};
@@ -584,5 +585,171 @@ async fn tick_guard_skips_expired_and_missed_rows_before_finishing() -> Result<(
     assert_eq!(missed.last_outcome, Some(Outcome::Skipped));
     assert_eq!(missed.next_due_at, Some(now + 1_800_000));
     assert_eq!(raw_int(&db, "failures", "missed").await?, Some(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn tick_reschedules_http_formatted_every_on_complete_and_missed() -> Result<()> {
+    let db = Db::open_in_memory().await?;
+    let lease = Lease::acquire(&db, "automation", "scheduler", 1_000_000, 100_000)
+        .await?
+        .expect("lease free");
+    let scheduler = Scheduler::new(&db, AutomationStore::new(&db), lease);
+    let clock = ManualClock::new(1_000_000);
+    let now = clock.now_ms();
+    let store = AutomationStore::new(&db);
+    let five_minutes = || Trigger::Every {
+        every: "5 minutes".to_owned(),
+        tz: None,
+    };
+    store
+        .insert(&info("fire", five_minutes(), Some(now - 1_000), None)?)
+        .await?;
+    store
+        .insert(&info(
+            "missed",
+            five_minutes(),
+            Some(now - MISSED_AFTER_MS - 1),
+            None,
+        )?)
+        .await?;
+
+    let report = scheduler
+        .tick(&clock, |_| async {
+            Ok(RunResult::success(Some("ok".to_owned())))
+        })
+        .await?;
+    assert_eq!(report.fired, 1);
+    assert_eq!(report.missed, 1);
+
+    let fired = store.get("fire").await?.expect("fired row");
+    assert_eq!(fired.status, Status::Active);
+    assert_eq!(fired.last_outcome, Some(Outcome::Fired));
+    assert_eq!(fired.next_due_at, Some(now + 300_000));
+
+    let missed = store.get("missed").await?.expect("missed row");
+    assert_eq!(missed.status, Status::Active);
+    assert_eq!(missed.last_outcome, Some(Outcome::Skipped));
+    assert_eq!(missed.next_due_at, Some(now + 300_000));
+    Ok(())
+}
+
+#[tokio::test]
+async fn tick_with_running_book_holds_guard_from_pre_claim_through_finish() -> Result<()> {
+    struct NotifyOnCompleteClock {
+        now_ms: i64,
+        reads: AtomicUsize,
+        complete_entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl Clock for NotifyOnCompleteClock {
+        fn now_ms(&self) -> i64 {
+            // Read #1 is at tick entry; read #2 is at `complete` entry after
+            // the handler future has returned.
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.complete_entered.notify_one();
+            }
+            self.now_ms
+        }
+    }
+
+    let db = Db::open_in_memory().await?;
+    let now = 1_000_000;
+    let lease = Lease::acquire(&db, "automation", "scheduler", now, 100_000)
+        .await?
+        .expect("lease free");
+    let running = Arc::new(RunningBook::new());
+    let scheduler = Scheduler::new(&db, AutomationStore::new(&db), lease)
+        .with_running_book(Arc::clone(&running));
+    let store = AutomationStore::new(&db);
+    let trigger = Trigger::Every {
+        every: "5 minutes".to_owned(),
+        tz: None,
+    };
+    store
+        .insert(&info("a", trigger, Some(now - 1_000), None)?)
+        .await?;
+
+    let complete_entered = Arc::new(tokio::sync::Notify::new());
+    let clock = NotifyOnCompleteClock {
+        now_ms: now,
+        reads: AtomicUsize::new(0),
+        complete_entered: Arc::clone(&complete_entered),
+    };
+
+    let (handler_entered_tx, handler_entered_rx) = tokio::sync::oneshot::channel();
+    let (handler_proceed_tx, handler_proceed_rx) = tokio::sync::oneshot::channel();
+    let handler_entered_tx = Arc::new(Mutex::new(Some(handler_entered_tx)));
+    let handler_proceed_rx = Arc::new(Mutex::new(Some(handler_proceed_rx)));
+    let running_in_handler = Arc::clone(&running);
+
+    let tick_fut = scheduler.tick(&clock, move |claimed| {
+        assert_eq!(claimed.id, "a");
+        assert_eq!(claimed.run_count, 1, "row must be claimed before handler");
+        assert!(
+            running_in_handler.contains("a"),
+            "RunningBook must already hold id before handler runs"
+        );
+        assert!(
+            running_in_handler.try_begin("a").is_none(),
+            "concurrent try_begin must fail while handler runs"
+        );
+        let entered = handler_entered_tx
+            .lock()
+            .expect("entered sender")
+            .take()
+            .expect("single handler call");
+        let proceed = handler_proceed_rx
+            .lock()
+            .expect("proceed receiver")
+            .take()
+            .expect("single handler call");
+        async move {
+            let _ = entered.send(());
+            let _ = proceed.await;
+            Ok(RunResult::success(Some("ok".to_owned())))
+        }
+    });
+
+    let observer_fut = async {
+        handler_entered_rx.await.expect("handler entered");
+        // Block `store.finish`'s write transaction so the scheduler stays
+        // inside `complete` after the handler has returned.
+        let tx = db.begin().await?;
+        handler_proceed_tx.send(()).expect("release handler");
+        complete_entered.notified().await;
+        tokio::task::yield_now().await;
+        assert!(
+            running.contains("a"),
+            "RunningBook must stay held during complete/finish window"
+        );
+        assert!(
+            running.try_begin("a").is_none(),
+            "concurrent try_begin must be blocked until finish completes"
+        );
+        assert_eq!(
+            store.get("a").await?.expect("row").last_outcome,
+            None,
+            "finish must still be waiting on the write lock"
+        );
+        tx.rollback().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let (tick_result, observer_result) = tokio::join!(tick_fut, observer_fut);
+    observer_result?;
+    let report = tick_result?;
+    assert_eq!(report.fired, 1);
+    assert!(
+        !running.contains("a"),
+        "RunningBook must release after finish completes"
+    );
+    assert!(
+        running.try_begin("a").is_some(),
+        "id must be claimable again after finish completes"
+    );
+    let finished = store.get("a").await?.expect("row");
+    assert_eq!(finished.last_outcome, Some(Outcome::Fired));
+    assert_eq!(finished.next_due_at, Some(now + 300_000));
     Ok(())
 }

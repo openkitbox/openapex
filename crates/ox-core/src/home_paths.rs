@@ -16,7 +16,7 @@
 //! injected framing is redacted.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Render `path` with a leading `home` replaced by `~`, e.g. `/Users/me` →
 /// `~`, `/Users/me/proj/AGENTS.md` → `~/proj/AGENTS.md`.
@@ -55,4 +55,49 @@ pub fn expand_tilde(path: &str, home: &Path) -> Option<PathBuf> {
             .strip_prefix("~/")
             .map(|rest| home.join(rest.trim_start_matches('/'))),
     }
+}
+
+/// Resolve a user- or model-supplied workspace path against `base` using an
+/// explicit `home` directory for leading `~` expansion:
+///
+/// - Leading `~` and `~/...` expand via [`expand_tilde`] (`~user` is never
+///   expanded and falls through to relative resolution).
+/// - Absolute paths are kept as-is; relative paths are joined onto `base`.
+/// - `.` (`Component::CurDir`) components are normalized away; an empty result
+///   becomes `.`.
+/// - Does **not** canonicalize: symlinks, `..`, and non-existent target paths
+///   are preserved intact.
+#[must_use]
+pub fn resolve_with_home(base: &Path, raw: &str, home: &Path) -> PathBuf {
+    let expanded = expand_tilde(raw, home);
+    let joined = match expanded.as_deref() {
+        Some(path) if path.is_absolute() => Cow::Borrowed(path),
+        Some(path) => Cow::Owned(base.join(path)),
+        None => {
+            let candidate = Path::new(raw);
+            if candidate.is_absolute() {
+                Cow::Borrowed(candidate)
+            } else {
+                Cow::Owned(base.join(candidate))
+            }
+        }
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized
+}
+
+/// [`resolve_with_home`] using the process's configured user home directory
+/// ([`crate::config::user_home`]).
+#[must_use]
+pub fn resolve_workspace_path(base: &Path, raw: &str) -> PathBuf {
+    resolve_with_home(base, raw, &crate::config::user_home())
 }

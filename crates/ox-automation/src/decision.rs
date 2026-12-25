@@ -5,7 +5,11 @@
 
 use anyhow::{Result, bail, ensure};
 
+use crate::action::bounded_output;
 use crate::cron::Cron;
+use crate::duration::parse_duration_ms;
+use crate::scheduler::RunResult;
+use crate::store::Completion;
 use crate::types::{Info, Outcome, Status, Trigger};
 
 /// Grace before a due run is recorded as late, and the point past which a
@@ -228,19 +232,63 @@ pub fn next_due(info: &Info, now_ms: i64) -> Result<Option<i64>> {
     }
 }
 
+/// Build the settlement for a manual (`run_now`) execution.
+///
+/// One-shot `at` triggers and terminal code results complete the row;
+/// repeating schedules stay active with their existing `next_due_at`.
+/// Manual runs never schedule retries or increment `failures`.
+#[must_use]
+pub fn manual_completion<'a>(
+    info: &'a Info,
+    result: RunResult,
+    output_bytes: usize,
+    finished_at: i64,
+) -> Completion<'a> {
+    let done = matches!(info.trigger, Trigger::At { .. }) || result.terminal;
+    let output = result.output.map(|output| {
+        if output.len() <= output_bytes {
+            output
+        } else {
+            bounded_output(&output, output_bytes).into_owned()
+        }
+    });
+    Completion {
+        id: &info.id,
+        run_count: info.run_count,
+        status: if done { Status::Done } else { Status::Active },
+        next_due_at: if done { None } else { info.next_due_at },
+        retry_at: None,
+        outcome: if result.success {
+            Outcome::Fired
+        } else {
+            Outcome::Failed
+        },
+        output,
+        state: result.state,
+        now_ms: finished_at,
+        count_failure: false,
+        trigger: &info.trigger,
+        state_snapshot: info.state.as_ref(),
+        expires_snapshot: info.expires_at,
+    }
+}
+
 /// Parse the interval in milliseconds for both creation and rescheduling.
+///
+/// Accepts every unit-bearing duration understood by [`parse_duration_ms`]
+/// (e.g. `"5 minutes"`, `"1800000ms"`, `"1w"`, `"1.5h"`, `"30m"`), plus
+/// positive bare ASCII-digit milliseconds (e.g. `"1800000"`) for persisted and
+/// tool compatibility.
 pub fn parse_every(every: &str) -> Result<i64> {
     let raw = every.trim();
     ensure!(!raw.is_empty(), "trigger.every must not be empty");
-    let (amount, unit_ms) = match raw.chars().last() {
-        Some('m') => (&raw[..raw.len() - 1], 60_000),
-        Some('h') => (&raw[..raw.len() - 1], 3_600_000),
-        Some('d') => (&raw[..raw.len() - 1], 86_400_000),
-        Some('s') => (&raw[..raw.len() - 1], 1_000),
-        _ if raw.bytes().all(|byte| byte.is_ascii_digit()) => (raw, 1),
-        _ => bail!("unsupported every duration: {every}"),
-    };
-    let count: i64 = amount.parse()?;
-    ensure!(count > 0, "trigger.every must be positive");
-    Ok(count.saturating_mul(unit_ms))
+    if let Some(ms) = parse_duration_ms(raw) {
+        return Ok(ms);
+    }
+    if raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        let ms: i64 = raw.parse()?;
+        ensure!(ms > 0, "trigger.every must be positive");
+        return Ok(ms);
+    }
+    bail!("unsupported every duration: {every}")
 }

@@ -9,7 +9,7 @@ use std::str::FromStr;
 use anyhow::{Result, bail, ensure};
 use ox_automation::cron::Cron;
 use ox_automation::decision;
-use ox_automation::duration::resolve_timeout;
+use ox_automation::duration::{parse_duration_ms, resolve_timeout};
 use ox_automation::types::{Action, Info, Status, TimeInfo, TimeoutChange, Trigger};
 use ox_schema::id;
 use serde::Deserialize;
@@ -125,26 +125,7 @@ pub(crate) struct UpdateFields {
 }
 
 fn parse_duration(input: &str) -> Result<i64> {
-    let text = input.trim();
-    let split = text
-        .find(|character: char| character.is_ascii_alphabetic())
-        .ok_or_else(|| anyhow::anyhow!("Invalid duration: {input}"))?;
-    let (number, unit) = text.split_at(split);
-    let amount: f64 = number
-        .trim()
-        .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid duration: {input}"))?;
-    let factor = match unit.trim().to_ascii_lowercase().as_str() {
-        "ms" | "millisecond" | "milliseconds" => 1,
-        "s" | "sec" | "secs" | "second" | "seconds" => 1_000,
-        "m" | "min" | "mins" | "minute" | "minutes" => 60_000,
-        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000,
-        "d" | "day" | "days" => 86_400_000,
-        "w" | "week" | "weeks" => 604_800_000,
-        _ => bail!("Invalid duration: {input}"),
-    };
-    ensure!(amount > 0.0, "Invalid duration: {input}");
-    Ok((amount * factor as f64).round() as i64)
+    parse_duration_ms(input).ok_or_else(|| anyhow::anyhow!("Invalid duration: {input}"))
 }
 
 /// Upstream `parseTime`: relative `in …`, an offset-bearing RFC 3339 instant,

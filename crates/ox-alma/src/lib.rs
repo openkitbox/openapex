@@ -49,6 +49,38 @@ impl AlmaState {
     }
 }
 
+/// Reject all HTTP/WS admissions once the server composition begins shutting down.
+#[handler]
+async fn reject_when_closing(depot: &mut Depot, res: &mut Response, ctrl: &mut FlowCtrl) {
+    let Some(alma) = routes::state(depot, res) else {
+        ctrl.skip_rest();
+        return;
+    };
+    if alma.app.is_closing() {
+        ox_server::api::render_closing_response(res);
+        ctrl.skip_rest();
+    }
+}
+
+/// Enforce the managed-service Basic auth policy shared with `ox-server`.
+#[handler]
+async fn authenticate_service(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+    ctrl: &mut FlowCtrl,
+) {
+    let Some(alma) = routes::state(depot, res) else {
+        ctrl.skip_rest();
+        return;
+    };
+    if ox_server::api::service_auth_allowed(req, alma.app.service_password.as_deref()) {
+        return;
+    }
+    ox_server::api::render_service_unauthorized(res);
+    ctrl.skip_rest();
+}
+
 /// Build the complete Salvo router serving Alma's REST and WebSocket endpoints.
 #[must_use]
 pub fn build_router(state: AlmaState) -> Router {
@@ -68,6 +100,8 @@ pub fn build_router(state: AlmaState) -> Router {
     Router::new()
         .hoop(cors)
         .hoop(affix_state::inject(state))
+        .hoop(reject_when_closing)
+        .hoop(authenticate_service)
         .push(api_router())
         .push(ws_router())
 }

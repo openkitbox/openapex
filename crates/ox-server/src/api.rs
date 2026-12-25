@@ -19,7 +19,6 @@ use ox_db::Db;
 use ox_engine::mctx::embed::Embedder;
 use ox_engine::permission::PermissionService;
 use ox_engine::runner::{Live, Runner, Services};
-use ox_llm::model_catalog::ModelCatalog;
 use ox_schema::id::now_millis;
 
 pub(crate) use automation::info_to_value_running;
@@ -28,6 +27,7 @@ use crate::rpc::bridge::InProcessRequest;
 
 mod attachment;
 mod automation;
+pub mod catalog_view;
 pub mod compat;
 pub mod event;
 pub mod family;
@@ -78,6 +78,9 @@ pub struct AppState {
     pub runtime: Arc<crate::runtime::Runtime>,
     /// Optional password for managed service mode. `None` keeps the API anonymous.
     pub service_password: Option<String>,
+    /// Authoritative URLs advertised by `GET /api/info` (the real bound TCP
+    /// endpoint, or empty in Unix-socket-only idle mode).
+    pub advertised_urls: Vec<String>,
     /// Process-local automation action grants shared by the tool host and runs.
     pub(crate) automation_grants: Arc<crate::automation_host::GrantBook>,
     /// Process-local running markers shared by HTTP, tools, and the scheduler.
@@ -85,6 +88,13 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Replace the URLs advertised by `GET /api/info`.
+    #[must_use]
+    pub fn with_advertised_urls(mut self, urls: Vec<String>) -> Self {
+        self.advertised_urls = urls;
+        self
+    }
+
     /// The current config-derived snapshot. Take it once per request so a
     /// handler never mixes two generations.
     #[must_use]
@@ -141,9 +151,14 @@ async fn reject_when_closing(depot: &mut Depot, res: &mut Response, ctrl: &mut F
         return;
     };
     if state.is_closing() {
-        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+        render_closing_response(res);
         ctrl.skip_rest();
     }
+}
+
+/// Render the standard 503 response when HTTP ingress has closed for shutdown.
+pub fn render_closing_response(res: &mut Response) {
+    res.status_code(StatusCode::SERVICE_UNAVAILABLE);
 }
 
 /// Require the managed service credential before any API handler runs.
@@ -163,23 +178,37 @@ async fn authenticate_service(
     if webhook_path_is_public(req.uri().path()) {
         return;
     }
-    let password = state.service_password.as_deref();
+    if service_auth_allowed(req, state.service_password.as_deref()) {
+        return;
+    }
+    render_service_unauthorized(res);
+    ctrl.skip_rest();
+}
+
+/// Return whether a request satisfies managed-service Basic authentication.
+///
+/// Requests are admitted when no service password is configured, when the
+/// request arrived over a proven local transport (Unix socket or in-process
+/// RPC bridge), or when the `Authorization` header carries the exact Basic
+/// credential. Unknown transport addresses fail closed.
+#[must_use]
+pub fn service_auth_allowed(req: &Request, password: Option<&str>) -> bool {
     if !service_authentication_required(req, password) {
-        return;
+        return true;
     }
-    let Some(password) = password else {
-        return;
-    };
-    if service_authorization_is_valid(req.headers().get("authorization"), password) {
-        return;
-    }
+    password.is_none_or(|password| {
+        service_authorization_is_valid(req.headers().get("authorization"), password)
+    })
+}
+
+/// Render the standard 401 Basic-auth challenge for rejected service requests.
+pub fn render_service_unauthorized(res: &mut Response) {
     res.status_code(StatusCode::UNAUTHORIZED);
     let _ = res.add_header("WWW-Authenticate", "Basic realm=\"Secure Area\"", true);
     res.render(Json(serde_json::json!({
         "_tag": "UnauthorizedError",
         "message": "Authentication required",
     })));
-    ctrl.skip_rest();
 }
 
 /// Only the HMAC-authenticated Responses webhook bypasses managed Basic auth.
@@ -267,11 +296,10 @@ async fn server_info(depot: &mut Depot, res: &mut Response) {
     let Some(state) = state(depot, res) else {
         return;
     };
-    let svc = state.services();
     res.render(Json(ServerInfo {
         version: server_info_version(),
         pid: std::process::id(),
-        urls: vec![format!("http://{}", svc.config.listen)],
+        urls: state.advertised_urls.clone(),
         paths: ServerPaths {
             tmp: std::env::temp_dir().to_string_lossy().into_owned(),
         },
@@ -365,9 +393,7 @@ async fn location_validate(req: &mut Request, res: &mut Response) {
         res.status_code(StatusCode::BAD_REQUEST);
         return;
     };
-    let expanded = ox_core::home_paths::expand_tilde(&raw, &ox_core::config::user_home())
-        .unwrap_or_else(|| PathBuf::from(&raw));
-    let destination = base.join(expanded);
+    let destination = ox_core::home_paths::resolve_workspace_path(&base, &raw);
     if let Ok(path) = tokio::fs::canonicalize(destination).await
         && !raw.trim().is_empty()
         && tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir())
@@ -392,14 +418,12 @@ async fn directories(req: &mut Request, res: &mut Response) {
     let (parent, prefix) = query
         .rsplit_once('/')
         .map_or(("", query.as_str()), |(p, s)| (&query[..p.len() + 1], s));
-    let expanded = ox_core::home_paths::expand_tilde(parent, &ox_core::config::user_home())
-        .unwrap_or_else(|| PathBuf::from(parent));
     let mut paths = Vec::new();
     let Ok(base) = directory_base(req).await else {
         res.render(Json(paths));
         return;
     };
-    let root = base.join(expanded);
+    let root = ox_core::home_paths::resolve_workspace_path(&base, parent);
     let prefix = prefix.to_lowercase();
     if let Ok(mut entries) = tokio::fs::read_dir(root).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
@@ -694,13 +718,10 @@ fn worktree_error(res: &mut Response, failure: crate::worktree::Failure) {
 /// otherwise the directory the client asked about (`x-opencode-directory`).
 async fn worktree_directory(state: &AppState, req: &mut Request, requested: &str) -> String {
     if !requested.is_empty() && state.db.table_exists("project").await.unwrap_or(false) {
-        match query_projects(&state.db, true).await {
-            Ok(rows) => {
-                if let Some(project) = rows.into_iter().find(|project| project.id == requested) {
-                    return project.canonical;
-                }
-            }
-            Err(error) => tracing::warn!(error = %error, "worktree list: project query failed"),
+        match crate::project::lookup_canonical(&state.db, requested).await {
+            Ok(Some(canonical)) => return canonical,
+            Ok(None) => {}
+            Err(error) => tracing::warn!(error = %error, "worktree list: project lookup failed"),
         }
     }
     compat::directory_of(req)
@@ -711,63 +732,15 @@ async fn worktree_directory(state: &AppState, req: &mut Request, requested: &str
 // ---------------------------------------------------------------------------
 
 /// Upstream `Model.Info` envelope: `{ location: { directory }, data: [...] }`.
-/// NOTE (Task 5): this will be replaced by a live model catalogue from the
-/// configured providers; for now it serves the statically configured `models`.
 #[derive(Serialize)]
 struct ModelList {
     location: LocationRef,
-    data: Vec<ModelInfo>,
+    data: Vec<catalog_view::ModelInfo>,
 }
 
 #[derive(Serialize)]
 struct LocationRef {
     directory: String,
-}
-
-/// Minimal upstream `Model.Info` shape (required fields only).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ModelInfo {
-    id: String,
-    #[serde(rename = "modelID")]
-    model_id: String,
-    #[serde(rename = "providerID")]
-    provider_id: String,
-    name: String,
-    #[serde(rename = "type")]
-    model_type: String,
-    capabilities: ModelCapabilities,
-    variants: Vec<ModelVariant>,
-    time: ModelTime,
-    cost: Vec<serde_json::Value>,
-    status: &'static str,
-    enabled: bool,
-    limit: ModelLimit,
-}
-
-#[derive(Serialize)]
-struct ModelCapabilities {
-    tools: bool,
-    temperature: bool,
-    input: Vec<String>,
-    output: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct ModelVariant {
-    id: String,
-}
-
-#[derive(Serialize)]
-struct ModelTime {
-    released: i64,
-}
-
-#[derive(Serialize)]
-struct ModelLimit {
-    context: i64,
-    input: i64,
-    output: i64,
 }
 
 #[handler] // operation_id: model.list
@@ -780,8 +753,8 @@ async fn model_list(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let types = model_type_filter(req);
     let data = entries
         .iter()
-        .filter(|entry| model_type_matches(entry, types.as_deref()))
-        .map(|entry| model_info(entry, &svc.model_catalog))
+        .filter(|entry| catalog_view::model_type_matches(entry, types.as_deref()))
+        .map(|entry| catalog_view::model_info(entry, &svc.model_catalog))
         .collect();
     res.render(Json(ModelList {
         location: LocationRef {
@@ -797,92 +770,13 @@ fn model_type_filter(req: &Request) -> Option<Vec<String>> {
     (!types.is_empty()).then_some(types)
 }
 
-fn model_type_matches(entry: &ox_llm::model_catalog::ModelEntry, types: Option<&[String]>) -> bool {
-    let model_type = entry.model_type.as_deref().unwrap_or("chat");
-    let Some(types) = types else {
-        return matches!(model_type, "chat" | "text");
-    };
-    types
-        .iter()
-        .flat_map(|value| value.split(','))
-        .any(|requested| !requested.is_empty() && requested.trim() == model_type)
-}
-
-/// The `Model.Info` projection of a configured model (required upstream
-/// fields; limits default to zero — the endpoint router owns the real
-/// routing). `id`
-/// and `modelID` are both the bare model id, matching upstream's
-/// `Model.Info.default` — clients use `id` as the model identifier when
-/// selecting, so a qualified value would leak into requests. The reasoning
-/// levels the endpoint advertises become `{id}` variants in catalog order
-/// (upstream `Model.Variant` is `{id}` on the wire); a model without
-/// advertised levels gets none.
-///
-/// `limit.context` is the window the *runner* budgets against
-/// (`ModelCatalog::window_of`: the report lowered by `[context_caps]`), not the
-/// raw report: a client divides its context percentage by this value, so
-/// advertising the uncapped window makes the footer disagree with ox's own
-/// pressure. `window_of` answers `None` exactly when the entry carries no
-/// usable context, which stays zero on the wire.
-fn model_info(m: &ox_llm::model_catalog::ModelEntry, catalog: &ModelCatalog) -> ModelInfo {
-    ModelInfo {
-        id: m.id.clone(),
-        model_id: m.id.clone(),
-        provider_id: m.provider.clone(),
-        name: m.name.clone().unwrap_or_else(|| m.id.clone()),
-        model_type: m.model_type.clone().unwrap_or_else(|| "chat".to_owned()),
-        capabilities: ModelCapabilities {
-            tools: true,
-            temperature: m.temperature.unwrap_or(false),
-            input: modalities(&m.input_modalities),
-            output: modalities(&m.output_modalities),
-        },
-        variants: if m.reasoning {
-            m.supported_reasoning_levels
-                .iter()
-                .map(|level| ModelVariant {
-                    id: level.effort.clone(),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        },
-        time: ModelTime { released: 0 },
-        cost: Vec::new(),
-        status: "active",
-        enabled: true,
-        limit: ModelLimit {
-            context: catalog
-                .window_of_for(&m.provider, &m.id)
-                .map_or_else(|| m.context.unwrap_or(0), i64::from),
-            input: m.input.unwrap_or(0),
-            output: m.output.unwrap_or(0),
-        },
-    }
-}
-
-/// The modalities to advertise for a model.
-///
-/// The endpoint's own list wins: DeepSeek reports `["text","image"]` for the
-/// models that accept images. A listing that states nothing is a listing that
-/// makes no claim, so it falls back to `text` — every chat model reads and
-/// writes text, and advertising an image input the endpoint never offered
-/// would make the client attach one and the request fail.
-fn modalities(reported: &[String]) -> Vec<String> {
-    if reported.is_empty() {
-        vec!["text".to_owned()]
-    } else {
-        reported.to_vec()
-    }
-}
-
 /// `model.default` — GET /api/model/default. The model backing sessions
 /// without an explicit selection (config `default_model`, else the first
 /// `[[models]]` entry); `data: null` when nothing is configured.
 #[derive(Serialize)]
 struct ModelDefault {
     location: LocationRef,
-    data: Option<ModelInfo>,
+    data: Option<catalog_view::ModelInfo>,
 }
 
 #[handler] // operation_id: model.default
@@ -894,7 +788,7 @@ async fn model_default(req: &mut Request, depot: &mut Depot, res: &mut Response)
     let data = svc
         .model_catalog
         .default_entry(&svc.config.llm)
-        .map(|entry| model_info(&entry, &svc.model_catalog));
+        .map(|entry| catalog_view::model_info(&entry, &svc.model_catalog));
     res.render(Json(ModelDefault {
         location: LocationRef {
             directory: compat::directory_of(req),
@@ -907,24 +801,11 @@ async fn model_default(req: &mut Request, depot: &mut Depot, res: &mut Response)
 // provider.list — GET /api/provider
 // ---------------------------------------------------------------------------
 
-/// Upstream `Provider.Info` (required: id, name, activation, package).
-#[derive(Serialize)]
-struct ProviderInfo {
-    id: String,
-    name: String,
-    activation: &'static str,
-    package: &'static str,
-}
-
 /// Upstream `Provider.Info[]` envelope: `{ location: { directory }, data }`.
-/// Derived from `[[models]]`: one provider per distinct `provider` id, in
-/// first-appearance order. ox never loads npm provider packages; the
-/// package value mirrors what an OpenAI-compatible provider uses
-/// (`provider.npm` in upstream config).
 #[derive(Serialize)]
 struct ProviderList {
     location: LocationRef,
-    data: Vec<ProviderInfo>,
+    data: Vec<catalog_view::ProviderInfo>,
 }
 
 #[handler] // operation_id: provider.list
@@ -933,31 +814,7 @@ async fn provider_list(req: &mut Request, depot: &mut Depot, res: &mut Response)
         return;
     };
     let entries = state.services().model_catalog.entries().await;
-    let mut data: Vec<ProviderInfo> = Vec::new();
-    for m in entries.iter() {
-        if data.iter().any(|p| p.id == m.provider) {
-            continue;
-        }
-        // Display name: the builtin's own label when there is one
-        // ("deepseek" → "DeepSeek"), else the capitalized id
-        // ("moonshot" → "Moonshot").
-        let name = match ox_llm::config::builtin(&m.provider) {
-            Some(builtin) => builtin.label.to_owned(),
-            None => {
-                let mut name = m.provider.clone();
-                if let Some(first) = name.chars().next() {
-                    name = first.to_uppercase().collect::<String>() + &name[first.len_utf8()..];
-                }
-                name
-            }
-        };
-        data.push(ProviderInfo {
-            id: m.provider.clone(),
-            name,
-            activation: "auto",
-            package: "@ai-sdk/openai-compatible",
-        });
-    }
+    let data = catalog_view::provider_infos(&entries);
     res.render(Json(ProviderList {
         location: LocationRef {
             directory: compat::directory_of(req),
@@ -976,25 +833,7 @@ async fn provider_list(req: &mut Request, depot: &mut Depot, res: &mut Response)
 #[derive(Serialize)]
 struct AgentList {
     location: LocationRef,
-    data: Vec<AgentInfo>,
-}
-
-#[derive(Serialize)]
-struct AgentInfo {
-    id: &'static str,
-    name: &'static str,
-    request: AgentRequest,
-    mode: &'static str,
-    hidden: bool,
-    /// Static rules from the agent table — the same slice the engine evaluates.
-    permissions: &'static [ox_schema::permission::Rule],
-}
-
-#[derive(Serialize)]
-struct AgentRequest {
-    settings: serde_json::Value,
-    headers: serde_json::Value,
-    body: serde_json::Value,
+    data: Vec<catalog_view::AgentInfo>,
 }
 
 #[handler] // operation_id: agent.list
@@ -1002,33 +841,13 @@ async fn agent_list(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let Some(_state) = state(depot, res) else {
         return;
     };
-    let data: Vec<AgentInfo> = ox_tools::agent::all().iter().map(agent_info).collect();
+    let data = catalog_view::agent_infos();
     res.render(Json(AgentList {
         location: LocationRef {
             directory: compat::directory_of(req),
         },
         data,
     }));
-}
-
-/// The wire shape of one agent record. `name` is the id: clients capitalize
-/// it for display. `permissions` comes straight from the built-in agent table.
-fn agent_info(agent: &'static ox_tools::agent::Agent) -> AgentInfo {
-    AgentInfo {
-        id: agent.id,
-        name: agent.id,
-        request: AgentRequest {
-            settings: serde_json::json!({}),
-            headers: serde_json::json!({}),
-            body: serde_json::json!({}),
-        },
-        mode: match agent.mode {
-            ox_tools::agent::Mode::Primary => "primary",
-            ox_tools::agent::Mode::Subagent => "subagent",
-        },
-        hidden: false,
-        permissions: agent.permissions,
-    }
 }
 
 /// Build the salvo router with all `/api` endpoints mounted.

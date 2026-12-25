@@ -39,6 +39,7 @@ pub mod live_tool_metadata;
 pub mod patch;
 pub mod question;
 pub mod read;
+pub mod session_ops;
 pub mod shell;
 pub mod skill;
 pub mod skills;
@@ -334,26 +335,7 @@ pub fn optional_number(tool: &str, input: &Value, key: &str) -> Result<Option<f6
 /// empty components are normalized away so result paths render cleanly.
 #[must_use]
 pub fn resolve_path(directory: &Path, path: &str) -> PathBuf {
-    let candidate = match ox_core::home_paths::expand_tilde(path, &ox_core::config::user_home()) {
-        Some(expanded) => expanded,
-        None => Path::new(path).to_path_buf(),
-    };
-    let joined = if candidate.is_absolute() {
-        candidate
-    } else {
-        directory.join(candidate)
-    };
-    let mut normalized = PathBuf::new();
-    for component in joined.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    if normalized.as_os_str().is_empty() {
-        normalized.push(".");
-    }
-    normalized
+    ox_core::home_paths::resolve_workspace_path(directory, path)
 }
 
 /// Upstream `FileAccess` `resource`: the slash-form path relative to the

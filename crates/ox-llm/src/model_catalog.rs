@@ -97,6 +97,9 @@ pub struct ReasoningLevel {
 /// someone adds a provider upstream, so minutes rather than seconds; a client
 /// that wants a fresh list after a change restarts or waits one TTL.
 const CATALOG_TTL: Duration = Duration::from_secs(300);
+/// Per-endpoint timeout budget for background probes (both HTTP and ACP) so a
+/// stalled provider cannot pin `refresh_slot`.
+const BACKGROUND_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// `GET /v1/models` — the OpenAI list shape each gateway serves.
 const MODELS_PATH: &str = "/v1/models";
@@ -227,10 +230,26 @@ pub struct ModelCatalog {
     refresh_slot: Arc<tokio::sync::Semaphore>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshMode {
+    Blocking,
+    BackgroundProbe,
+}
+
+struct AcpProbeResult {
+    provider: String,
+    /// True only when `probe_models` is enabled and discovery succeeded with
+    /// non-empty models.
+    discovered: bool,
+    entries: Vec<ModelEntry>,
+}
+
 #[derive(Default)]
 struct Snapshot {
     limits: BTreeMap<String, BTreeMap<String, CandidateLimits>>,
-    raw_entries: Vec<ModelEntry>,
+    http_raw_entries: Vec<ModelEntry>,
+    acp_entries: BTreeMap<String, Vec<ModelEntry>>,
+    live_acp: BTreeMap<String, (u64, Vec<ModelEntry>)>,
     entries: Arc<Vec<ModelEntry>>,
     fetched_at: Option<Instant>,
     failed_at: Option<Instant>,
@@ -338,7 +357,9 @@ impl ModelCatalog {
             cache: RwLock::new(Snapshot {
                 failed_at: None,
                 limits: BTreeMap::new(),
-                raw_entries: entries.clone(),
+                http_raw_entries: entries.clone(),
+                acp_entries: BTreeMap::new(),
+                live_acp: BTreeMap::new(),
                 entries: Arc::new(entries),
                 fetched_at: Some(Instant::now()),
             }),
@@ -369,7 +390,7 @@ impl ModelCatalog {
         if self.stale() {
             let _permit = self.refresh_slot.acquire().await?;
             if self.stale() {
-                return self.refresh_snapshot().await;
+                return self.run_refresh(RefreshMode::Blocking).await;
             }
         }
         Ok(())
@@ -387,24 +408,32 @@ impl ModelCatalog {
 
     /// Replace the cached entries belonging to one provider (for example when a
     /// live ACP session returns updated `configOptions`) and re-project routes.
-    pub fn update_provider_entries(&self, provider: &str, mut discovered: Vec<ModelEntry>) {
+    pub fn update_provider_entries(&self, provider: &str, discovered: Vec<ModelEntry>) {
         if discovered.is_empty() {
             return;
         }
-        let builtin_providers: Vec<&BuiltinProvider> = self
-            .endpoints
+        let normalized = match self
+            .acp_endpoints
             .iter()
-            .filter_map(|endpoint| endpoint.builtin)
-            .collect();
+            .find(|endpoint| endpoint.name == provider)
+        {
+            Some(endpoint) => apply_acp_static_models(endpoint, discovered),
+            None => discovered,
+        };
         let mut cache = self.cache.write().expect("catalog lock");
-        cache.raw_entries.retain(|entry| entry.provider != provider);
-        cache.raw_entries.append(&mut discovered);
-        let merged =
-            Self::merge_entries(&self.routes, cache.raw_entries.clone(), &builtin_providers);
-        cache.entries = Arc::new(merged);
-        if cache.fetched_at.is_none() {
-            cache.fetched_at = Some(Instant::now());
+        if self.endpoints.is_empty() {
+            cache
+                .http_raw_entries
+                .retain(|entry| entry.provider != provider);
         }
+        let live = cache
+            .live_acp
+            .entry(provider.to_owned())
+            .or_insert_with(|| (0, Vec::new()));
+        live.0 = live.0.saturating_add(1);
+        live.1 = normalized.clone();
+        cache.acp_entries.insert(provider.to_owned(), normalized);
+        self.rebuild_entries(&mut cache);
     }
 
     /// Reserve the one discovery task before registering it with the runner.
@@ -429,7 +458,7 @@ impl ModelCatalog {
         let catalog = Arc::clone(self);
         Some(async move {
             let _permit = permit;
-            if let Err(error) = catalog.probe_snapshot().await {
+            if let Err(error) = catalog.run_refresh(RefreshMode::BackgroundProbe).await {
                 catalog.cache.write().expect("catalog lock").failed_at = Some(Instant::now());
                 tracing::warn!(
                     %error,
@@ -579,30 +608,53 @@ impl ModelCatalog {
     /// Reload calls this to pre-warm a new catalogue before installing it.
     pub async fn refresh(&self) -> Result<()> {
         let _permit = self.refresh_slot.acquire().await?;
-        self.refresh_snapshot().await
+        self.run_refresh(RefreshMode::Blocking).await
     }
 
-    async fn refresh_snapshot(&self) -> Result<()> {
+    /// Single refresh core shared by blocking refreshes and background probes.
+    /// Captures per-provider live ACP revisions before async I/O so stale probe
+    /// output cannot clobber concurrent live `configOptions` updates.
+    async fn run_refresh(&self, mode: RefreshMode) -> Result<()> {
         if self.endpoints.is_empty() && self.acp_endpoints.is_empty() {
             // `from_entries` seeds a fetchless catalogue; a TTL refresh must
             // not replace the seed with an empty snapshot.
             return Ok(());
         }
-        let mut lists = Vec::with_capacity(self.endpoints.len());
-        for endpoint in &self.endpoints {
-            lists.push(self.fetch_endpoint(endpoint).await);
-        }
-        let acp_entries = self.resolve_acp_entries().await;
-        self.publish_snapshot(lists, acp_entries)
+        let captured_revisions: BTreeMap<String, u64> = {
+            let cache = self.cache.read().expect("catalog lock");
+            cache
+                .live_acp
+                .iter()
+                .map(|(provider, (rev, _))| (provider.clone(), *rev))
+                .collect()
+        };
+        let (http_results, acp_results) = match mode {
+            RefreshMode::Blocking => {
+                let mut lists = Vec::with_capacity(self.endpoints.len());
+                for endpoint in &self.endpoints {
+                    lists.push(self.fetch_endpoint(endpoint).await);
+                }
+                let acp = self.resolve_acp_entries(None).await;
+                (lists, acp)
+            }
+            RefreshMode::BackgroundProbe => {
+                join2(
+                    self.probe_http_endpoints(),
+                    self.resolve_acp_entries(Some(BACKGROUND_PROBE_TIMEOUT)),
+                )
+                .await
+            }
+        };
+        self.publish_snapshot(http_results, acp_results, &captured_revisions)
     }
 
-    /// Drive one probe per configured endpoint in the caller's task. Dropping
-    /// the task cancels every GET; a timeout only fails its own endpoint. Keep
-    /// the original order for ties in the stable catalogue sort.
-    async fn probe_snapshot(&self) -> Result<()> {
-        use std::task::Poll;
-        let mut lists: Vec<_> = self.endpoints.iter().map(|_| None).collect();
-        let mut probes: Vec<_> = self
+    /// Drive one HTTP probe per configured endpoint concurrently in the
+    /// caller's task. Dropping the task cancels every GET; a timeout only fails
+    /// its own endpoint. Keeps original order for ties in the stable sort.
+    async fn probe_http_endpoints(&self) -> Vec<Result<Vec<ModelRow>>> {
+        let mut lists: Vec<Option<Result<Vec<ModelRow>>>> =
+            self.endpoints.iter().map(|_| None).collect();
+        let probes: Vec<_> = self
             .endpoints
             .iter()
             .zip(&mut lists)
@@ -610,80 +662,77 @@ impl ModelCatalog {
                 Box::pin(async move { *list = Some(self.probe_endpoint(endpoint).await) })
             })
             .collect();
-        std::future::poll_fn(move |cx| {
-            probes.retain_mut(|probe| probe.as_mut().poll(cx).is_pending());
-            if probes.is_empty() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-        let results = lists
+        poll_all(probes).await;
+        lists
             .into_iter()
-            .map(|list| list.context("missing model list probe result").flatten());
-        let acp_entries = self.resolve_acp_entries().await;
-        self.publish_snapshot(results, acp_entries)
+            .map(|list| list.context("missing model list probe result").flatten())
+            .collect()
     }
 
-    async fn resolve_acp_entries(&self) -> Vec<ModelEntry> {
-        let mut out = Vec::new();
-        for endpoint in &self.acp_endpoints {
-            let mut discovered: Vec<ModelEntry> = Vec::new();
-            if endpoint.probe_models
-                && let Some(discovery) = &self.discovery
-            {
-                match discovery.discover(&endpoint.name).await {
-                    Ok(entries) => discovered = entries,
-                    Err(error) => {
-                        tracing::warn!(
-                            provider = %endpoint.name,
-                            error = %error,
-                            "ACP model discovery failed; falling back to static/default entry"
-                        );
-                    }
-                }
+    async fn resolve_acp_entries(&self, probe_timeout: Option<Duration>) -> Vec<AcpProbeResult> {
+        let Some(limit) = probe_timeout else {
+            let mut out = Vec::with_capacity(self.acp_endpoints.len());
+            for endpoint in &self.acp_endpoints {
+                out.push(self.resolve_acp_endpoint(endpoint, None).await);
             }
-            if !discovered.is_empty() {
-                for static_model in &endpoint.static_models {
-                    if let Some(existing) = discovered
-                        .iter_mut()
-                        .find(|entry| entry.id == static_model.id)
-                    {
-                        if let Some(name) = &static_model.name {
-                            existing.name = Some(name.clone());
-                        }
-                        if !static_model.reasoning.is_empty() {
-                            existing.reasoning = true;
-                            existing.supported_reasoning_levels = static_model
-                                .reasoning
-                                .iter()
-                                .map(|effort| ReasoningLevel {
-                                    effort: effort.clone(),
-                                })
-                                .collect();
-                        }
-                    } else {
-                        discovered.push(acp_static_entry(&endpoint.name, static_model));
+            return out;
+        };
+        let mut results: Vec<Option<AcpProbeResult>> =
+            self.acp_endpoints.iter().map(|_| None).collect();
+        let probes: Vec<_> = self
+            .acp_endpoints
+            .iter()
+            .zip(&mut results)
+            .map(|(endpoint, slot)| {
+                Box::pin(async move {
+                    *slot = Some(self.resolve_acp_endpoint(endpoint, Some(limit)).await);
+                })
+            })
+            .collect();
+        poll_all(probes).await;
+        results.into_iter().flatten().collect()
+    }
+
+    async fn resolve_acp_endpoint(
+        &self,
+        endpoint: &AcpCatalogEndpoint,
+        probe_timeout: Option<Duration>,
+    ) -> AcpProbeResult {
+        let mut discovered: Vec<ModelEntry> = Vec::new();
+        if endpoint.probe_models
+            && let Some(discovery) = &self.discovery
+        {
+            let result = match probe_timeout {
+                Some(limit) => {
+                    match tokio::time::timeout(limit, discovery.discover(&endpoint.name)).await {
+                        Ok(res) => res,
+                        Err(_) => Err(anyhow::anyhow!("ACP model discovery timed out")),
                     }
                 }
-                out.extend(discovered);
-            } else if !endpoint.static_models.is_empty() {
-                out.extend(
-                    endpoint
-                        .static_models
-                        .iter()
-                        .map(|model| acp_static_entry(&endpoint.name, model)),
-                );
-            } else {
-                out.push(acp_default_entry(&endpoint.name));
+                None => discovery.discover(&endpoint.name).await,
+            };
+            match result {
+                Ok(entries) => discovered = entries,
+                Err(error) => {
+                    tracing::warn!(
+                        provider = %endpoint.name,
+                        error = %error,
+                        "ACP model discovery failed; falling back to static/default entry"
+                    );
+                }
             }
         }
-        out
+        let has_discovered = !discovered.is_empty();
+        let entries = apply_acp_static_models(endpoint, discovered);
+        AcpProbeResult {
+            provider: endpoint.name.clone(),
+            discovered: has_discovered,
+            entries,
+        }
     }
 
     async fn probe_endpoint(&self, endpoint: &CatalogEndpoint) -> Result<Vec<ModelRow>> {
-        let rows = tokio::time::timeout(Duration::from_secs(2), self.fetch_endpoint(endpoint))
+        let rows = tokio::time::timeout(BACKGROUND_PROBE_TIMEOUT, self.fetch_endpoint(endpoint))
             .await
             .context("model list probe timed out")??;
         anyhow::ensure!(
@@ -696,20 +745,21 @@ impl ModelCatalog {
     fn publish_snapshot(
         &self,
         lists: impl IntoIterator<Item = Result<Vec<ModelRow>>>,
-        acp_entries: Vec<ModelEntry>,
+        acp_results: Vec<AcpProbeResult>,
+        captured_revisions: &BTreeMap<String, u64>,
     ) -> Result<()> {
-        let mut entries: Vec<ModelEntry> = Vec::new();
+        let mut http_entries: Vec<ModelEntry> = Vec::new();
         let mut limits = BTreeMap::new();
-        let mut failures = 0usize;
+        let mut http_failures = 0usize;
         for (endpoint, result) in self.endpoints.iter().zip(lists) {
             match result {
                 Ok(rows) if rows.is_empty() && !endpoint.seeds.is_empty() => {
                     record_seed_limits(&mut limits, endpoint);
-                    entries.extend(seeded_entries(endpoint));
+                    http_entries.extend(seeded_entries(endpoint));
                 }
                 Ok(rows) => {
                     record_limits(&mut limits, endpoint, &rows);
-                    entries.extend(rows.into_iter().map(|row| {
+                    http_entries.extend(rows.into_iter().map(|row| {
                         let mut entry = row.into_entry(&endpoint.name);
                         merge_seed(&mut entry, endpoint.seeds);
                         entry
@@ -726,10 +776,10 @@ impl ModelCatalog {
                         "model list fetch failed; serving the built-in model seeds"
                     );
                     record_seed_limits(&mut limits, endpoint);
-                    entries.extend(seeded_entries(endpoint));
+                    http_entries.extend(seeded_entries(endpoint));
                 }
                 Err(error) => {
-                    failures += 1;
+                    http_failures += 1;
                     tracing::warn!(
                         provider = %endpoint.name,
                         error = %error,
@@ -738,28 +788,46 @@ impl ModelCatalog {
                 }
             }
         }
-        entries.extend(acp_entries);
-        if !self.endpoints.is_empty() && failures == self.endpoints.len() && entries.is_empty() {
-            anyhow::bail!("all {} model-list endpoints failed", failures);
-        }
-        // A stable order: the default falls back to the first entry, so the
-        // order must not depend on how the gateway happened to serialise.
-        let builtin_providers: Vec<&BuiltinProvider> = self
-            .endpoints
-            .iter()
-            .filter_map(|endpoint| endpoint.builtin)
-            .collect();
-        let raw_entries = entries.clone();
-        entries = Self::merge_entries(&self.routes, entries, &builtin_providers);
-        let count = entries.len();
-        {
+        let all_http_failed = !self.endpoints.is_empty() && http_failures == self.endpoints.len();
+        let count = {
             let mut cache = self.cache.write().expect("catalog lock");
-            cache.raw_entries = raw_entries;
-            cache.entries = Arc::new(entries);
+            {
+                let Snapshot {
+                    acp_entries,
+                    live_acp,
+                    ..
+                } = &mut *cache;
+                for probe in acp_results {
+                    let captured_rev = captured_revisions
+                        .get(&probe.provider)
+                        .copied()
+                        .unwrap_or(0);
+                    if let Some((live_rev, live_entries)) = live_acp.get_mut(&probe.provider) {
+                        if *live_rev > captured_rev || !probe.discovered {
+                            acp_entries.insert(probe.provider, live_entries.clone());
+                        } else {
+                            *live_entries = probe.entries.clone();
+                            acp_entries.insert(probe.provider, probe.entries);
+                        }
+                    } else if probe.discovered || !acp_entries.contains_key(&probe.provider) {
+                        acp_entries.insert(probe.provider, probe.entries);
+                    }
+                }
+            }
+            if all_http_failed {
+                // Preserve previous HTTP entries, limits, and fetched_at so an
+                // ACP provider cannot wipe cached HTTP state or mask an
+                // all-HTTP outage, while still projecting any ACP updates.
+                self.rebuild_entries(&mut cache);
+                anyhow::bail!("all {} model-list endpoints failed", http_failures);
+            }
+            cache.http_raw_entries = http_entries;
             cache.limits = limits;
             cache.fetched_at = Some(Instant::now());
             cache.failed_at = None;
-        }
+            self.rebuild_entries(&mut cache);
+            cache.entries.len()
+        };
         // A display entry may omit a direct model or show only the first
         // candidate. Diagnose caps against the same routes as admission.
         for (id, cap) in &self.context_caps {
@@ -785,6 +853,25 @@ impl ModelCatalog {
         }
         tracing::debug!(models = count, "model catalogue refreshed");
         Ok(())
+    }
+
+    fn rebuild_entries(&self, cache: &mut Snapshot) {
+        let builtin_providers: Vec<&BuiltinProvider> = self
+            .endpoints
+            .iter()
+            .filter_map(|endpoint| endpoint.builtin)
+            .collect();
+        let acp_len: usize = cache.acp_entries.values().map(Vec::len).sum();
+        let mut combined = Vec::with_capacity(cache.http_raw_entries.len() + acp_len);
+        combined.extend(cache.http_raw_entries.iter().cloned());
+        for entries in cache.acp_entries.values() {
+            combined.extend(entries.iter().cloned());
+        }
+        cache.entries = Arc::new(Self::merge_entries(
+            &self.routes,
+            combined,
+            &builtin_providers,
+        ));
     }
 
     /// Fetch and parse one endpoint's model list.
@@ -1093,6 +1180,94 @@ fn seed_entry(endpoint: &CatalogEndpoint, seed: &SeedModel) -> ModelEntry {
             })
             .collect(),
     }
+}
+
+/// Overlay configured `[[providers.<name>.models]]` static overrides and
+/// additions onto `discovered` entries, or fall back to static models / the
+/// provider's `default` entry when nothing was discovered.
+fn apply_acp_static_models(
+    endpoint: &AcpCatalogEndpoint,
+    mut discovered: Vec<ModelEntry>,
+) -> Vec<ModelEntry> {
+    if !discovered.is_empty() {
+        for static_model in &endpoint.static_models {
+            if let Some(existing) = discovered
+                .iter_mut()
+                .find(|entry| entry.id == static_model.id)
+            {
+                if let Some(name) = &static_model.name {
+                    existing.name = Some(name.clone());
+                }
+                if !static_model.reasoning.is_empty() {
+                    existing.reasoning = true;
+                    existing.supported_reasoning_levels = static_model
+                        .reasoning
+                        .iter()
+                        .map(|effort| ReasoningLevel {
+                            effort: effort.clone(),
+                        })
+                        .collect();
+                }
+            } else {
+                discovered.push(acp_static_entry(&endpoint.name, static_model));
+            }
+        }
+        discovered
+    } else if !endpoint.static_models.is_empty() {
+        endpoint
+            .static_models
+            .iter()
+            .map(|model| acp_static_entry(&endpoint.name, model))
+            .collect()
+    } else {
+        vec![acp_default_entry(&endpoint.name)]
+    }
+}
+
+async fn poll_all<F: Future<Output = ()>>(mut futures: Vec<Pin<Box<F>>>) {
+    use std::task::Poll;
+    std::future::poll_fn(move |cx| {
+        futures.retain_mut(|fut| fut.as_mut().poll(cx).is_pending());
+        if futures.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+async fn join2<A, B, FA, FB>(fut_a: FA, fut_b: FB) -> (A, B)
+where
+    FA: Future<Output = A>,
+    FB: Future<Output = B>,
+{
+    use std::task::Poll;
+    let mut fut_a = std::pin::pin!(fut_a);
+    let mut fut_b = std::pin::pin!(fut_b);
+    let mut out_a = None;
+    let mut out_b = None;
+    std::future::poll_fn(|cx| {
+        if out_a.is_none()
+            && let Poll::Ready(value) = fut_a.as_mut().poll(cx)
+        {
+            out_a = Some(value);
+        }
+        if out_b.is_none()
+            && let Poll::Ready(value) = fut_b.as_mut().poll(cx)
+        {
+            out_b = Some(value);
+        }
+        match (out_a.take(), out_b.take()) {
+            (Some(a), Some(b)) => Poll::Ready((a, b)),
+            (a, b) => {
+                out_a = a;
+                out_b = b;
+                Poll::Pending
+            }
+        }
+    })
+    .await
 }
 
 fn acp_static_entry(provider: &str, model: &AcpModelConfig) -> ModelEntry {

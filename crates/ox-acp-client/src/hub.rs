@@ -9,7 +9,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -29,8 +30,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Shared handle to all configured ACP provider runtimes.
 ///
-/// Cheap to clone; dropping the last clone cleanly shuts down all managed
-/// subprocesses via `kill_on_drop(true)`.
+/// Cheap to clone; call [`Self::shutdown`] to stop and reap all managed
+/// subprocesses and their stderr forwarding tasks (`kill_on_drop(true)` acts as
+/// a synchronous fallback if the last clone is dropped directly).
 #[derive(Clone)]
 pub struct AcpHub {
     inner: Arc<HubInner>,
@@ -40,22 +42,93 @@ struct HubInner {
     default_cwd: PathBuf,
     configs: BTreeMap<String, AcpProviderConfig>,
     permission_handler: Option<Arc<dyn PermissionHandler>>,
+    closed: AtomicBool,
     shared: DashMap<String, Arc<AsyncMutex<ProcessSlot>>>,
     per_session: DashMap<(String, String), Arc<AsyncMutex<ProcessSlot>>>,
+    pending_reaps: StdMutex<Vec<JoinHandle<()>>>,
     discovered: DashMap<String, DiscoveredConfig>,
 }
 
 #[derive(Default)]
 struct ProcessSlot {
     live: Option<LiveProcess>,
+    closed: bool,
     consecutive_failures: u32,
     next_retry_at: Option<Instant>,
 }
 
 struct LiveProcess {
     connection: AcpConnection,
-    _child: Child,
-    _stderr_task: JoinHandle<()>,
+    child: Child,
+    stderr_task: StderrTask,
+}
+
+struct StderrTask(Option<JoinHandle<()>>);
+
+impl StderrTask {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn abort_and_join(mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for StderrTask {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl LiveProcess {
+    async fn shutdown(self) {
+        let Self {
+            connection,
+            mut child,
+            stderr_task,
+        } = self;
+        drop(connection);
+        reap_child(&mut child).await;
+        stderr_task.abort_and_join().await;
+    }
+}
+
+async fn reap_child(child: &mut Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(_) => {
+            if let Err(error) = child.start_kill() {
+                tracing::debug!(error = %error, "failed to signal ACP child process");
+            }
+            if let Err(error) = child.wait().await {
+                tracing::debug!(error = %error, "failed to reap ACP child process");
+            }
+        }
+    }
+}
+
+async fn shutdown_slot(slot: Arc<AsyncMutex<ProcessSlot>>) {
+    let live = {
+        let mut guard = slot.lock().await;
+        guard.closed = true;
+        guard.live.take()
+    };
+    if let Some(live) = live {
+        live.shutdown().await;
+    }
+}
+
+fn hub_closed_error(provider: &str) -> AcpError {
+    AcpError::Process {
+        provider: provider.to_owned(),
+        message: "ACP hub is shut down".to_owned(),
+    }
 }
 
 impl AcpHub {
@@ -72,8 +145,10 @@ impl AcpHub {
                 default_cwd,
                 configs,
                 permission_handler,
+                closed: AtomicBool::new(false),
                 shared: DashMap::new(),
                 per_session: DashMap::new(),
+                pending_reaps: StdMutex::new(Vec::new()),
                 discovered: DashMap::new(),
             }),
         }
@@ -126,6 +201,10 @@ impl AcpHub {
         provider: &str,
         session_key: &str,
     ) -> Result<AcpConnection, AcpError> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(hub_closed_error(provider));
+        }
+
         let cfg = self
             .inner
             .configs
@@ -148,13 +227,46 @@ impl AcpHub {
                 .clone(),
         };
 
-        let mut guard = slot.lock().await;
-        if let Some(live) = &guard.live
-            && live.connection.is_alive()
-        {
-            return Ok(live.connection.clone());
+        if self.inner.closed.load(Ordering::Acquire) {
+            match cfg.process_mode {
+                AcpProcessMode::Shared => {
+                    let _ = self.inner.shared.remove(provider);
+                }
+                AcpProcessMode::PerSession => {
+                    let _ = self
+                        .inner
+                        .per_session
+                        .remove(&(provider.to_owned(), session_key.to_owned()));
+                }
+            }
+            shutdown_slot(slot).await;
+            return Err(hub_closed_error(provider));
         }
-        guard.live = None;
+
+        let mut guard = loop {
+            let mut guard = slot.lock().await;
+            if guard.closed || self.inner.closed.load(Ordering::Acquire) {
+                guard.closed = true;
+                let live = guard.live.take();
+                drop(guard);
+                if let Some(live) = live {
+                    live.shutdown().await;
+                }
+                return Err(hub_closed_error(provider));
+            }
+            if let Some(live) = &guard.live {
+                if live.connection.is_alive() {
+                    return Ok(live.connection.clone());
+                }
+                let dead = guard.live.take();
+                drop(guard);
+                if let Some(dead) = dead {
+                    dead.shutdown().await;
+                }
+                continue;
+            }
+            break guard;
+        };
 
         if let Some(retry_at) = guard.next_retry_at {
             let now = Instant::now();
@@ -179,6 +291,12 @@ impl AcpHub {
         .await
         {
             Ok(live) => {
+                if guard.closed || self.inner.closed.load(Ordering::Acquire) {
+                    guard.closed = true;
+                    drop(guard);
+                    live.shutdown().await;
+                    return Err(hub_closed_error(provider));
+                }
                 let conn = live.connection.clone();
                 guard.live = Some(live);
                 guard.consecutive_failures = 0;
@@ -196,9 +314,31 @@ impl AcpHub {
 
     /// Release any `per_session` process associated with `(provider, session_key)`.
     pub fn release_session_process(&self, provider: &str, session_key: &str) {
-        self.inner
+        if let Some((_, slot)) = self
+            .inner
             .per_session
-            .remove(&(provider.to_owned(), session_key.to_owned()));
+            .remove(&(provider.to_owned(), session_key.to_owned()))
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let task = handle.spawn(shutdown_slot(slot));
+            let mut pending = self
+                .inner
+                .pending_reaps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.retain(|existing| !existing.is_finished());
+            pending.push(task);
+        }
+    }
+
+    async fn shutdown_session_process(&self, provider: &str, session_key: &str) {
+        if let Some((_, slot)) = self
+            .inner
+            .per_session
+            .remove(&(provider.to_owned(), session_key.to_owned()))
+        {
+            shutdown_slot(slot).await;
+        }
     }
 
     /// Probe an ACP provider's models by running `session/new` (reading
@@ -237,7 +377,7 @@ impl AcpHub {
             );
         }
         if cfg.process_mode == AcpProcessMode::PerSession {
-            self.release_session_process(provider, "__probe__");
+            self.shutdown_session_process(provider, "__probe__").await;
         }
 
         let models = discovered.models.clone();
@@ -245,31 +385,52 @@ impl AcpHub {
         Ok(models)
     }
 
-    /// Gracefully shut down all running ACP subprocesses.
+    /// Gracefully shut down all running ACP subprocesses, reaping every child
+    /// process and stopping its stderr forwarding task.
     pub async fn shutdown(&self) {
-        let shared_slots: Vec<_> = self
+        self.inner.closed.store(true, Ordering::Release);
+
+        let shared_keys: Vec<String> = self
             .inner
             .shared
             .iter()
-            .map(|entry| Arc::clone(entry.value()))
+            .map(|entry| entry.key().clone())
             .collect();
-        for slot in shared_slots {
-            let mut guard = slot.lock().await;
-            guard.live = None;
+        let mut slots = Vec::with_capacity(shared_keys.len());
+        for key in shared_keys {
+            if let Some((_, slot)) = self.inner.shared.remove(&key) {
+                slots.push(slot);
+            }
         }
-        self.inner.shared.clear();
 
-        let session_slots: Vec<_> = self
+        let session_keys: Vec<(String, String)> = self
             .inner
             .per_session
             .iter()
-            .map(|entry| Arc::clone(entry.value()))
+            .map(|entry| entry.key().clone())
             .collect();
-        for slot in session_slots {
-            let mut guard = slot.lock().await;
-            guard.live = None;
+        slots.reserve(session_keys.len());
+        for key in session_keys {
+            if let Some((_, slot)) = self.inner.per_session.remove(&key) {
+                slots.push(slot);
+            }
         }
-        self.inner.per_session.clear();
+
+        for slot in slots {
+            shutdown_slot(slot).await;
+        }
+
+        let pending = {
+            let mut guard = self
+                .inner
+                .pending_reaps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for task in pending {
+            let _ = task.await;
+        }
     }
 }
 
@@ -333,17 +494,17 @@ async fn spawn_and_handshake(
     })?;
 
     let log_provider = provider.to_owned();
-    let stderr_task = tokio::spawn(async move {
+    let stderr_task = StderrTask::new(tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if !line.trim().is_empty() {
                 tracing::debug!(provider = %log_provider, line = %line, "acp stderr");
             }
         }
-    });
+    }));
 
     let startup_timeout = Duration::from_millis(cfg.timeout.startup);
-    let connection = AcpConnection::connect(
+    let connection = match AcpConnection::connect(
         provider.to_owned(),
         stdin,
         stdout,
@@ -351,7 +512,15 @@ async fn spawn_and_handshake(
         permission_handler,
         startup_timeout,
     )
-    .await?;
+    .await
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            reap_child(&mut child).await;
+            stderr_task.abort_and_join().await;
+            return Err(error);
+        }
+    };
 
     tracing::info!(
         provider,
@@ -361,8 +530,8 @@ async fn spawn_and_handshake(
 
     Ok(LiveProcess {
         connection,
-        _child: child,
-        _stderr_task: stderr_task,
+        child,
+        stderr_task,
     })
 }
 

@@ -11,12 +11,14 @@ use salvo::prelude::*;
 use salvo::websocket::{Message, WebSocket, WebSocketUpgrade};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
 use tokio::sync::broadcast;
 
-use ox_schema::event::SessionEventData;
 use ox_schema::id;
-use ox_schema::inbox::{Delivery, Item, UserPayload};
-use ox_schema::support::{ModelRef, Prompt};
+use ox_schema::inbox::{Delivery, UserPayload};
+use ox_schema::support::Prompt;
+use ox_server::api::session::{AdmitError, admit_user_prompt};
+use ox_tools::session_ops::switch_model;
 
 use crate::AlmaState;
 use crate::routes::state;
@@ -153,12 +155,22 @@ async fn dispatch_user_turn(alma: &AlmaState, payload: GeneratePayload) {
     if payload.thread_id.is_empty() {
         return;
     }
+    if alma.app.is_closing() {
+        alma.hub.broadcast_thread_event(
+            "generation_error",
+            json!({
+                "threadId": payload.thread_id,
+                "message": "server is shutting down",
+            }),
+        );
+        return;
+    }
     let text = extract_user_text(payload.user_message.as_ref());
     if text.trim().is_empty() {
         return;
     }
-    let session = match store::load_session(&alma.app.db, &payload.thread_id).await {
-        Ok(Some(row)) => row,
+    match store::load_session(&alma.app.db, &payload.thread_id).await {
+        Ok(Some(_)) => {}
         Ok(None) => {
             alma.hub.broadcast_thread_event(
                 "generation_error",
@@ -179,51 +191,40 @@ async fn dispatch_user_turn(alma: &AlmaState, payload: GeneratePayload) {
             );
             return;
         }
-    };
+    }
 
-    let message_id = id::id("msg");
-    if let Some(oid) = payload
+    let optimistic_id = payload
         .user_message_metadata
         .as_ref()
         .and_then(|m| m.get("optimisticId"))
         .and_then(Value::as_str)
-        && !oid.is_empty()
-        && !alma.hub.register_optimistic(oid, &message_id)
-    {
-        // Duplicate resend of an already-accepted optimistic turn.
-        return;
-    }
+        .filter(|oid| !oid.is_empty());
+
+    let message_id = match optimistic_id {
+        Some(oid) => {
+            let deterministic_id = deterministic_optimistic_message_id(&payload.thread_id, oid);
+            if !alma.hub.register_optimistic(oid, &deterministic_id) {
+                // Duplicate resend of an already-accepted optimistic turn.
+                return;
+            }
+            deterministic_id
+        }
+        None => id::id("msg"),
+    };
 
     // Switch session model when the composer specifies one that differs.
     if let Some(raw_model) = payload.model.as_deref() {
         let catalog = alma.app.services().model_catalog.entries().await;
-        if let Some(mut next_model) =
+        if let Some(next_model) =
             parse_model_key(raw_model, &catalog, payload.reasoning_effort.as_deref())
+            && let Err(error) =
+                switch_model(&alma.app.db, &alma.app.bus, &payload.thread_id, next_model).await
         {
-            if next_model.variant.is_none() {
-                next_model.variant = Some("default".to_owned());
-            }
-            let current = session
-                .model
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<ModelRef>(raw).ok());
-            let unchanged = current.as_ref().is_some_and(|c| {
-                c.provider_id == next_model.provider_id
-                    && c.id == next_model.id
-                    && c.variant.as_deref().unwrap_or("default")
-                        == next_model.variant.as_deref().unwrap_or("default")
-            });
-            if !unchanged {
-                let _ = alma
-                    .app
-                    .bus
-                    .publish(SessionEventData::SessionModelSelected {
-                        session_id: payload.thread_id.clone(),
-                        model: next_model,
-                        previous: current,
-                    })
-                    .await;
-            }
+            tracing::warn!(
+                thread_id = %payload.thread_id,
+                %error,
+                "failed to switch model before user turn"
+            );
         }
     }
 
@@ -236,27 +237,30 @@ async fn dispatch_user_turn(alma: &AlmaState, payload: GeneratePayload) {
         },
         metadata: None,
     };
-    if let Err(error) = alma
-        .app
-        .bus
-        .publish(SessionEventData::InboxEnqueued {
-            session_id: payload.thread_id.clone(),
-            inbox_id: message_id.clone(),
-            item: Item::User {
-                payload: user_payload,
-                delivery: Delivery::Steer,
-            },
-        })
-        .await
+    match admit_user_prompt(
+        &alma.app,
+        &payload.thread_id,
+        &message_id,
+        Delivery::Steer,
+        user_payload,
+    )
+    .await
     {
-        alma.hub.broadcast_thread_event(
-            "generation_error",
-            json!({
-                "threadId": payload.thread_id,
-                "message": error.to_string(),
-            }),
-        );
-        return;
+        Ok(_) => {}
+        Err(AdmitError::Conflict) => {
+            // Already delivered or conflicting duplicate admission; short-circuit cleanly.
+            return;
+        }
+        Err(AdmitError::Other(error)) => {
+            alma.hub.broadcast_thread_event(
+                "generation_error",
+                json!({
+                    "threadId": payload.thread_id,
+                    "message": error.to_string(),
+                }),
+            );
+            return;
+        }
     }
 
     if let Err(error) = alma
@@ -273,6 +277,22 @@ async fn dispatch_user_turn(alma: &AlmaState, payload: GeneratePayload) {
             }),
         );
     }
+}
+
+fn deterministic_optimistic_message_id(thread_id: &str, optimistic_id: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(b"ox-alma:opt:");
+    hasher.update(thread_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(optimistic_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(28);
+    out.push_str("msg_opt_");
+    for byte in &digest[..10] {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn extract_user_text(msg: Option<&UserMessageInput>) -> String {

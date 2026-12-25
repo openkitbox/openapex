@@ -212,12 +212,7 @@ async fn insert_rows(tx: &WriteTx<'_>, session_id: &str, rows: &[ImportedRow]) -
 }
 
 async fn cleanup_import(app: &crate::api::AppState, session_id: &str) -> Result<()> {
-    app.bus
-        .publish(SessionEventData::SessionDeleted {
-            session_id: session_id.to_owned(),
-        })
-        .await?;
-    app.bus.remove(session_id).await
+    super::lifecycle::delete_session_tree(app, session_id).await
 }
 
 /// `POST /api/experimental/session/import` — recreate an exported transcript at

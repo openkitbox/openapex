@@ -1,9 +1,9 @@
 //! Duration-string parsing and timeout validation.
 //!
-//! This module is the single authority for `Automation.DurationString`
-//! timeouts: creation planning, update planning and both code/shell executors
-//! parse through it. It accepts upstream's `"10 minutes"` form and ox's
-//! existing compact forms such as `"10m"` or `"500ms"`, with a positive
+//! This module is the single authority for automation duration strings:
+//! `every` intervals, HTTP durations, timeout planning and both code/shell
+//! executors parse through it. It accepts upstream's `"10 minutes"` form and
+//! ox's existing compact forms such as `"10m"` or `"500ms"`, with a positive
 //! decimal number and a millisecond/second/minute/hour/day/week unit.
 
 use std::time::Duration;
@@ -15,7 +15,7 @@ use crate::types::{Action, TimeoutChange};
 /// Parse a positive duration string into milliseconds. The error message is
 /// the wire-visible timeout validation message.
 pub fn parse_timeout_ms(timeout: &str) -> Result<i64> {
-    let Some(milliseconds) = duration_millis(timeout) else {
+    let Some(milliseconds) = parse_duration_ms(timeout) else {
         bail!(
             "Invalid timeout: {timeout}. Use a positive duration like \"10 minutes\", or omit for no limit."
         );
@@ -62,7 +62,12 @@ pub fn resolve_timeout(
     Ok(Some(timeout.trim().to_owned()))
 }
 
-fn duration_millis(input: &str) -> Option<i64> {
+/// Parse a positive decimal duration with an explicit unit into milliseconds.
+///
+/// Bare numbers without a unit return `None`; callers that accept legacy bare
+/// milliseconds handle that fallback explicitly.
+#[must_use]
+pub fn parse_duration_ms(input: &str) -> Option<i64> {
     let text = input.trim();
     if text.is_empty() {
         return None;

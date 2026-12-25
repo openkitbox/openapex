@@ -1,3 +1,5 @@
+use std::convert::Infallible;
+
 use salvo::http::StatusCode;
 use salvo::prelude::*;
 use serde::Deserialize;
@@ -5,10 +7,11 @@ use serde_json::json;
 
 use ox_schema::event::SessionEventData;
 use ox_schema::id;
+use ox_schema::inbox::{Delivery, Item, SyntheticPayload};
 use ox_schema::permission::Reply;
 use ox_schema::support::LocationRef;
 
-use super::inbox::load_inbox_row;
+use super::inbox::{AdmitError, AdmitKind, ReconcileError, info_id, reconcile_or_admit};
 use super::response::{
     conflict_error, invalid_request, no_content, parse_body, session_not_found, unknown_error,
 };
@@ -378,27 +381,19 @@ pub(crate) async fn move_session(req: &mut Request, depot: &mut Depot, res: &mut
         invalid_request(res, "Missing directory");
         return;
     }
-    let home = ox_schema::paths::user_home();
-    let expanded = match raw {
-        "~" => home,
-        _ => match raw.strip_prefix("~/") {
-            Some(rest) => home.join(rest),
-            None => std::path::PathBuf::from(raw),
-        },
-    };
-    let destination = if expanded.is_absolute() {
-        expanded
-    } else {
-        std::path::PathBuf::from(&session.directory).join(expanded)
-    };
-    let Ok(canonical) = destination.canonicalize() else {
+    let destination =
+        ox_core::home_paths::resolve_workspace_path(std::path::Path::new(&session.directory), raw);
+    let Ok(canonical) = tokio::fs::canonicalize(&destination).await else {
         invalid_request(
             res,
             &format!("Destination does not exist: {}", destination.display()),
         );
         return;
     };
-    if !canonical.is_dir() {
+    let is_dir = tokio::fs::metadata(&canonical)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir());
+    if !is_dir {
         invalid_request(
             res,
             &format!("Destination is not a directory: {}", canonical.display()),
@@ -577,73 +572,47 @@ pub(crate) async fn synthetic(req: &mut Request, depot: &mut Depot, res: &mut Re
         }
     }
 
-    let message_id = body.id.clone().unwrap_or_else(|| id::id("msg"));
-    let delivery = body.delivery.unwrap_or(ox_schema::inbox::Delivery::Steer);
-    let payload = ox_schema::inbox::SyntheticPayload {
+    let message_id = body.id.unwrap_or_else(|| id::id("msg"));
+    let delivery = body.delivery.unwrap_or(Delivery::Steer);
+    let resume = body.resume;
+    let payload = SyntheticPayload {
         text: body.text,
         description: body.description,
         metadata: body.metadata,
     };
-    match load_inbox_row(&app.db, &session_id, &message_id).await {
-        Ok(Some(existing)) => {
-            if existing.delivery != delivery {
-                conflict_error(
-                    res,
-                    &format!(
-                        "Synthetic input ID conflicts with an existing durable record: {message_id}"
-                    ),
-                    &message_id,
-                );
-                return;
-            }
-            let info = existing.info;
-            if body.resume != Some(false)
-                && let Err(error) = app.runner.dispatch(&session_id, &message_id).await
-            {
-                unknown_error(res, &error);
-                return;
-            }
-            res.render(Json(json!({ "data": info })));
+    let info = match reconcile_or_admit(
+        &app.db,
+        &app.bus,
+        &session_id,
+        &message_id,
+        AdmitKind::Synthetic,
+        delivery,
+        || async move { Ok::<_, Infallible>(Item::Synthetic { payload, delivery }) },
+    )
+    .await
+    {
+        Ok(outcome) => outcome.into_info(),
+        Err(ReconcileError::Admit(AdmitError::Conflict)) => {
+            conflict_error(
+                res,
+                &format!(
+                    "Synthetic input ID conflicts with an existing durable record: {message_id}"
+                ),
+                &message_id,
+            );
             return;
         }
-        Ok(None) => {}
-        Err(error) => {
+        Err(ReconcileError::Admit(AdmitError::Other(error))) => {
             unknown_error(res, &error);
             return;
         }
-    }
-
-    let item = ox_schema::inbox::Item::Synthetic {
-        payload: payload.clone(),
-        delivery,
+        Err(ReconcileError::Prepare(never)) => match never {},
     };
-    if let Err(error) = app
-        .bus
-        .publish(SessionEventData::InboxEnqueued {
-            session_id: session_id.clone(),
-            inbox_id: message_id.clone(),
-            item,
-        })
-        .await
+    if resume != Some(false)
+        && let Err(error) = app.runner.dispatch(&session_id, info_id(&info)).await
     {
         unknown_error(res, &error);
         return;
     }
-    if body.resume != Some(false)
-        && let Err(error) = app.runner.dispatch(&session_id, &message_id).await
-    {
-        unknown_error(res, &error);
-        return;
-    }
-    res.render(Json(json!({
-        "data": ox_schema::inbox::Info::Synthetic {
-            id: message_id,
-            session_id,
-            time: ox_schema::inbox::EnqueuedTime {
-                created: id::now_millis(),
-            },
-            payload,
-            delivery,
-        },
-    })));
+    res.render(Json(json!({ "data": info })));
 }

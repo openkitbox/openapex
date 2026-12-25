@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use ox_db::turso::Value as SqlValue;
 use salvo::prelude::*;
 use serde_json::{Value, json};
@@ -275,6 +275,37 @@ pub(crate) async fn load_message_row(
     }))
 }
 
+/// Load one message row for `session_id` and apply both the transcript drop
+/// overlay and live tool metadata overlay.
+pub async fn load_message_with_overlays(
+    db: &Db,
+    live_tool_metadata: &LiveToolMetadata,
+    session_id: &str,
+    message_id: &str,
+) -> Result<Option<Message>> {
+    let Some(MessageRow { kind, data }) = load_message_row(db, session_id, message_id).await?
+    else {
+        return Ok(None);
+    };
+    let mut value: Value = serde_json::from_str(&data).context("decode session_message.data")?;
+    // The overlay addresses a row by its id and type (see `query_messages`).
+    Message::merge_row_columns(message_id, &kind, &mut value);
+    let mut values = [value];
+    if let Err(error) =
+        ox_engine::mctx::tagger::apply_transcript_overlay(db, session_id, &mut values).await
+    {
+        tracing::warn!(
+            session = %session_id,
+            error = %error,
+            "drop overlay failed; serving the raw message"
+        );
+    }
+    let [value] = values;
+    let mut message = Message::from_merged_row(value).context("decode session message row")?;
+    live_tool_metadata.overlay(std::slice::from_mut(&mut message));
+    Ok(Some(message))
+}
+
 // ---------------------------------------------------------------------------
 // session.message.get — GET /api/session/{sessionID}/message/{messageID}
 // ---------------------------------------------------------------------------
@@ -305,43 +336,17 @@ pub(crate) async fn message_get(req: &mut Request, depot: &mut Depot, res: &mut 
         }
     }
 
-    let row = match load_message_row(&app.db, &session_id, &message_id).await {
-        Ok(row) => row,
-        Err(error) => {
-            unknown_error(res, &anyhow!("message lookup failed: {error}"));
-            return;
-        }
-    };
-
-    let Some(MessageRow { kind, data }) = row else {
-        message_not_found(res, &session_id, &message_id);
-        return;
-    };
-    let mut value: Value = match serde_json::from_str(&data) {
-        Ok(value) => value,
-        Err(error) => {
-            unknown_error(res, &anyhow::Error::from(error));
-            return;
-        }
-    };
-    // The overlay addresses a row by its id and type (see `query_messages`).
-    Message::merge_row_columns(&message_id, &kind, &mut value);
-    let mut values = [value];
-    if let Err(error) =
-        ox_engine::mctx::tagger::apply_transcript_overlay(&app.db, &session_id, &mut values).await
+    let services = app.services();
+    match load_message_with_overlays(
+        &app.db,
+        &services.tools.live_tool_metadata,
+        &session_id,
+        &message_id,
+    )
+    .await
     {
-        tracing::warn!(session = %session_id, error = %error, "drop overlay failed; serving the raw message");
-    }
-    let [value] = values;
-    match Message::from_merged_row(value) {
-        Ok(mut message) => {
-            let services = app.services();
-            services
-                .tools
-                .live_tool_metadata
-                .overlay(std::slice::from_mut(&mut message));
-            res.render(Json(json!({ "data": message })))
-        }
-        Err(error) => unknown_error(res, &anyhow::Error::from(error)),
+        Ok(Some(message)) => res.render(Json(json!({ "data": message }))),
+        Ok(None) => message_not_found(res, &session_id, &message_id),
+        Err(error) => unknown_error(res, &error),
     }
 }

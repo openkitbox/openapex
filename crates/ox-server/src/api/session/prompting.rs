@@ -1,20 +1,25 @@
 use anyhow::Result;
 use salvo::prelude::*;
 use serde::Deserialize;
-use serde_json::json;
 use std::path::Path;
 
-use ox_schema::event::SessionEventData;
 use ox_schema::id;
+use ox_schema::inbox::{Delivery, Item, UserPayload};
 use ox_schema::support::SkillAttachment;
 
-use super::inbox::load_inbox_row;
+use super::inbox::{AdmitError, AdmitKind, ReconcileError, info_id, reconcile_or_admit};
 use super::response::{
     conflict_error, invalid_request, invalid_request_field, parse_body, session_not_found,
     skill_not_found, unknown_error,
 };
 use super::session_row::load_session;
 use crate::api::{attachment, state};
+
+enum PromptPrepareError {
+    SkillNotFound(String),
+    InvalidFiles(String),
+    Other(anyhow::Error),
+}
 
 // ---------------------------------------------------------------------------
 // session.prompt — POST /api/session/{sessionID}/prompt
@@ -124,121 +129,101 @@ pub(crate) async fn prompt(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
     };
-    let message_id = body.id.clone().unwrap_or_else(|| id::id("msg"));
-    let delivery = body.delivery.unwrap_or(ox_schema::inbox::Delivery::Steer);
-    // Upstream `admission.reconcile`: re-prompting with the same id and
-    // delivery is idempotent; a delivery mismatch is a prompt conflict.
-    let payload = match load_inbox_row(&app.db, &session_id, &message_id).await {
-        Ok(Some(existing)) => {
-            if existing.delivery != delivery {
-                conflict_error(
-                    res,
-                    &format!(
-                        "Prompt message ID conflicts with an existing durable record: {message_id}"
-                    ),
-                    &message_id,
-                );
-                return;
-            }
-            let info = existing.info;
-            if body.resume != Some(false)
-                && let Err(error) = app.runner.dispatch(&session_id, &message_id).await
-            {
-                unknown_error(res, &error);
-                return;
-            }
-            res.render(Json(json!({ "data": info })));
-            return;
-        }
-        // First admission only: skills resolve against the session's directory
-        // (upstream `SessionPrompt.prepare`, which runs after the inbox
-        // reconcile). A replay returns the payload stored back then — body
-        // included, even if the skill was renamed or deleted since — so every
-        // stored payload carries the resolved body while a replay scans
-        // nothing. Discovery happens once here and answers every requested id,
-        // and a prompt that requests no skill scans nothing at all.
-        Ok(None) => {
-            let discovered = if body
-                .skills
+    let message_id = body.id.unwrap_or_else(|| id::id("msg"));
+    let delivery = body.delivery.unwrap_or(Delivery::Steer);
+    let resume = body.resume;
+    let requested_skills = body.skills;
+    let requested_files = body.files;
+    let requested_agents = body.agents;
+    let requested_metadata = body.metadata;
+    let session_directory = session.directory;
+    let runtime = std::sync::Arc::clone(&app.runtime);
+
+    // First admission only: skills resolve against the session's directory
+    // (upstream `SessionPrompt.prepare`, which runs after the inbox reconcile).
+    // A replay returns the stored payload without scanning skills or reading
+    // attachments.
+    let info = match reconcile_or_admit(
+        &app.db,
+        &app.bus,
+        &session_id,
+        &message_id,
+        AdmitKind::User,
+        delivery,
+        || async move {
+            let discovered = if requested_skills
                 .as_ref()
                 .is_some_and(|skills| !skills.is_empty())
             {
-                ox_tools::skills::discover(Path::new(&session.directory))
+                ox_tools::skills::discover(Path::new(&session_directory))
             } else {
                 Vec::new()
             };
-            let skills = match resolve_skills(&discovered, body.skills) {
-                Ok(skills) => skills,
-                Err(skill) => {
-                    skill_not_found(res, &skill);
-                    return;
-                }
-            };
+            let skills = resolve_skills(&discovered, requested_skills)
+                .map_err(PromptPrepareError::SkillNotFound)?;
             // Upstream materializes `uri` inputs into stored attachments at
             // admission; file reads are blocking, so they run off the reactor.
-            let files = match body.files {
+            let files = match requested_files {
                 Some(inputs) if !inputs.is_empty() => {
-                    match app
-                        .runtime
+                    match runtime
                         .own_blocking(move || attachment::materialize(inputs))
                         .await
                     {
                         Ok(Ok(files)) => Some(files),
                         Ok(Err(error)) => {
                             tracing::debug!(label = %error.label, "prompt attachment rejected");
-                            invalid_request_field(res, &error.message, "files");
-                            return;
+                            return Err(PromptPrepareError::InvalidFiles(error.message));
                         }
-                        Err(error) => {
-                            unknown_error(res, &error);
-                            return;
-                        }
+                        Err(error) => return Err(PromptPrepareError::Other(error)),
                     }
                 }
                 _ => None,
             };
-            ox_schema::inbox::UserPayload {
+            let payload = UserPayload {
                 prompt: ox_schema::support::Prompt {
                     text,
                     files,
-                    agents: body.agents,
+                    agents: requested_agents,
                     skills,
                 },
-                metadata: body.metadata,
-            }
+                metadata: requested_metadata,
+            };
+            Ok(Item::User { payload, delivery })
+        },
+    )
+    .await
+    {
+        Ok(outcome) => outcome.into_info(),
+        Err(ReconcileError::Admit(AdmitError::Conflict)) => {
+            conflict_error(
+                res,
+                &format!(
+                    "Prompt message ID conflicts with an existing durable record: {message_id}"
+                ),
+                &message_id,
+            );
+            return;
         }
-        Err(error) => {
+        Err(ReconcileError::Prepare(PromptPrepareError::SkillNotFound(skill))) => {
+            skill_not_found(res, &skill);
+            return;
+        }
+        Err(ReconcileError::Prepare(PromptPrepareError::InvalidFiles(message))) => {
+            invalid_request_field(res, &message, "files");
+            return;
+        }
+        Err(
+            ReconcileError::Prepare(PromptPrepareError::Other(error))
+            | ReconcileError::Admit(AdmitError::Other(error)),
+        ) => {
             unknown_error(res, &error);
             return;
         }
     };
 
-    // `payload` is cloned once, for the response; the original moves into the
-    // event. Attachment data is `Arc<str>`, so the clone shares the big field.
-    let info = ox_schema::inbox::Info::User {
-        id: message_id.clone(),
-        session_id: session_id.clone(),
-        time: ox_schema::inbox::EnqueuedTime {
-            created: id::now_millis(),
-        },
-        payload: payload.clone(),
-        delivery,
-    };
-    if let Err(error) = app
-        .bus
-        .publish(SessionEventData::InboxEnqueued {
-            session_id: session_id.clone(),
-            inbox_id: message_id.clone(),
-            item: ox_schema::inbox::Item::User { payload, delivery },
-        })
-        .await
-    {
-        unknown_error(res, &error);
-        return;
-    }
     // Upstream wakes the session unless `resume` is explicitly false.
-    if body.resume != Some(false)
-        && let Err(error) = app.runner.dispatch(&session_id, &message_id).await
+    if resume != Some(false)
+        && let Err(error) = app.runner.dispatch(&session_id, info_id(&info)).await
     {
         unknown_error(res, &error);
         return;

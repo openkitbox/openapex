@@ -14,47 +14,6 @@ pub(crate) const PROTOCOL: &str = "ox-local-rpc";
 pub(crate) const VERSION: i64 = 1;
 pub(crate) const CANCEL_METHOD: &str = "request.cancel";
 
-/// Client-callable methods; server-only notifications are not included.
-pub(crate) const METHODS: &[&str] = &[
-    "hello",
-    "development.text",
-    "catalog.list",
-    "session.create",
-    "session.list",
-    "session.get",
-    "session.delete",
-    "session.update",
-    "session.fork",
-    "session.compact",
-    "provider.list",
-    "session.stats",
-    "session.message.list",
-    "session.revert.stage",
-    "session.revert.commit",
-    "session.revert.clear",
-    "session.shell",
-    "skill.list",
-    "mcp.list",
-    "mcp.connect",
-    "mcp.disconnect",
-    "session.agent",
-    "session.model",
-    "session.generate",
-    "session.submit",
-    "session.inbox.list",
-    "session.inbox.cancel",
-    "session.interrupt",
-    CANCEL_METHOD,
-    "event.subscribe",
-    "event.unsubscribe",
-    "permission.list",
-    "permission.saved.list",
-    "permission.saved.clear",
-    "permission.reply",
-    "form.list",
-    "form.reply",
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ErrorCode {
     ParseError,
@@ -230,7 +189,7 @@ pub(crate) fn classify(value: &Value) -> Result<Incoming<'_>, RpcError> {
     if !id.is_string() && !id.is_number() {
         return Err(RpcError::new(ErrorCode::InvalidRequest));
     }
-    if !METHODS.contains(&method) {
+    if !crate::rpc::methods::is_exposed(method) {
         return Err(RpcError::new(ErrorCode::MethodNotFound));
     }
     Ok(Incoming::Request { id, method, params })

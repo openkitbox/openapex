@@ -1,8 +1,14 @@
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use ox_llm::config::{AcpInstructionMode, AcpPermissionMode, AcpProcessMode, LlmConfig, Protocol};
-use ox_llm::model_catalog::{ModelCatalog, ModelDiscovery, ModelDiscoveryFuture, ModelEntry};
+use ox_llm::model_catalog::{
+    ModelCatalog, ModelDiscovery, ModelDiscoveryFuture, ModelEntry, ReasoningLevel,
+};
+use tokio::sync::Notify;
 
 struct FakeDiscovery {
     result: Result<Vec<ModelEntry>, String>,
@@ -13,6 +19,74 @@ impl ModelDiscovery for FakeDiscovery {
         let res = self.result.clone();
         Box::pin(async move { res.map_err(|msg| anyhow::anyhow!("{msg}")) })
     }
+}
+
+struct BlockingDiscovery {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    result: Result<Vec<ModelEntry>, String>,
+}
+
+impl ModelDiscovery for BlockingDiscovery {
+    fn discover<'a>(&'a self, _provider: &'a str) -> ModelDiscoveryFuture<'a> {
+        let started = Arc::clone(&self.started);
+        let release = Arc::clone(&self.release);
+        let res = self.result.clone();
+        Box::pin(async move {
+            started.notify_one();
+            release.notified().await;
+            res.map_err(|msg| anyhow::anyhow!("{msg}"))
+        })
+    }
+}
+
+fn acp_entry(provider: &str, id: &str, name: Option<&str>) -> ModelEntry {
+    ModelEntry {
+        provider: provider.to_owned(),
+        id: id.to_owned(),
+        name: name.map(str::to_owned),
+        model_type: Some("chat".to_owned()),
+        context: None,
+        input: None,
+        output: None,
+        input_modalities: vec!["text".to_owned(), "image".to_owned()],
+        output_modalities: vec!["text".to_owned()],
+        temperature: Some(false),
+        reasoning: false,
+        supported_reasoning_levels: Vec::new(),
+    }
+}
+
+fn serve_http_responses(
+    responses: Vec<(u16, String)>,
+) -> Result<(SocketAddr, std::thread::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let handle = std::thread::spawn(move || {
+        for (status, body) in responses {
+            let (mut socket, _) = listener.accept().expect("accept model list request");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).expect("read request");
+                assert!(n > 0);
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            write!(
+                socket,
+                "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("write model list response");
+        }
+    });
+    Ok((addr, handle))
 }
 
 #[test]
@@ -117,5 +191,321 @@ command = ["agy", "acp", "--stdio"]
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].provider, "agy");
     assert_eq!(entries[0].id, "default");
+    Ok(())
+}
+
+#[test]
+fn route_validation_rejects_mixed_or_multi_acp_candidates() -> Result<()> {
+    let base_providers = r#"
+[providers.http_a]
+base_url = "https://http-a.invalid"
+
+[providers.http_b]
+base_url = "https://http-b.invalid"
+
+[providers.acp_a]
+protocol = "acp"
+command = ["acp-a", "--stdio"]
+
+[providers.acp_b]
+protocol = "acp"
+command = ["acp-b", "--stdio"]
+"#;
+
+    let valid = format!(
+        r#"{base_providers}
+[models.only_acp]
+candidates = [{{ provider = "acp_a", model = "default" }}]
+
+[models.multi_http]
+candidates = [
+  {{ provider = "http_a", model = "m1" }},
+  {{ provider = "http_b", model = "m2" }},
+]
+"#
+    );
+    let cfg: LlmConfig = toml::from_str(&valid)?;
+    cfg.validate()?;
+
+    let http_then_acp = format!(
+        r#"{base_providers}
+[models.mixed_a]
+candidates = [
+  {{ provider = "http_a", model = "m1" }},
+  {{ provider = "acp_a", model = "default" }},
+]
+"#
+    );
+    let cfg: LlmConfig = toml::from_str(&http_then_acp)?;
+    let err = cfg
+        .validate()
+        .expect_err("[HTTP, ACP] route must be rejected");
+    assert!(err.to_string().contains("cannot mix"));
+
+    let acp_then_http = format!(
+        r#"{base_providers}
+[models.mixed_b]
+candidates = [
+  {{ provider = "acp_a", model = "default" }},
+  {{ provider = "http_a", model = "m1" }},
+]
+"#
+    );
+    let cfg: LlmConfig = toml::from_str(&acp_then_http)?;
+    let err = cfg
+        .validate()
+        .expect_err("[ACP, HTTP] route must be rejected");
+    assert!(err.to_string().contains("cannot mix"));
+
+    let multi_acp = format!(
+        r#"{base_providers}
+[models.two_acp]
+candidates = [
+  {{ provider = "acp_a", model = "default" }},
+  {{ provider = "acp_b", model = "default" }},
+]
+"#
+    );
+    let cfg: LlmConfig = toml::from_str(&multi_acp)?;
+    let err = cfg
+        .validate()
+        .expect_err("[ACP, ACP] route must be rejected");
+    assert!(err.to_string().contains("multiple ACP candidates"));
+    Ok(())
+}
+
+#[test]
+fn update_provider_entries_preserves_static_models_and_keeps_http_stale() -> Result<()> {
+    let raw = r#"
+[providers.http]
+base_url = "http://127.0.0.1:9"
+
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+
+[[providers.agy.models]]
+id = "gemini-2.5-pro"
+name = "Gemini Pro (Pinned)"
+reasoning = ["low", "high"]
+
+[[providers.agy.models]]
+id = "static-extra"
+name = "Static Extra"
+reasoning = ["max"]
+"#;
+    let config: LlmConfig = toml::from_str(raw)?;
+    config.validate()?;
+
+    let catalog = ModelCatalog::new(&config);
+    catalog.update_provider_entries(
+        "agy",
+        vec![acp_entry("agy", "gemini-2.5-pro", Some("Raw Upstream"))],
+    );
+
+    let entries = catalog.cached();
+    assert_eq!(entries.len(), 2);
+
+    let pro = entries
+        .iter()
+        .find(|entry| entry.id == "gemini-2.5-pro")
+        .expect("discovered model present");
+    assert_eq!(pro.name.as_deref(), Some("Gemini Pro (Pinned)"));
+    assert!(pro.reasoning);
+    assert_eq!(
+        pro.supported_reasoning_levels,
+        vec![
+            ReasoningLevel {
+                effort: "low".to_owned(),
+            },
+            ReasoningLevel {
+                effort: "high".to_owned(),
+            },
+        ]
+    );
+
+    let extra = entries
+        .iter()
+        .find(|entry| entry.id == "static-extra")
+        .expect("static-only model preserved");
+    assert_eq!(extra.name.as_deref(), Some("Static Extra"));
+    assert!(extra.reasoning);
+    assert_eq!(
+        extra.supported_reasoning_levels,
+        vec![ReasoningLevel {
+            effort: "max".to_owned(),
+        }]
+    );
+
+    // Live ACP updates must never set `fetched_at` or clear HTTP staleness.
+    let limits = catalog.runtime_limits_for(Some("http"), "gpt-4")?;
+    assert!(limits.stale);
+    assert!(catalog.background_refresh().is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_failure_and_disabled_probe_preserve_live_acp_entries() -> Result<()> {
+    let probe_enabled = r#"
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+probe_models = true
+"#;
+    let config: LlmConfig = toml::from_str(probe_enabled)?;
+    config.validate()?;
+    let catalog = ModelCatalog::new_with_discovery(
+        &config,
+        Some(Arc::new(FakeDiscovery {
+            result: Err("probe failed".to_owned()),
+        })),
+    );
+    catalog.update_provider_entries(
+        "agy",
+        vec![acp_entry("agy", "live-model", Some("Live Model"))],
+    );
+    catalog.refresh().await?;
+    let entries = catalog.cached();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, "live-model");
+
+    let probe_disabled = r#"
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+probe_models = false
+"#;
+    let config: LlmConfig = toml::from_str(probe_disabled)?;
+    config.validate()?;
+    let catalog = ModelCatalog::new_with_discovery(
+        &config,
+        Some(Arc::new(FakeDiscovery {
+            result: Ok(vec![acp_entry("agy", "should-not-run", None)]),
+        })),
+    );
+    catalog.update_provider_entries(
+        "agy",
+        vec![acp_entry("agy", "live-no-probe", Some("Live No Probe"))],
+    );
+    catalog.refresh().await?;
+    let entries = catalog.cached();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, "live-no-probe");
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_live_update_wins_over_in_flight_acp_probe() -> Result<()> {
+    let raw = r#"
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+"#;
+    let config: LlmConfig = toml::from_str(raw)?;
+    config.validate()?;
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let catalog = ModelCatalog::new_with_discovery(
+        &config,
+        Some(Arc::new(BlockingDiscovery {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            result: Ok(vec![acp_entry("agy", "stale-probe-model", Some("Stale"))]),
+        })),
+    );
+
+    let refresh_catalog = Arc::clone(&catalog);
+    let refresh_task = tokio::spawn(async move { refresh_catalog.refresh().await });
+
+    started.notified().await;
+    catalog.update_provider_entries(
+        "agy",
+        vec![acp_entry("agy", "fresh-live-model", Some("Fresh Live"))],
+    );
+    release.notify_one();
+
+    refresh_task.await??;
+    let entries = catalog.cached();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].provider, "agy");
+    assert_eq!(entries[0].id, "fresh-live-model");
+    assert_eq!(entries[0].name.as_deref(), Some("Fresh Live"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_http_failure_with_acp_preserves_cached_http_entries_and_limits() -> Result<()> {
+    let ok_body = r#"{"data":[{"id":"gpt-4","context_length":128000,"max_output_tokens":8192}]}"#;
+    let (addr, server) = serve_http_responses(vec![
+        (200, ok_body.to_owned()),
+        (500, "upstream failure".to_owned()),
+    ])?;
+
+    let raw = format!(
+        r#"
+[providers.http]
+base_url = "http://{addr}"
+
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+"#
+    );
+    let config: LlmConfig = toml::from_str(&raw)?;
+    config.validate()?;
+
+    let catalog = ModelCatalog::new_with_discovery(
+        &config,
+        Some(Arc::new(FakeDiscovery {
+            result: Ok(vec![acp_entry("agy", "gemini-2.5-pro", Some("Gemini Pro"))]),
+        })),
+    );
+
+    catalog.refresh().await?;
+    let initial_entries = catalog.cached();
+    assert!(
+        initial_entries
+            .iter()
+            .any(|e| e.provider == "http" && e.id == "gpt-4")
+    );
+    assert!(
+        initial_entries
+            .iter()
+            .any(|e| e.provider == "agy" && e.id == "gemini-2.5-pro")
+    );
+    let initial_limits = catalog.runtime_limits_for(Some("http"), "gpt-4")?;
+    assert_eq!(initial_limits.shared_context.tokens(), Some(128_000));
+    assert_eq!(initial_limits.output.tokens(), Some(8_192));
+
+    // Second refresh hits HTTP 500 on the only HTTP endpoint: must error and
+    // preserve cached HTTP entries and limits rather than wiping them.
+    let err = catalog
+        .refresh()
+        .await
+        .expect_err("all-HTTP failure must return an error even when ACP succeeds");
+    assert!(
+        err.to_string()
+            .contains("all 1 model-list endpoints failed")
+    );
+
+    let after_entries = catalog.cached();
+    assert!(
+        after_entries
+            .iter()
+            .any(|e| e.provider == "http" && e.id == "gpt-4"),
+        "cached HTTP model entry must be preserved"
+    );
+    assert!(
+        after_entries
+            .iter()
+            .any(|e| e.provider == "agy" && e.id == "gemini-2.5-pro"),
+        "ACP model entry remains present"
+    );
+    let after_limits = catalog.runtime_limits_for(Some("http"), "gpt-4")?;
+    assert_eq!(after_limits.shared_context.tokens(), Some(128_000));
+    assert_eq!(after_limits.output.tokens(), Some(8_192));
+
+    server.join().expect("mock HTTP server thread finished");
     Ok(())
 }

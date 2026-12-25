@@ -17,7 +17,7 @@ pub(crate) mod tool;
 pub(crate) mod transport;
 mod transports;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -194,8 +194,11 @@ impl Hub {
         }
     }
 
-    /// Connect every configured server concurrently and return the tools to
-    /// register. Failures become statuses; this function never returns Err.
+    /// Connect every configured server concurrently and return the tools each
+    /// server offered, sorted deterministically by server name. Name-collision
+    /// arbitration belongs to the registry owner (`ToolRegistry::register` and
+    /// [`Self::record_server_tools`]). Failures become statuses; this function
+    /// never returns Err.
     pub async fn connect_all(&self, config: &McpConfig, directory: &Path) -> Vec<ServerTools> {
         self.events_enabled
             .store(config.events.enabled, Ordering::Relaxed);
@@ -209,29 +212,14 @@ impl Hub {
         }
         outcomes.sort_by(|left, right| left.name.cmp(&right.name));
 
-        let mut tools: Vec<ServerTools> = Vec::new();
-        let mut seen = HashSet::new();
-        for outcome in outcomes {
-            let name = outcome.name.clone();
-            let mut owned: Vec<Arc<dyn Tool>> = Vec::new();
-            for tool in install(self, outcome) {
-                let tool_name = tool.name().to_owned();
-                if seen.insert(tool_name.clone()) {
-                    owned.push(tool);
-                } else {
-                    tracing::warn!(
-                        tool = %tool_name,
-                        server = %name,
-                        "MCP tool name collides with an earlier tool; skipped"
-                    );
-                }
-            }
-            tools.push(ServerTools {
-                server: name,
-                tools: owned,
-            });
-        }
-        tools
+        outcomes
+            .into_iter()
+            .map(|outcome| {
+                let server = outcome.name.clone();
+                let tools = install(self, outcome);
+                ServerTools { server, tools }
+            })
+            .collect()
     }
 
     /// Record which of the tools a server offered the owner actually

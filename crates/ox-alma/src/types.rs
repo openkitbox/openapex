@@ -10,10 +10,11 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use ox_llm::model_catalog::ModelEntry;
+use ox_llm::model_catalog::{ModelCatalog, ModelEntry};
 use ox_schema::message::{AssistantContent, Message as OxMessage, ToolState};
 use ox_schema::permission::{Asked, Source as PermissionSource};
 use ox_schema::support::{Content, ModelRef};
+use ox_server::api::catalog_view::{provider_display_name, provider_infos};
 use ox_tools::skills::Skill as OxSkill;
 
 use crate::store::{ProjectRecord, SessionRecord};
@@ -72,21 +73,6 @@ pub fn parse_model_key(
         })
 }
 
-/// Human-friendly display name for a provider id (mirrors `ox-server`).
-#[must_use]
-pub fn provider_display_name(provider_id: &str) -> String {
-    match ox_llm::config::builtin(provider_id) {
-        Some(builtin) => builtin.label.to_owned(),
-        None => {
-            let mut chars = provider_id.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                None => String::new(),
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Health
 // ---------------------------------------------------------------------------
@@ -143,7 +129,7 @@ pub struct AlmaModel {
 }
 
 #[must_use]
-pub fn model_from_entry(entry: &ModelEntry) -> AlmaModel {
+pub fn model_from_entry(entry: &ModelEntry, catalog: &ModelCatalog) -> AlmaModel {
     let provider_name = provider_display_name(&entry.provider);
     let vision = entry
         .input_modalities
@@ -154,6 +140,11 @@ pub fn model_from_entry(entry: &ModelEntry) -> AlmaModel {
         .iter()
         .map(|lvl| lvl.effort.clone())
         .collect();
+    let context_window = catalog
+        .window_of_for(&entry.provider, &entry.id)
+        .map(i64::from)
+        .or(entry.context)
+        .or(entry.input);
     AlmaModel {
         provider_id: entry.provider.clone(),
         provider_name,
@@ -166,26 +157,22 @@ pub fn model_from_entry(entry: &ModelEntry) -> AlmaModel {
             vision,
             function_calling: true,
             reasoning_levels,
-            context_window: entry.context.or(entry.input),
+            context_window,
         },
     }
 }
 
 #[must_use]
 pub fn providers_from_entries(entries: &[ModelEntry]) -> Vec<AlmaProvider> {
-    let mut providers: Vec<AlmaProvider> = Vec::new();
-    for entry in entries {
-        if providers.iter().any(|p| p.id == entry.provider) {
-            continue;
-        }
-        providers.push(AlmaProvider {
-            id: entry.provider.clone(),
-            name: provider_display_name(&entry.provider),
+    provider_infos(entries)
+        .into_iter()
+        .map(|provider| AlmaProvider {
+            id: provider.id,
+            name: provider.name,
             provider_type: "openai-compatible",
             enabled: true,
-        });
-    }
-    providers
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

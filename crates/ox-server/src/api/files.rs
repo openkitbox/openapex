@@ -114,23 +114,7 @@ pub(crate) async fn read(req: &mut Request, depot: &mut Depot, res: &mut Respons
 }
 
 fn resolve(location: &str, relative: &str) -> PathBuf {
-    resolve_with_home(location, relative, &ox_core::config::user_home())
-}
-
-/// [`resolve`] with an explicit home, so the tilde rule is testable without
-/// touching the machine's home directory. `~user` is not a tilde form ox
-/// expands: it falls through to the location-relative branch, so it fails to
-/// resolve rather than naming another user's directory.
-fn resolve_with_home(location: &str, relative: &str, home: &Path) -> PathBuf {
-    if let Some(expanded) = ox_core::home_paths::expand_tilde(relative, home) {
-        return expanded;
-    }
-    let candidate = Path::new(relative);
-    if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        Path::new(location).join(candidate)
-    }
+    ox_core::home_paths::resolve_workspace_path(Path::new(location), relative)
 }
 
 fn read_slice(path: &Path, start: u64, length: u64) -> std::io::Result<Vec<u8>> {

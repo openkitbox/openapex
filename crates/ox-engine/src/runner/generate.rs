@@ -50,9 +50,8 @@ pub struct GenerateResult {
 /// transcript, the persisted instruction baseline and the event log are untouched.
 pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result<GenerateResult> {
     let svc = inner.live.current();
-    let (_agent, model) =
+    let (agent, model) =
         super::resolve_selection(&inner.db, session_id, &svc.config, &svc.model_catalog).await?;
-    let agent = super::session_agent(&inner.db, session_id).await;
     let ctx = DrainCtx {
         tasks: inner.tasks.clone(),
         session_id: session_id.to_owned(),

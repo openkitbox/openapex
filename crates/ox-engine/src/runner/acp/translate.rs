@@ -106,7 +106,7 @@ impl AcpTranslator {
                 self.handle_tool_update(update, &mut out.events);
             }
             SessionUpdate::UsageUpdate(usage) => {
-                self.record_usage_update(&usage, &mut out.events);
+                self.record_usage_update(&usage);
             }
             SessionUpdate::SessionInfoUpdate(info) => {
                 if let Some(title) = info.title.value().and_then(|value| {
@@ -500,23 +500,17 @@ impl AcpTranslator {
         }
     }
 
-    fn record_usage_update(&mut self, update: &UsageUpdate, events: &mut Vec<SessionEventData>) {
+    fn record_usage_update(&mut self, update: &UsageUpdate) {
         if let Some(cost) = &update.cost {
             self.cost_usd = cost.amount;
         }
-        let usage = TokenUsage {
+        self.usage = Some(TokenUsage {
             input: i64::try_from(update.used).unwrap_or(i64::MAX),
             output: 0,
             reasoning: 0,
             cache: TokenCache { read: 0, write: 0 },
             estimated: None,
             reasoning_reported: Some(false),
-        };
-        self.usage = Some(usage);
-        events.push(SessionEventData::SessionUsageUpdated {
-            session_id: self.session_id.clone(),
-            cost: finite_cost(self.cost_usd),
-            tokens: usage,
         });
     }
 }

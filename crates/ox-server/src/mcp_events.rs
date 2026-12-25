@@ -1,10 +1,11 @@
 //! Server-side MCP Events integration: subscription lifecycle, untrusted event
 //! publication and the HMAC-authenticated webhook receiver.
 //!
-//! The registry is process-wide, like the MCP hub it subscribes to. It owns
-//! only cancellation tokens and task handles; all wire calls stay in `ox-mcp`
-//! and every published payload is re-wrapped as untrusted here, so a server
-//! that lies about its data cannot enter the local event bus as trusted text.
+//! Each composed server owns its own [`Registry`] inside [`crate::runtime::Runtime`],
+//! matching the lifetime of the composition's MCP hubs. It owns only
+//! cancellation tokens and task handles; all wire calls stay in `ox-mcp` and
+//! every published payload is re-wrapped as untrusted here, so a server that
+//! lies about its data cannot enter the local event bus as trusted text.
 //!
 //! Cursors live with the registry, not with a task: a reconnect or a reload
 //! stops every task but keeps the last cursor the publisher acknowledged, so
@@ -12,7 +13,8 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::mem;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -111,22 +113,47 @@ struct CursorState {
 }
 
 struct Entry {
+    id: u64,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
 
-/// Lifecycle and replay state of every MCP event subscription.
+#[derive(Default)]
+struct RegistryState {
+    sealed: bool,
+    entries: BTreeMap<SubscriptionKey, Entry>,
+}
+
+/// Removes a subscription entry on task exit if it still refers to the same
+/// task generation, so early exits (wire errors, stream end) never leave stale
+/// keys behind and never evict a newer replacement entry.
+struct EntryGuard {
+    registry: Arc<Registry>,
+    key: SubscriptionKey,
+    id: u64,
+}
+
+impl Drop for EntryGuard {
+    fn drop(&mut self) {
+        self.registry.remove_if_matching(&self.key, self.id);
+    }
+}
+
+/// Lifecycle and replay state of every MCP event subscription for one
+/// composition.
 #[derive(Default)]
 pub(crate) struct Registry {
-    entries: Mutex<BTreeMap<SubscriptionKey, Entry>>,
+    /// Serializes `restart`, `create_webhook`, and `seal_and_stop_all` so
+    /// concurrent reloads or late webhook requests cannot race shutdown.
+    coord: tokio::sync::Mutex<()>,
+    state: Mutex<RegistryState>,
     cursors: Mutex<BTreeMap<SubscriptionKey, CursorState>>,
+    next_id: AtomicU64,
 }
 
 impl Registry {
-    fn entry_map(&self) -> std::sync::MutexGuard<'_, BTreeMap<SubscriptionKey, Entry>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+    fn state_lock(&self) -> std::sync::MutexGuard<'_, RegistryState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn cursor_map(&self) -> std::sync::MutexGuard<'_, BTreeMap<SubscriptionKey, CursorState>> {
@@ -135,12 +162,16 @@ impl Registry {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    fn is_sealed(&self) -> bool {
+        self.state_lock().sealed
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.entry_map().len()
+        self.state_lock().entries.len()
     }
 
     pub(crate) fn contains(&self, key: &SubscriptionKey) -> bool {
-        self.entry_map().contains_key(key)
+        self.state_lock().entries.contains_key(key)
     }
 
     pub(crate) fn cursor(&self, key: &SubscriptionKey) -> Option<String> {
@@ -180,43 +211,55 @@ impl Registry {
         }
     }
 
-    /// Replace the whole set: stop every old subscription, then launch the
-    /// plans. Cursors survive because they are a separate map.
-    pub(crate) async fn sync(
-        &self,
-        plans: Vec<Plan>,
-        launch: impl Fn(Plan, CancellationToken) -> JoinHandle<()>,
-    ) {
-        self.stop_all().await;
-        for plan in plans {
-            let cancel = CancellationToken::new();
-            let task = launch(plan.clone(), cancel.clone());
-            self.insert(plan.key, cancel, task);
+    fn remove_if_matching(&self, key: &SubscriptionKey, id: u64) {
+        let mut state = self.state_lock();
+        if state.entries.get(key).is_some_and(|entry| entry.id == id) {
+            state.entries.remove(key);
         }
     }
 
-    pub(crate) fn insert(
+    /// Replace one subscription under the coordination lock: cancel and await
+    /// any existing task for `key`, then spawn and insert the replacement
+    /// unless the registry has been sealed.
+    async fn replace_entry_locked(
         &self,
         key: SubscriptionKey,
-        cancel: CancellationToken,
-        task: JoinHandle<()>,
+        launch: impl FnOnce(u64, CancellationToken) -> JoinHandle<()>,
     ) {
-        self.entry_map().insert(key, Entry { cancel, task });
+        let previous = self.state_lock().entries.remove(&key);
+        if let Some(previous) = previous {
+            stop_entry(&key, previous).await;
+        }
+        let mut state = self.state_lock();
+        if state.sealed {
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        let task = launch(id, cancel.clone());
+        state.entries.insert(key, Entry { id, cancel, task });
     }
 
-    /// Cancel and join every task. A task that ignores its token is aborted,
-    /// so a reload can never leave a zombie behind.
-    pub(crate) async fn stop_all(&self) {
-        let entries = mem::take(&mut *self.entry_map());
+    /// Cancel and join every currently tracked task while holding `self.coord`.
+    async fn stop_all_locked(&self) {
+        let entries = mem::take(&mut self.state_lock().entries);
         for (key, entry) in entries {
             stop_entry(&key, entry).await;
         }
     }
 
-    pub(crate) async fn stop_key(&self, key: &SubscriptionKey) {
-        let entry = self.entry_map().remove(key);
-        if let Some(entry) = entry {
-            stop_entry(key, entry).await;
+    /// Seal the registry so no concurrent or late `restart` / `create_webhook`
+    /// can spawn new tasks, then cancel and join every running subscription
+    /// task. A task that ignores its token is aborted.
+    pub(crate) async fn seal_and_stop_all(&self) {
+        let _guard = self.coord.lock().await;
+        let entries = {
+            let mut state = self.state_lock();
+            state.sealed = true;
+            mem::take(&mut state.entries)
+        };
+        for (key, entry) in entries {
+            stop_entry(&key, entry).await;
         }
     }
 
@@ -291,21 +334,20 @@ async fn stop_entry(key: &SubscriptionKey, entry: Entry) {
             "MCP event task did not stop; aborting"
         );
         task.abort();
+        let _ = task.await;
     }
-}
-
-static SHARED: OnceLock<Arc<Registry>> = OnceLock::new();
-
-pub(crate) fn shared() -> &'static Arc<Registry> {
-    SHARED.get_or_init(|| Arc::new(Registry::default()))
 }
 
 /// Replace all subscriptions from the current config and hub. Per-server
 /// failures are logged and skipped: one broken MCP server must not undo a
 /// reload or stop the other subscriptions.
 pub(crate) async fn restart(state: &AppState) -> Result<()> {
-    let registry = Arc::clone(shared());
-    registry.stop_all().await;
+    let registry = Arc::clone(state.runtime.mcp_events());
+    let _guard = registry.coord.lock().await;
+    registry.stop_all_locked().await;
+    if registry.is_sealed() || state.is_closing() {
+        return Ok(());
+    }
     let services = state.services();
     let config = &services.config.mcp;
     if !config.events.enabled {
@@ -316,6 +358,7 @@ pub(crate) async fn restart(state: &AppState) -> Result<()> {
         return Ok(());
     }
 
+    let stop = state.runtime.stop();
     let mut plans = Vec::new();
     let mut sources = BTreeMap::new();
     for server in services.mcp.servers() {
@@ -325,12 +368,15 @@ pub(crate) async fn restart(state: &AppState) -> Result<()> {
         let Some(client) = services.mcp.events(&server.name) else {
             continue;
         };
-        let types = match client.list().await {
-            Ok(types) => types,
-            Err(error) => {
-                tracing::warn!(server = server.name, %error, "MCP events/list failed");
-                continue;
-            }
+        let types = tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            result = client.list() => match result {
+                Ok(types) => types,
+                Err(error) => {
+                    tracing::warn!(server = server.name, %error, "MCP events/list failed");
+                    continue;
+                }
+            },
         };
         for kind in types {
             let delivery = choose_delivery(
@@ -354,34 +400,88 @@ pub(crate) async fn restart(state: &AppState) -> Result<()> {
         }
     }
 
+    if registry.is_sealed() || state.is_closing() {
+        return Ok(());
+    }
+
     let bus = state.bus.clone();
     let directory = state.directory.to_string_lossy().into_owned();
     let period = Duration::from_millis(config.events.poll_interval);
     let webhook_config = config.events.webhook.clone();
-    let launch_registry = Arc::clone(&registry);
-    registry
-        .sync(plans, move |plan, cancel| {
-            let key = plan.key.clone();
-            let Some(client) = sources.get(&key).cloned() else {
-                return tokio::spawn(async {});
-            };
-            let bus = bus.clone();
-            let directory = directory.clone();
-            let registry = Arc::clone(&launch_registry);
-            let cursor = plan.cursor.clone();
-            match plan.delivery {
-                Delivery::Push => spawn_push(registry, client, key, cursor, bus, directory, cancel),
-                Delivery::Poll => spawn_poll(registry, client, key, bus, directory, period, cancel),
-                Delivery::Webhook => match webhook_config.callback_url(key.server(), key.name()) {
-                    Ok(url) => spawn_webhook(registry, client, key, url, bus, directory, cancel),
-                    Err(error) => {
-                        tracing::warn!(%error, server = key.server, "webhook subscription skipped");
-                        tokio::spawn(async {})
-                    }
-                },
+    for plan in plans {
+        let key = plan.key;
+        let Some(client) = sources.get(&key).cloned() else {
+            continue;
+        };
+        match plan.delivery {
+            Delivery::Push => {
+                let task_registry = Arc::clone(&registry);
+                let task_key = key.clone();
+                let cursor = plan.cursor;
+                let bus = bus.clone();
+                let directory = directory.clone();
+                registry
+                    .replace_entry_locked(key, move |id, cancel| {
+                        spawn_push(PushTask {
+                            registry: task_registry,
+                            id,
+                            client,
+                            key: task_key,
+                            cursor,
+                            bus,
+                            directory,
+                            cancel,
+                        })
+                    })
+                    .await;
             }
-        })
-        .await;
+            Delivery::Poll => {
+                let task_registry = Arc::clone(&registry);
+                let task_key = key.clone();
+                let bus = bus.clone();
+                let directory = directory.clone();
+                registry
+                    .replace_entry_locked(key, move |id, cancel| {
+                        spawn_poll(PollTask {
+                            registry: task_registry,
+                            id,
+                            client,
+                            key: task_key,
+                            bus,
+                            directory,
+                            period,
+                            cancel,
+                        })
+                    })
+                    .await;
+            }
+            Delivery::Webhook => match webhook_config.callback_url(key.server(), key.name()) {
+                Ok(url) => {
+                    let task_registry = Arc::clone(&registry);
+                    let task_key = key.clone();
+                    let bus = bus.clone();
+                    let directory = directory.clone();
+                    registry
+                        .replace_entry_locked(key, move |id, cancel| {
+                            spawn_webhook(WebhookTask {
+                                registry: task_registry,
+                                id,
+                                client,
+                                key: task_key,
+                                url,
+                                bus,
+                                directory,
+                                cancel,
+                            })
+                        })
+                        .await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, server = key.server, "webhook subscription skipped");
+                }
+            },
+        }
+    }
     tracing::info!(
         subscriptions = registry.len(),
         "MCP event subscriptions rebuilt"
@@ -428,16 +528,34 @@ fn publish_state(
     );
 }
 
-fn spawn_push(
+struct PushTask {
     registry: Arc<Registry>,
+    id: u64,
     client: EventsClient,
     key: SubscriptionKey,
     cursor: Option<String>,
     bus: EventBus,
     directory: String,
     cancel: CancellationToken,
-) -> JoinHandle<()> {
+}
+
+fn spawn_push(task: PushTask) -> JoinHandle<()> {
+    let PushTask {
+        registry,
+        id,
+        client,
+        key,
+        cursor,
+        bus,
+        directory,
+        cancel,
+    } = task;
     tokio::spawn(async move {
+        let _entry_guard = EntryGuard {
+            registry: Arc::clone(&registry),
+            key: key.clone(),
+            id,
+        };
         let mut stream = match client
             .stream(StreamRequest {
                 name: key.name(),
@@ -507,16 +625,34 @@ fn spawn_push(
     })
 }
 
-fn spawn_poll(
+struct PollTask {
     registry: Arc<Registry>,
+    id: u64,
     client: EventsClient,
     key: SubscriptionKey,
     bus: EventBus,
     directory: String,
     period: Duration,
     cancel: CancellationToken,
-) -> JoinHandle<()> {
+}
+
+fn spawn_poll(task: PollTask) -> JoinHandle<()> {
+    let PollTask {
+        registry,
+        id,
+        client,
+        key,
+        bus,
+        directory,
+        period,
+        cancel,
+    } = task;
     tokio::spawn(async move {
+        let _entry_guard = EntryGuard {
+            registry: Arc::clone(&registry),
+            key: key.clone(),
+            id,
+        };
         let mut ticker = tokio::time::interval(period);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         publish_state(
@@ -561,16 +697,34 @@ fn spawn_poll(
     })
 }
 
-fn spawn_webhook(
+struct WebhookTask {
     registry: Arc<Registry>,
+    id: u64,
     client: EventsClient,
     key: SubscriptionKey,
     url: String,
     bus: EventBus,
     directory: String,
     cancel: CancellationToken,
-) -> JoinHandle<()> {
+}
+
+fn spawn_webhook(task: WebhookTask) -> JoinHandle<()> {
+    let WebhookTask {
+        registry,
+        id,
+        client,
+        key,
+        url,
+        bus,
+        directory,
+        cancel,
+    } = task;
     tokio::spawn(async move {
+        let _entry_guard = EntryGuard {
+            registry: Arc::clone(&registry),
+            key: key.clone(),
+            id,
+        };
         let cursor = registry.cursor(&key);
         let subscription = match client
             .subscribe_webhook(SubscribeRequest {
@@ -623,16 +777,25 @@ fn spawn_webhook(
 /// Create one webhook subscription from an HTTP request. Missing public URL
 /// or secret is refused here, before any wire call is sent.
 pub(crate) async fn create_webhook(state: &AppState, server: &str, name: &str) -> Result<()> {
+    let registry = Arc::clone(state.runtime.mcp_events());
+    let _guard = registry.coord.lock().await;
+    ensure!(
+        !state.is_closing() && !registry.is_sealed(),
+        "MCP events registry is shutting down"
+    );
     let services = state.services();
     let config = &services.config.mcp;
     ensure!(config.events.enabled, "MCP events are disabled");
     let url = config.events.webhook.callback_url(server, name)?;
-    let client = state
-        .services()
+    let client = services
         .mcp
         .events(server)
         .ok_or_else(|| anyhow::anyhow!("MCP server {server} has no events extension"))?;
-    let types = client.list().await?;
+    let stop = state.runtime.stop();
+    let types = tokio::select! {
+        () = stop.cancelled() => bail!("MCP events registry is shutting down"),
+        result = client.list() => result?,
+    };
     ensure!(
         types
             .iter()
@@ -640,26 +803,29 @@ pub(crate) async fn create_webhook(state: &AppState, server: &str, name: &str) -
                 && kind.delivery.iter().any(|delivery| delivery == "webhook")),
         "event {name} does not support webhook delivery"
     );
+    ensure!(
+        !state.is_closing() && !registry.is_sealed(),
+        "MCP events registry is shutting down"
+    );
     let key = SubscriptionKey::new(server, name);
-    let registry = Arc::clone(shared());
-    registry.stop_key(&key).await;
-    let plan = Plan::new(
-        server,
-        name,
-        Delivery::Webhook,
-        registry.cursor(&key).as_deref(),
-    );
-    let cancel = CancellationToken::new();
-    let task = spawn_webhook(
-        Arc::clone(&registry),
-        client,
-        key,
-        url,
-        state.bus.clone(),
-        state.directory.to_string_lossy().into_owned(),
-        cancel.clone(),
-    );
-    registry.insert(plan.key, cancel, task);
+    let task_registry = Arc::clone(&registry);
+    let task_key = key.clone();
+    let bus = state.bus.clone();
+    let directory = state.directory.to_string_lossy().into_owned();
+    registry
+        .replace_entry_locked(key, move |id, cancel| {
+            spawn_webhook(WebhookTask {
+                registry: task_registry,
+                id,
+                client,
+                key: task_key,
+                url,
+                bus,
+                directory,
+                cancel,
+            })
+        })
+        .await;
     Ok(())
 }
 
@@ -792,8 +958,8 @@ fn client_error(res: &mut Response, status: StatusCode, tag: &str, message: &str
     res.render(Json(json!({ "_tag": tag, "message": message })));
 }
 
-/// `POST /api/experimental/mcp/events/subscribe` — only webhook delivery is
-/// created explicitly; push and poll follow the server's advertised catalog.
+/// `POST /api/experimental/mcp/events` — only webhook delivery is created
+/// explicitly; push and poll follow the server's advertised catalog.
 #[handler]
 pub(crate) async fn subscribe(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let Some(state) = super::state(depot, res) else {
@@ -884,7 +1050,8 @@ pub(crate) async fn webhook(req: &mut Request, depot: &mut Depot, res: &mut Resp
         return;
     };
     let key = SubscriptionKey::new(&server, &name);
-    if !shared().contains(&key) {
+    let registry = state.runtime.mcp_events();
+    if !registry.contains(&key) {
         client_error(
             res,
             StatusCode::NOT_FOUND,
@@ -912,7 +1079,7 @@ pub(crate) async fn webhook(req: &mut Request, depot: &mut Depot, res: &mut Resp
         }
     };
     match handle_webhook_payload(
-        shared(),
+        registry,
         &state.bus,
         &key,
         &secret,

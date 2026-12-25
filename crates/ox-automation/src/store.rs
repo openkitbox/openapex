@@ -23,8 +23,8 @@ pub struct AutomationStore<'a> {
 }
 
 /// Outcome written when a run finishes. `run_count` is the ticket issued by
-/// [`AutomationStore::claim`] or [`AutomationStore::claim_manual`]; a stale or
-/// already-completed ticket writes nothing.
+/// [`AutomationStore::claim_due`] or [`AutomationStore::claim_manual`]; a stale
+/// or already-completed ticket writes nothing.
 pub struct Completion<'a> {
     pub id: &'a str,
     pub run_count: u64,
@@ -204,24 +204,27 @@ impl<'a> AutomationStore<'a> {
         Ok(changed == 1)
     }
 
-    /// Claim a manual run. Only an active row at `expected_run_count` is
-    /// eligible: neither the schedule due time nor expiry is checked here
-    /// (expiry and pause eligibility are decided by the caller). Returns the
-    /// claimed snapshot with the new ticket number.
-    pub async fn claim_manual(
+    async fn claim_row(
         &self,
         id: &str,
         now_ms: i64,
         expected_run_count: u64,
+        require_due: bool,
     ) -> Result<Option<Info>> {
+        let sql = if require_due {
+            "UPDATE automation SET run_count = run_count + 1, last_run_at = ?1,
+                last_outcome = NULL, last_output = NULL, retry_at = NULL
+             WHERE id = ?2 AND status = 'active' AND run_count = ?3
+               AND (next_due_at IS NULL OR next_due_at <= ?1)
+               AND (retry_at IS NULL OR retry_at <= ?1)"
+        } else {
+            "UPDATE automation SET run_count = run_count + 1, last_run_at = ?1,
+                last_outcome = NULL, last_output = NULL, retry_at = NULL
+             WHERE id = ?2 AND status = 'active' AND run_count = ?3"
+        };
         let tx = self.db.begin().await?;
         let changed = tx
-            .execute(
-                "UPDATE automation SET run_count = run_count + 1, last_run_at = ?1,
-                    last_outcome = NULL, last_output = NULL, retry_at = NULL
-                 WHERE id = ?2 AND status = 'active' AND run_count = ?3",
-                (now_ms, id, i64::try_from(expected_run_count)?),
-            )
+            .execute(sql, (now_ms, id, i64::try_from(expected_run_count)?))
             .await?;
         if changed != 1 {
             tx.commit().await?;
@@ -240,21 +243,37 @@ impl<'a> AutomationStore<'a> {
         Ok(info)
     }
 
+    /// Claim a manual run. Only an active row at `expected_run_count` is
+    /// eligible: neither the schedule due time nor expiry is checked here
+    /// (expiry and pause eligibility are decided by the caller). Returns the
+    /// claimed snapshot with the new ticket number.
+    pub async fn claim_manual(
+        &self,
+        id: &str,
+        now_ms: i64,
+        expected_run_count: u64,
+    ) -> Result<Option<Info>> {
+        self.claim_row(id, now_ms, expected_run_count, false).await
+    }
+
+    /// Atomically issue one scheduled run to a caller holding
+    /// `expected_run_count`, returning the claimed snapshot with the new
+    /// ticket number from the same transaction.
+    pub async fn claim_due(
+        &self,
+        id: &str,
+        now_ms: i64,
+        expected_run_count: u64,
+    ) -> Result<Option<Info>> {
+        self.claim_row(id, now_ms, expected_run_count, true).await
+    }
+
     /// Atomically issue one run to a caller holding `expected_run_count`.
     pub async fn claim(&self, id: &str, now_ms: i64, expected_run_count: u64) -> Result<bool> {
-        let tx = self.db.begin().await?;
-        let changed = tx
-            .execute(
-                "UPDATE automation SET run_count = run_count + 1, last_run_at = ?1,
-                    last_outcome = NULL, last_output = NULL, retry_at = NULL
-                 WHERE id = ?2 AND status = 'active' AND run_count = ?3
-                   AND (next_due_at IS NULL OR next_due_at <= ?1)
-                   AND (retry_at IS NULL OR retry_at <= ?1)",
-                (now_ms, id, i64::try_from(expected_run_count)?),
-            )
-            .await?;
-        tx.commit().await?;
-        Ok(changed == 1)
+        Ok(self
+            .claim_due(id, now_ms, expected_run_count)
+            .await?
+            .is_some())
     }
 
     /// Move an event automation's due time while the caller still holds the

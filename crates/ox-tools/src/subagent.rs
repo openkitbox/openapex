@@ -17,11 +17,16 @@ use std::collections::HashMap;
 
 use crate::agent::{Agent, Mode};
 use crate::contract::{Tool, ToolContext, ToolOutput};
+use crate::session_ops::{
+    AgentConstraint, ChildMetadataPolicy, ChildModelPolicy, ChildPermissionsPolicy,
+    ChildSessionSpec, CreateChildError, SwitchError, create_child_session, switch_agent,
+    switch_model,
+};
 use ox_core::text;
 use ox_schema::event::SessionEventData;
 use ox_schema::inbox::{UNATTENDED_KEY, UNATTENDED_RULES_KEY};
 use ox_schema::permission::Rule;
-use ox_schema::support::{LocationRef, ModelRef, SessionMetadata};
+use ox_schema::support::ModelRef;
 use ox_schema::wire::ToolDef;
 use std::path::Path;
 use std::sync::Arc;
@@ -418,11 +423,7 @@ impl SubagentHandle {
                 );
             }
         };
-        let parent = load_parent(&self.db, parent_session_id)
-            .await?
-            .ok_or_else(|| format!("Unknown parent session: {parent_session_id}"))?;
-        let child_id =
-            create_child(self, parent_session_id, description, parent, agent.id, None).await?;
+        let child_id = create_child(self, parent_session_id, description, agent.id, None).await?;
         let inbox_id = ox_schema::id::id("msg");
         self.bus
             .publish(SessionEventData::InboxEnqueued {
@@ -778,15 +779,15 @@ async fn run(tool: &SubagentTool, ctx: &ToolContext, input: &Value) -> ToolOutpu
             Err(error) => return fail(format!("Unable to load subagent session: {error}")),
         }
     } else {
-        match load_parent(&tool.handle.db, &ctx.session_id).await {
-            Ok(Some(parent)) => Target::New(parent),
-            Ok(None) => return fail(format!("Unknown parent session: {}", ctx.session_id)),
+        match parent_exists(&tool.handle.db, &ctx.session_id).await {
+            Ok(true) => Target::New,
+            Ok(false) => return fail(format!("Unknown parent session: {}", ctx.session_id)),
             Err(error) => return fail(format!("Unable to load parent session: {error}")),
         }
     };
     let active = match &target {
         Target::Resume(id) => spawner.is_active(id),
-        Target::New(_) => false,
+        Target::New => false,
     };
     let wants_slot = needs_slot(resumed, active);
 
@@ -808,12 +809,11 @@ async fn run(tool: &SubagentTool, ctx: &ToolContext, input: &Value) -> ToolOutpu
     };
     let child_id = match target {
         Target::Resume(id) => id,
-        Target::New(parent) => {
+        Target::New => {
             match create_child(
                 &tool.handle,
                 &ctx.session_id,
                 &description,
-                parent,
                 agent.id,
                 explicit_model.clone(),
             )
@@ -830,39 +830,22 @@ async fn run(tool: &SubagentTool, ctx: &ToolContext, input: &Value) -> ToolOutpu
     // selections in SessionCreated instead. Switching the agent alone never
     // changes the model; only an explicit `model` does.
     if resumed {
-        let Some(config) = (match load_child_config(&tool.handle.db, &child_id).await {
-            Ok(config) => config,
-            Err(error) => return fail(format!("Unable to load subagent session: {error}")),
-        }) else {
-            return fail(format!("Subagent session not found: {child_id}"));
-        };
-        let switched = config.agent.as_deref() != Some(agent.id);
-        if switched
-            && let Err(error) = tool
-                .handle
-                .bus
-                .publish(SessionEventData::SessionAgentSelected {
-                    session_id: child_id.clone(),
-                    agent: agent.id.to_owned(),
-                    previous: config.agent.clone(),
-                })
-                .await
+        if let Err(error) =
+            switch_agent(&tool.handle.db, &tool.handle.bus, &child_id, agent.id).await
         {
-            return fail(format!("Unable to select child agent: {error}"));
+            return fail(match error {
+                SwitchError::SessionNotFound(id) => format!("Subagent session not found: {id}"),
+                other => format!("Unable to select child agent: {other}"),
+            });
         }
         if let Some(model) = explicit_model
-            && config.model.as_ref() != Some(&model)
-            && let Err(error) = tool
-                .handle
-                .bus
-                .publish(SessionEventData::SessionModelSelected {
-                    session_id: child_id.clone(),
-                    model,
-                    previous: config.model.clone(),
-                })
-                .await
+            && let Err(error) =
+                switch_model(&tool.handle.db, &tool.handle.bus, &child_id, model).await
         {
-            return fail(format!("Unable to select child model: {error}"));
+            return fail(match error {
+                SwitchError::SessionNotFound(id) => format!("Subagent session not found: {id}"),
+                other => format!("Unable to select child model: {other}"),
+            });
         }
     }
 
@@ -997,9 +980,8 @@ fn background_output(child_id: &str) -> ToolOutput {
 enum Target {
     /// An existing child of the calling session.
     Resume(String),
-    /// A child still to be created under the calling session, from the
-    /// parent's inherited row data.
-    New(ParentTuple),
+    /// A child still to be created under the calling session.
+    New,
 }
 
 /// Whether a call must hold a concurrency slot. A resumed child that is
@@ -1048,9 +1030,9 @@ fn try_slot(
         })
 }
 
-/// Create the child session row under `parent_session_id` through the same
-/// event as `POST /api/session {parentID}`. Delegation facts ride the title
-/// and the parent link; `metadata` stays empty (upstream keeps it
+/// Create the child session row under `parent_session_id` through the single
+/// authoritative [`create_child_session`] producer. Delegation facts ride the
+/// title and the parent link; `metadata` stays empty (upstream keeps it
 /// host-owned). `agent` is the child's agent id; the engine picks the child's
 /// system prompt and toolset from it.
 ///
@@ -1061,46 +1043,34 @@ async fn create_child(
     handle: &SubagentHandle,
     parent_session_id: &str,
     description: &str,
-    parent: ParentTuple,
     agent: &str,
     explicit_model: Option<ModelRef>,
 ) -> Result<String, String> {
-    let (project_id, directory, workspace_id, subpath, parent_model) = parent;
-    let model = explicit_model.or(parent_model);
-    let child_id = ox_schema::id::id("ses");
-    let created = SessionEventData::SessionCreated {
-        session_id: child_id.clone(),
-        project_id,
-        location: LocationRef {
-            directory,
-            workspace_id,
+    let created = create_child_session(
+        &handle.db,
+        &handle.bus,
+        ChildSessionSpec {
+            parent_id: parent_session_id.to_owned(),
+            session_id: None,
+            project_override: None,
+            title: Some(description.to_owned()),
+            agent: Some(agent.to_owned()),
+            agent_constraint: AgentConstraint::SubagentOnly,
+            model_policy: ChildModelPolicy::ExplicitOrInheritParent(explicit_model),
+            metadata_policy: ChildMetadataPolicy::HostDefault,
+            permissions_policy: ChildPermissionsPolicy::None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
         },
-        subpath,
-        parent_id: Some(parent_session_id.to_owned()),
-        slug: ox_schema::slug::create(),
-        title: Some(description.to_owned()),
-        agent: Some(agent.to_owned()),
-        model,
-        metadata: Some(SessionMetadata::default()),
-        permissions: None,
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-    };
-    handle
-        .bus
-        .publish(created)
-        .await
-        .map_err(|error| format!("Unable to create child session: {error}"))?;
-    Ok(child_id)
+    )
+    .await
+    .map_err(|error| match error {
+        CreateChildError::ParentNotFound(parent_id) => {
+            format!("Unknown parent session: {parent_id}")
+        }
+        other => format!("Unable to create child session: {other}"),
+    })?;
+    Ok(created.session_id)
 }
-
-/// `(project_id, directory, workspace_id, subpath, model)` of a session row.
-type ParentTuple = (
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<ModelRef>,
-);
 
 /// How a background watcher begins.
 ///
@@ -1243,9 +1213,9 @@ fn spawn_completion_watcher(
         };
         // The parent may have been deleted while the child ran; the check
         // must precede the publish (a dead parent cannot receive).
-        match load_parent(&handle.db, &parent_id).await {
-            Ok(Some(_)) => {}
-            Ok(None) => {
+        match parent_exists(&handle.db, &parent_id).await {
+            Ok(true) => {}
+            Ok(false) => {
                 tracing::warn!(parent = %parent_id, child = %child_id, "parent session gone; dropping subagent completion");
                 handle.jobs.complete(
                     &child_id,
@@ -1812,78 +1782,16 @@ async fn nesting_depth(db: &ox_db::Db, session_id: &str) -> Result<usize, String
     Ok(depth)
 }
 
-async fn load_parent(db: &ox_db::Db, session_id: &str) -> Result<Option<ParentTuple>, String> {
+async fn parent_exists(db: &ox_db::Db, session_id: &str) -> Result<bool, String> {
     let conn = db.acquire().await.map_err(|error| error.to_string())?;
     let mut stmt = conn
-        .prepare(
-            "SELECT project_id, directory, workspace_id, path, model
-             FROM session_v2 WHERE id = ?1",
-        )
+        .prepare("SELECT 1 FROM session_v2 WHERE id = ?1")
         .await
         .map_err(|error| error.to_string())?;
     let row = ox_db::optional(&mut stmt, (session_id,))
         .await
         .map_err(|error| error.to_string())?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let model = row
-        .get::<Option<String>>(4)
-        .map_err(|error| error.to_string())?
-        .as_deref()
-        .map(serde_json::from_str::<ModelRef>)
-        .transpose()
-        .map_err(|error| error.to_string())?;
-    Ok(Some((
-        row.get::<String>(0).map_err(|error| error.to_string())?,
-        row.get::<String>(1).map_err(|error| error.to_string())?,
-        row.get::<Option<String>>(2)
-            .map_err(|error| error.to_string())?,
-        row.get::<Option<String>>(3)
-            .map_err(|error| error.to_string())?,
-        model,
-    )))
-}
-
-#[derive(Debug)]
-struct ChildConfig {
-    parent_id: Option<String>,
-    agent: Option<String>,
-    model: Option<ModelRef>,
-}
-
-/// The persisted agent and model of a resume target.
-async fn load_child_config(
-    db: &ox_db::Db,
-    session_id: &str,
-) -> Result<Option<ChildConfig>, String> {
-    let conn = db.acquire().await.map_err(|error| error.to_string())?;
-    let mut stmt = conn
-        .prepare("SELECT parent_id, agent, model FROM session_v2 WHERE id = ?1")
-        .await
-        .map_err(|error| error.to_string())?;
-    let row = ox_db::optional(&mut stmt, (session_id,))
-        .await
-        .map_err(|error| error.to_string())?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let model = row
-        .get::<Option<String>>(2)
-        .map_err(|error| error.to_string())?
-        .as_deref()
-        .map(serde_json::from_str::<ModelRef>)
-        .transpose()
-        .map_err(|error| error.to_string())?;
-    Ok(Some(ChildConfig {
-        parent_id: row
-            .get::<Option<String>>(0)
-            .map_err(|error| error.to_string())?,
-        agent: row
-            .get::<Option<String>>(1)
-            .map_err(|error| error.to_string())?,
-        model,
-    }))
+    Ok(row.is_some())
 }
 
 /// The `parent_id` of a session row: the outer `None` means the session is
@@ -1894,9 +1802,21 @@ async fn load_child_parent(
     db: &ox_db::Db,
     session_id: &str,
 ) -> Result<Option<Option<String>>, String> {
-    Ok(load_child_config(db, session_id)
-        .await?
-        .map(|config| config.parent_id))
+    let conn = db.acquire().await.map_err(|error| error.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT parent_id FROM session_v2 WHERE id = ?1")
+        .await
+        .map_err(|error| error.to_string())?;
+    let row = ox_db::optional(&mut stmt, (session_id,))
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let parent_id = row
+        .get::<Option<String>>(0)
+        .map_err(|error| error.to_string())?;
+    Ok(Some(parent_id))
 }
 
 /// The child's settle state, decided from persisted traces only — no new

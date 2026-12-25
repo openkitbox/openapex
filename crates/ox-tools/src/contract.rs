@@ -467,14 +467,17 @@ impl ToolRegistry {
         Self::default()
     }
 
-    /// Register a tool; duplicate names are a programming error.
+    /// Register a tool; duplicate names fail without replacing the existing
+    /// registration.
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<()> {
-        let name = tool.name().to_owned();
-        self.definitions_cache = std::sync::OnceLock::new();
-        self.definitions_bytes_cache = std::sync::OnceLock::new();
-        if self.tools.insert(name.clone(), tool).is_some() {
+        let name = tool.name();
+        if self.tools.contains_key(name) {
             bail!("tool `{name}` is already registered");
         }
+        let name = name.to_owned();
+        self.definitions_cache = std::sync::OnceLock::new();
+        self.definitions_bytes_cache = std::sync::OnceLock::new();
+        self.tools.insert(name, tool);
         Ok(())
     }
 

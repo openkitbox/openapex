@@ -737,6 +737,60 @@ async fn update_during_run_preserves_new_schedule_and_state() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn http_and_tool_share_duration_parser_with_http_unit_and_minimum_rules() -> Result<()> {
+    let (db, host) = host().await?;
+    for (every, expected_ms) in [
+        ("5 minutes", 300_000_i64),
+        ("1.5h", 5_400_000_i64),
+        ("1w", 604_800_000_i64),
+    ] {
+        let mut input = json!({
+            "name": "check",
+            "trigger": {"type": "every", "every": every},
+            "action": {"type": "prompt", "prompt": "report"}
+        });
+        let created = host.create("owner", &input).await?;
+        let id = created["id"].as_str().context("missing created id")?;
+        let row = AutomationStore::new(&db)
+            .get(id)
+            .await?
+            .context("not persisted")?;
+        input["sessionID"] = json!("owner");
+        let body: CreateBody = serde_json::from_value(input)?;
+        let http = http_create(body, "project", "UTC", row.time.created)?;
+        assert_eq!(row.next_due_at, Some(row.time.created + expected_ms));
+        assert_eq!(http.next_due_at, Some(row.time.created + expected_ms));
+    }
+
+    let bare_http: CreateBody = serde_json::from_value(json!({
+        "name": "bare",
+        "trigger": {"type": "every", "every": "1800000"},
+        "action": {"type": "prompt", "prompt": "report"},
+        "sessionID": "owner"
+    }))?;
+    assert_eq!(
+        http_create(bare_http, "project", "UTC", 0)
+            .expect_err("HTTP must require a unit")
+            .to_string(),
+        "Invalid duration: 1800000"
+    );
+
+    let short_http: CreateBody = serde_json::from_value(json!({
+        "name": "short",
+        "trigger": {"type": "every", "every": "30 seconds"},
+        "action": {"type": "prompt", "prompt": "report"},
+        "sessionID": "owner"
+    }))?;
+    assert_eq!(
+        http_create(short_http, "project", "UTC", 0)
+            .expect_err("HTTP prompt minimum must remain enforced")
+            .to_string(),
+        "trigger.every is below the 60000ms minimum"
+    );
+    Ok(())
+}
+
 fn updated_trigger(value: &Value) -> Trigger {
     serde_json::from_value(value["trigger"].clone()).expect("trigger json")
 }

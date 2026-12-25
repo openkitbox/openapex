@@ -1044,7 +1044,28 @@ impl Config {
         Ok(())
     }
 
-    /// Load config from an explicit path, then apply env overrides.
+    /// Parse config bytes (as read from `path`), apply env overrides, and
+    /// validate. Single producer for all TOML config parsing paths.
+    pub fn parse_from_bytes(path: PathBuf, raw: &[u8]) -> Result<Self> {
+        let raw = std::str::from_utf8(raw)
+            .with_context(|| format!("config file {} is not valid UTF-8", path.display()))?;
+        reject_removed_env()?;
+        reject_removed_keys(raw, &path)?;
+        let config: Config =
+            toml::from_str(raw).map_err(|error| parse_error(&path, raw, &error))?;
+        config.finalize()
+    }
+
+    /// Load config from an explicit path, failing if the file is missing or
+    /// unreadable (never silently falling back to [`Config::default`]).
+    pub fn load_strict_from(path: PathBuf) -> Result<Self> {
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        Self::parse_from_bytes(path, &bytes)
+    }
+
+    /// Load config from an explicit path, then apply env overrides. A missing
+    /// file yields defaults with env overrides and validation applied.
     ///
     /// Stored credentials (the `credential` table `/connect` writes) are
     /// **not** applied here: opening the database is async and happens after
@@ -1052,30 +1073,33 @@ impl Config {
     /// `LlmConfig::apply_credentials` itself once the DB is open. Until then a
     /// builtin provider with only a stored key is intentionally absent.
     pub fn load_from(path: PathBuf) -> Result<Self> {
-        reject_removed_env()?;
-        let mut config = if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .with_context(|| format!("failed to read config file {}", path.display()))?;
-            reject_removed_keys(&raw, &path)?;
-            toml::from_str(&raw).map_err(|error| parse_error(&path, &raw, &error))?
-        } else {
-            Config::default()
-        };
+        match std::fs::read(&path) {
+            Ok(bytes) => Self::parse_from_bytes(path, &bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                reject_removed_env()?;
+                Config::default().finalize()
+            }
+            Err(error) => {
+                Err(error).with_context(|| format!("failed to read config file {}", path.display()))
+            }
+        }
+    }
 
-        config.llm.apply_env();
+    fn finalize(mut self) -> Result<Self> {
+        self.llm.apply_env();
         if let Ok(db) = std::env::var(ENV_DB_PATH) {
-            config.db_path = PathBuf::from(db);
+            self.db_path = PathBuf::from(db);
         }
         if let Ok(listen) = std::env::var(ENV_LISTEN) {
-            config.listen = listen;
+            self.listen = listen;
         }
         if let Ok(alma_listen) = std::env::var(ENV_ALMA_LISTEN) {
             let trimmed = alma_listen.trim();
-            config.alma.listen = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            self.alma.listen = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         }
         if let Ok(raw) = std::env::var(ENV_SUBAGENT_DEPTH) {
             match raw.trim().parse::<usize>() {
-                Ok(depth) => config.subagent.depth = depth,
+                Ok(depth) => self.subagent.depth = depth,
                 Err(_) => tracing::warn!(
                     value = %raw,
                     "OX_SUBAGENT_DEPTH is not a non-negative integer; keeping configured depth"
@@ -1083,8 +1107,8 @@ impl Config {
             }
         }
 
-        config.validate()?;
-        Ok(config)
+        self.validate()?;
+        Ok(self)
     }
 
     fn validate(&mut self) -> Result<()> {

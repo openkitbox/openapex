@@ -28,7 +28,7 @@ pub async fn resolve_project_canonical(db: &Db, directory: &Path) -> Result<Reso
         Some(project) => Some(project),
         None => discover_hg(directory).await?,
     };
-    let project = match native {
+    let mut project = match native {
         Some(project) => project,
         None => ResolvedProject {
             id: digest_id(&format!("directory:{}", directory.display())),
@@ -37,7 +37,8 @@ pub async fn resolve_project_canonical(db: &Db, directory: &Path) -> Result<Reso
             vcs: None,
         },
     };
-    upsert_project(db, &project).await?;
+    let persisted_canonical = upsert_project(db, &project).await?;
+    project.canonical = persisted_canonical;
     Ok(project)
 }
 
@@ -73,7 +74,7 @@ async fn discover_git(directory: &Path) -> Result<Option<ResolvedProject>> {
         }));
     };
     let canonical = git_main_worktree(&worktree)
-        .await?
+        .await
         .unwrap_or_else(|| worktree.clone());
     Ok(Some(ResolvedProject {
         id,
@@ -125,13 +126,10 @@ async fn cached_project_id(common_directory: &Path) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-async fn git_main_worktree(directory: &Path) -> Result<Option<PathBuf>> {
-    let Some(output) = git_output(directory, &["worktree", "list", "--porcelain"]).await? else {
-        return Ok(None);
-    };
-    Ok(output
-        .lines()
-        .find_map(|line| line.strip_prefix("worktree ").map(PathBuf::from)))
+async fn git_main_worktree(directory: &Path) -> Option<PathBuf> {
+    crate::worktree::porcelain_worktrees(directory)
+        .await
+        .and_then(|worktrees| worktrees.into_iter().next())
 }
 
 async fn git_output(directory: &Path, args: &[&str]) -> Result<Option<String>> {
@@ -219,18 +217,22 @@ pub async fn activate_project(db: &Db, project_id: &str, timestamp: i64) -> Resu
     Ok(())
 }
 
-async fn upsert_project(db: &Db, project: &ResolvedProject) -> Result<()> {
+/// Look up the persisted canonical worktree path for `project_id`, if any.
+pub(crate) async fn lookup_canonical(db: &Db, project_id: &str) -> Result<Option<String>> {
+    let conn = db.acquire().await?;
+    let mut statement = conn
+        .prepare("SELECT worktree FROM project WHERE id = ?1")
+        .await?;
+    ox_db::optional(&mut statement, [project_id])
+        .await?
+        .map(|row| row.get::<String>(0))
+        .transpose()
+        .map_err(Into::into)
+}
+
+async fn upsert_project(db: &Db, project: &ResolvedProject) -> Result<PathBuf> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
-    let existing = {
-        let conn = db.acquire().await?;
-        let mut statement = conn
-            .prepare("SELECT worktree FROM project WHERE id = ?1")
-            .await?;
-        ox_db::optional(&mut statement, [project.id.as_str()])
-            .await?
-            .map(|row| row.get::<String>(0))
-            .transpose()?
-    };
+    let existing = lookup_canonical(db, &project.id).await?;
     let worktree = project.canonical.to_string_lossy();
     let replace = match existing.as_deref() {
         Some(existing) if existing != worktree => {
@@ -248,7 +250,7 @@ async fn upsert_project(db: &Db, project: &ResolvedProject) -> Result<()> {
             .map(|row| row.get::<String>(0))
             .transpose()?
     };
-    match current.as_deref() {
+    let persisted = match current {
         None => {
             tx.execute(
                 "INSERT INTO project
@@ -262,8 +264,9 @@ async fn upsert_project(db: &Db, project: &ResolvedProject) -> Result<()> {
                 ),
             )
             .await?;
+            project.canonical.clone()
         }
-        Some(current) if existing.as_deref() == Some(current) => {
+        Some(current) if existing.as_deref() == Some(current.as_str()) => {
             if replace {
                 tx.execute(
                     "UPDATE project SET worktree = ?2, vcs = ?3, time_archived = NULL
@@ -275,15 +278,18 @@ async fn upsert_project(db: &Db, project: &ResolvedProject) -> Result<()> {
                     ),
                 )
                 .await?;
+                project.canonical.clone()
             } else {
                 tx.execute(
                     "UPDATE project SET vcs = ?2, time_archived = NULL WHERE id = ?1",
                     (project.id.as_str(), project.vcs.as_deref()),
                 )
                 .await?;
+                PathBuf::from(current)
             }
         }
-        Some(_) => {}
-    }
-    tx.commit().await
+        Some(current) => PathBuf::from(current),
+    };
+    tx.commit().await?;
+    Ok(persisted)
 }
