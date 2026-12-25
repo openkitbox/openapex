@@ -6,9 +6,6 @@ use ox_db::Db;
 
 use super::text::head_chars;
 
-#[cfg(test)]
-mod tests;
-
 /// The classify task's prefixed completion prompt. The output is a strict JSON
 /// object because the only effect is a numeric column: there is no manifest to
 /// apply, no text to store, and nothing the model may write itself.

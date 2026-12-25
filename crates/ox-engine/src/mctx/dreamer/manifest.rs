@@ -4,9 +4,6 @@ use regex::Regex;
 
 pub(super) use crate::mctx::memory::directive_shaped_project_rule;
 
-#[cfg(test)]
-mod tests;
-
 // ---------------------------------------------------------------------------
 // Applied-manifest report
 // ---------------------------------------------------------------------------

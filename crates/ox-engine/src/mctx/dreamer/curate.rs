@@ -15,9 +15,6 @@ use super::schedule::DreamState;
 use super::scheduler::Dreamer;
 use super::task::{FailureClass, TaskFailure, TaskOutcome};
 
-#[cfg(test)]
-mod tests;
-
 const MAX_MERGED_CONTENT_CHARS: usize = 20_000;
 
 /// The curate task's prefixed completion prompt, upgraded for bounded

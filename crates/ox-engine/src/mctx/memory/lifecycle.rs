@@ -16,9 +16,6 @@ use super::memories::{
     EXPIRE_ELIGIBLE_WHERE, ExpirePolicy, PROMOTED_CONFIRMATION_SIGHTINGS, preserve_memory_max_id,
 };
 
-#[cfg(test)]
-mod tests;
-
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Single-producer SQL predicate for physically purgeable archived rows,

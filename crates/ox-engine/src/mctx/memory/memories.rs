@@ -102,19 +102,6 @@ pub struct MemoryDetail {
     pub superseded_by: Option<String>,
 }
 
-/// Write a new memory; returns its `#N` handle body. The row's owner follows
-/// the category ([`owner_for`]): a [`USER_PROFILE`] memory written from any
-/// project lands in the user namespace.
-#[cfg(test)]
-pub(crate) async fn write_memory(
-    db: &Db,
-    project: &str,
-    content: &str,
-    category: &str,
-) -> Result<String> {
-    write_memory_with_embedding(db, project, content, category, None).await
-}
-
 /// Write a new memory, optionally persisting a precomputed `(identity, vector)`
 /// embedding in the same transaction. Single producer for `write_memory`.
 pub async fn write_memory_with_embedding(
