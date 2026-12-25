@@ -27,8 +27,11 @@ use opencode_tui::Route;
 use opencode_tui::app::Roots;
 use opencode_tui::plugins::host::External;
 
+mod config;
 mod follow;
 mod service;
+#[cfg(test)]
+mod tests;
 
 use follow::Follow;
 pub use service::Endpoint;
@@ -69,9 +72,9 @@ pub fn run(options: TuiOptions) -> Result<()> {
         None => ensure_service()?,
     };
     let paths = Paths::from_env().context("failed to resolve the client's paths")?;
-    let config = Resolved::new(CliConfig::new(&paths).get().unwrap_or_default(), |name| {
-        std::env::var(name).ok()
-    });
+    let cli_config = CliConfig::new(&paths);
+    let info = config::load_with_defaults(&cli_config);
+    let config = Resolved::new(info, |name| std::env::var(name).ok());
     // Requests go through a transport that finds the service again when one
     // fails, starting a replacement when it died; the plain HTTP transport it
     // forwards to is built the usual way. An explicit `--server` is the user's
