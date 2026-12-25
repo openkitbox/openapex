@@ -1,6 +1,6 @@
 use salvo::prelude::*;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Number, Value, json};
 
 use ox_schema::event::SessionEventData;
 use ox_schema::support::ModelRef;
@@ -19,7 +19,26 @@ use crate::api::state;
 #[derive(Default, Deserialize)]
 struct ViewBody {
     #[serde(default)]
-    idle: Option<i64>,
+    idle: Option<Number>,
+}
+
+/// Upstream `SessionViewInput.idle` is `f64`, so clients serialize whole-number
+/// epoch-millisecond timestamps as JSON floats (for example `1766675723034.0`).
+/// Accept both JSON integers and finite integral floats in `i64` range.
+fn parse_idle(number: &Number) -> Option<i64> {
+    if let Some(value) = number.as_i64() {
+        return Some(value);
+    }
+    let value = number.as_f64()?;
+    if !value.is_finite() || value.fract() != 0.0 {
+        return None;
+    }
+    // `i64::MAX as f64` rounds up to 2^63, so `<` guarantees `value as i64`
+    // stays strictly within `i64` bounds without saturation.
+    if !(i64::MIN as f64..i64::MAX as f64).contains(&value) {
+        return None;
+    }
+    Some(value as i64)
 }
 
 #[handler] // operation_id: session.view
@@ -34,8 +53,12 @@ pub(crate) async fn view(req: &mut Request, depot: &mut Depot, res: &mut Respons
     let Some(body) = parse_body::<ViewBody>(req, res).await else {
         return;
     };
-    let Some(idle) = body.idle else {
+    let Some(idle_number) = body.idle else {
         invalid_request(res, "Missing idle");
+        return;
+    };
+    let Some(idle) = parse_idle(&idle_number) else {
+        invalid_request(res, "Invalid idle");
         return;
     };
 
