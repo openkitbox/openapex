@@ -8,19 +8,27 @@ fn engineering_rules_once_per_role_and_only_the_assigned_workflow() {
         let text = prompt::system_static(&[], agent);
         let id = agent.id;
         println!("{id}: {} B", text.len());
+        assert_eq!(
+            text.matches(super::ENGINEERING_RULES).count(),
+            1,
+            "{id}: shared engineering rules must be assembled once",
+        );
         for rule in [
             "Single producer (highest priority)",
             "low-coupling and high-cohesion",
-            "smallest design",
-            "Define module boundaries",
+            "Use the smallest design that works.",
+            "Define boundaries before editing",
             "Minimize deep copies",
-            "One responsibility per file",
-            "501-800",
-            "801-1000",
-            "above 1000",
-            "Keep tests, mocks, fixtures and test helpers in separate files",
+            "one authority and one writer",
+            "Resolve conflicts in this order:",
+            "When documentation conflicts with consistent code",
+            "mechanical gate",
+            "Keep tests, mocks, fixtures, and helpers separate",
         ] {
             assert_eq!(text.matches(rule).count(), 1, "{id}: {rule}");
+        }
+        for obsolete in ["all seven Engineering standards", "501-800", "801-1000"] {
+            assert!(!text.contains(obsolete), "{id} still contains: {obsolete}");
         }
         for (heading, expected) in [
             ("# Development workflow", id == "apex"),
