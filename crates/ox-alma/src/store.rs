@@ -11,7 +11,8 @@ use anyhow::{Context as _, Result};
 use serde_json::{Map, Value, json};
 
 use ox_db::Db;
-use ox_schema::message::Message as OxMessage;
+use ox_schema::inbox::UserPayload;
+use ox_schema::message::{Message as OxMessage, TimeCreated};
 use ox_tools::live_tool_metadata::LiveToolMetadata;
 
 /// Projection of a row in `ox`'s `session_v2` table.
@@ -41,6 +42,15 @@ pub struct ProjectRecord {
     pub worktree: String,
     pub vcs: Option<String>,
     pub time_active: i64,
+}
+
+/// Narrow lookup locating the owning session and staged revert state for a
+/// `session_message` row.
+#[derive(Debug, Clone)]
+pub struct MessageSessionRecord {
+    pub session_id: String,
+    pub directory: String,
+    pub revert: Option<String>,
 }
 
 const SESSION_SQL_COLUMNS: &str = "id, project_id, parent_id, agent, model, \
@@ -81,6 +91,40 @@ pub async fn list_sessions(db: &Db, limit: i64) -> Result<Vec<SessionRecord>> {
     while let Some(row) = rows.next().await? {
         out.push(map_session(&row)?);
     }
+    Ok(out)
+}
+
+/// List sorted distinct non-archived root session IDs belonging to any of
+/// `project_ids`.
+pub async fn root_session_ids_for_projects(db: &Db, project_ids: &[String]) -> Result<Vec<String>> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = db.acquire().await?;
+    let mut out = Vec::new();
+    for chunk in project_ids.chunks(500) {
+        let placeholders = (1..=chunk.len())
+            .map(|n| format!("?{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT DISTINCT id FROM session_v2 \
+             WHERE time_archived IS NULL AND parent_id IS NULL \
+             AND project_id IN ({placeholders}) \
+             ORDER BY id ASC"
+        );
+        let params: Vec<ox_db::turso::Value> = chunk
+            .iter()
+            .map(|id| ox_db::turso::Value::Text(id.clone()))
+            .collect();
+        let mut stmt = conn.prepare(&sql).await?;
+        let mut rows = stmt.query(params).await?;
+        while let Some(row) = rows.next().await? {
+            out.push(row.get::<String>(0)?);
+        }
+    }
+    out.sort();
+    out.dedup();
     Ok(out)
 }
 
@@ -167,6 +211,81 @@ pub async fn load_message(
         message_id,
     )
     .await
+}
+
+/// Look up the owning session (plus its directory and staged revert JSON) for
+/// `message_id` in `session_message`.
+pub async fn find_message_session(
+    db: &Db,
+    message_id: &str,
+) -> Result<Option<MessageSessionRecord>> {
+    let conn = db.acquire().await?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, s.directory, s.revert \
+             FROM session_message m \
+             JOIN session_v2 s ON s.id = m.session_id \
+             WHERE m.id = ?1 \
+             ORDER BY m.seq DESC LIMIT 1",
+        )
+        .await?;
+    let Some(row) = ox_db::optional(&mut stmt, (message_id,)).await? else {
+        return Ok(None);
+    };
+    Ok(Some(MessageSessionRecord {
+        session_id: row.get(0)?,
+        directory: row.get(1)?,
+        revert: row.get(2)?,
+    }))
+}
+
+/// Return whether `session_id` has an in-flight compaction either running in
+/// `session_message` or queued in `session_inbox`.
+pub async fn has_in_flight_compaction(db: &Db, session_id: &str) -> Result<bool> {
+    let conn = db.acquire().await?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT EXISTS(\
+                 SELECT 1 FROM session_message \
+                 WHERE session_id = ?1 AND type = 'compaction' \
+                   AND json_extract(data, '$.status') = 'running'\
+             ) OR EXISTS(\
+                 SELECT 1 FROM session_inbox \
+                 WHERE session_id = ?1 AND type = 'compaction'\
+             )",
+        )
+        .await?;
+    let row = stmt.query_row([session_id]).await?;
+    Ok(row.get::<i64>(0)? != 0)
+}
+
+/// Load a pending user inbox row by ID within a session (before `InboxDelivered`
+/// promotes it to `session_message`), decoded as an [`OxMessage::User`].
+pub async fn load_pending_user_inbox_message(
+    db: &Db,
+    session_id: &str,
+    inbox_id: &str,
+) -> Result<Option<OxMessage>> {
+    let conn = db.acquire().await?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT payload, time_created FROM session_inbox \
+             WHERE session_id = ?1 AND id = ?2 AND type = 'user'",
+        )
+        .await?;
+    let Some(row) = ox_db::optional(&mut stmt, (session_id, inbox_id)).await? else {
+        return Ok(None);
+    };
+    let raw_payload: String = row.get(0)?;
+    let created: i64 = row.get(1)?;
+    let payload: UserPayload =
+        serde_json::from_str(&raw_payload).context("decode session_inbox.payload")?;
+    Ok(Some(OxMessage::User {
+        id: inbox_id.to_owned(),
+        metadata: payload.metadata,
+        time: TimeCreated { created },
+        prompt: payload.prompt,
+    }))
 }
 
 /// List non-archived projects ordered by most recently active first.

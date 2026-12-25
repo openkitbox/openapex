@@ -10,6 +10,7 @@ dashmap.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
 libc.workspace = true
+ox-automation.workspace = true
 ox-core.workspace = true
 ox-db.workspace = true
 ox-engine.workspace = true

@@ -1,11 +1,11 @@
-//! The rows a quiet checkpoint stands in for, and a fingerprint of them.
+//! The rows a checkpoint stands in for, and a fingerprint of them.
 //!
-//! A background fold reads a stretch of `session_message` and then spends
-//! seconds to minutes summarizing it. By the time it publishes, the session has
-//! almost always moved on: assistant rows, idle rows and tool rows all land
-//! while the fold runs. Guarding the publish on the session's whole
-//! `event_sequence` watermark therefore discarded nearly every fold that was
-//! worth doing.
+//! A background fold or visible compaction reads a stretch of `session_message`
+//! and then spends seconds to minutes summarizing it. By the time it publishes,
+//! the session has almost always moved on: assistant rows, idle rows and tool
+//! rows all land while the fold runs. Guarding the publish on the session's
+//! whole `event_sequence` watermark therefore discarded nearly every fold that
+//! was worth doing.
 //!
 //! Strict checkpoints replace everything before their physical position. Their
 //! guard must still reject *any* row past the last read. A marked checkpoint
@@ -22,7 +22,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 /// Reserved provider-state key: inclusive physical ordinal of the last
-/// ordinary row replaced by this quiet checkpoint.
+/// ordinary row replaced by this checkpoint.
 pub const COVERED_THROUGH: &str = "ox.fold.covered-through.v1";
 
 /// Add a prefix boundary without replacing other provider or pending markers.
@@ -47,14 +47,17 @@ pub fn covered_through(physical: i64, checkpoint: &Value) -> anyhow::Result<i64>
     let seq = marker.as_i64().context("invalid checkpoint coverage")?;
     ensure!(
         checkpoint["status"] == "completed"
-            && checkpoint["reason"] == "idle"
+            && matches!(
+                checkpoint["reason"].as_str(),
+                Some("idle" | "manual" | "auto")
+            )
             && (0..physical).contains(&seq),
         "invalid checkpoint coverage"
     );
     Ok(seq)
 }
 
-/// The `session_message` rows a quiet checkpoint stands in for.
+/// The `session_message` rows a checkpoint stands in for.
 pub struct CheckpointWindow {
     boundary: Boundary,
     /// The interval read first. A window always holds at least one, so this is

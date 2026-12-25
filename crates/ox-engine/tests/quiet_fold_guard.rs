@@ -194,23 +194,339 @@ async fn a_marker_cannot_turn_a_strict_window_into_a_prefix() {
     assert_eq!(event_watermark(&db).await, Some(EVENT_WATERMARK));
 }
 
+fn visible_fold(reason: CompactionReason, covered: Option<i64>) -> SessionEventData {
+    let provider_state = covered.map(|seq| {
+        let mut state = ox_schema::message::ProviderState::new();
+        checkpoint_window::set_covered_through(&mut state, seq).expect("valid coverage seq");
+        state
+    });
+    SessionEventData::CompactionEnded {
+        session_id: SESSION.to_string(),
+        reason,
+        model: None,
+        provider_state,
+        provider_context: None,
+        text: "visible summary of turns 5..6".to_string(),
+        recent: String::new(),
+        cost: None,
+        tokens: None,
+    }
+}
+
+async fn latest_compaction_row(db: &Db) -> (i64, serde_json::Value) {
+    let conn = db.acquire().await.expect("connection pool");
+    let mut rows = conn
+        .query(
+            "SELECT seq, data FROM session_message
+             WHERE session_id = ?1 AND type = 'compaction'
+             ORDER BY seq DESC LIMIT 1",
+            [SESSION],
+        )
+        .await
+        .expect("query latest compaction row");
+    let row = rows
+        .next()
+        .await
+        .expect("query latest compaction row")
+        .expect("compaction row must exist");
+    let seq = row.get::<i64>(0).expect("seq column");
+    let raw = row.get::<String>(1).expect("data column");
+    let data: serde_json::Value = serde_json::from_str(&raw).expect("decode compaction row JSON");
+    (seq, data)
+}
+
 #[test]
-fn only_valid_idle_markers_move_the_checkpoint_boundary() {
+fn only_valid_completed_markers_move_the_checkpoint_boundary() {
     let mut row = serde_json::json!({"status":"completed","reason":"idle"});
     assert_eq!(checkpoint_window::covered_through(21, &row).unwrap(), 21);
     let mut state = ox_schema::message::ProviderState::new();
     checkpoint_window::set_covered_through(&mut state, 7).unwrap();
     row["providerState"] = state.into_iter().collect();
     assert_eq!(row["providerState"]["ox.fold.covered-through.v1"], 7);
-    assert_eq!(checkpoint_window::covered_through(21, &row).unwrap(), 7);
-    assert!(checkpoint_window::covered_through(7, &row).is_err());
+    for reason in ["idle", "manual", "auto"] {
+        row["reason"] = reason.into();
+        assert_eq!(
+            checkpoint_window::covered_through(21, &row).unwrap(),
+            7,
+            "completed {reason} checkpoint should accept valid coverage marker"
+        );
+        assert!(
+            checkpoint_window::covered_through(7, &row).is_err(),
+            "coverage must be strictly less than physical seq for {reason}"
+        );
+    }
+    for bad_reason in ["other", ""] {
+        row["reason"] = bad_reason.into();
+        assert!(
+            checkpoint_window::covered_through(21, &row).is_err(),
+            "unknown reason {bad_reason:?} must be rejected"
+        );
+    }
+    row["reason"] = serde_json::Value::Null;
+    assert!(
+        checkpoint_window::covered_through(21, &row).is_err(),
+        "missing reason must be rejected"
+    );
     row["reason"] = "manual".into();
-    assert!(checkpoint_window::covered_through(21, &row).is_err());
+    for bad_status in ["running", "failed"] {
+        row["status"] = bad_status.into();
+        assert!(
+            checkpoint_window::covered_through(21, &row).is_err(),
+            "non-completed status {bad_status} must be rejected"
+        );
+    }
+    row["status"] = "completed".into();
     row["reason"] = "idle".into();
     for bad in [serde_json::Value::Null, (-1).into(), "7".into(), 22.into()] {
         row["providerState"][checkpoint_window::COVERED_THROUGH] = bad;
         assert!(checkpoint_window::covered_through(21, &row).is_err());
     }
+    row["providerState"] = "not-an-object".into();
+    assert!(
+        checkpoint_window::covered_through(21, &row).is_err(),
+        "non-object providerState must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn visible_checkpoint_settles_running_compaction_persists_marker_and_broadcasts() {
+    for reason in [CompactionReason::Manual, CompactionReason::Auto] {
+        let db = seeded_session().await;
+        let bus = EventBus::new(db.clone());
+        let mut rx = bus.subscribe();
+
+        bus.publish(SessionEventData::CompactionStarted {
+            session_id: SESSION.to_string(),
+            reason,
+            recent: String::new(),
+            input_id: None,
+        })
+        .await
+        .expect("start visible compaction");
+        let started = rx.try_recv().expect("started broadcast");
+        assert_eq!(started.kind, "session.compaction.started");
+        assert_eq!(count_rows(&db, "compaction", Some("running")).await, 1);
+
+        let (window, _) = CheckpointWindow::read_prefix(&db, SESSION, 0, 6, |_| true)
+            .await
+            .expect("read prefix")
+            .expect("prefix window");
+        assert_eq!(window.covered_through(), Some(6));
+
+        let published = bus
+            .publish_visible_checkpoint(visible_fold(reason, Some(6)), &window)
+            .await
+            .expect("publish visible checkpoint");
+        assert!(
+            published,
+            "visible checkpoint for {reason:?} must settle running compaction"
+        );
+
+        assert_eq!(count_rows(&db, "compaction", Some("running")).await, 0);
+        assert_eq!(count_rows(&db, "compaction", Some("completed")).await, 1);
+
+        let (seq, row) = latest_compaction_row(&db).await;
+        assert_eq!(row["status"], "completed");
+        assert_eq!(
+            row["providerState"][checkpoint_window::COVERED_THROUGH],
+            6,
+            "providerState must persist COVERED_THROUGH"
+        );
+        assert_eq!(
+            checkpoint_window::covered_through(seq, &row).expect("valid visible coverage"),
+            6
+        );
+
+        let ended = rx.try_recv().expect("visible checkpoint must broadcast");
+        assert_eq!(ended.kind, "session.compaction.ended");
+        assert_eq!(
+            ended.data["providerState"][checkpoint_window::COVERED_THROUGH],
+            6
+        );
+
+        // Next prefix fold starts cleanly from the visible checkpoint's logical boundary.
+        let (next, rows) = CheckpointWindow::read_prefix(&db, SESSION, 0, seq, |_| true)
+            .await
+            .expect("next prefix")
+            .expect("next prefix window");
+        assert_eq!(next.range(), (6, 7));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, 6);
+        assert_eq!(rows[1].0, 7);
+    }
+}
+
+#[tokio::test]
+async fn visible_checkpoint_returns_false_without_broadcast_or_settlement_on_mismatch() {
+    let db = seeded_session().await;
+    let bus = EventBus::new(db.clone());
+    let mut rx = bus.subscribe();
+
+    bus.publish(SessionEventData::CompactionStarted {
+        session_id: SESSION.to_string(),
+        reason: CompactionReason::Manual,
+        recent: String::new(),
+        input_id: None,
+    })
+    .await
+    .expect("start visible compaction");
+    let _ = rx.try_recv().expect("drain started event");
+
+    let (window, _) = CheckpointWindow::read_prefix(&db, SESSION, 0, 6, |_| true)
+        .await
+        .expect("read prefix")
+        .expect("prefix window");
+
+    // Wrong coverage marker must fail closed without settling or broadcasting.
+    let watermark = event_watermark(&db).await;
+    let events_before = bus.event_log(SESSION, -1, 100).await.unwrap().len();
+    assert!(
+        !bus.publish_visible_checkpoint(visible_fold(CompactionReason::Manual, Some(5)), &window)
+            .await
+            .expect("mismatched marker returns Ok(false)"),
+        "mismatched coverage marker must return Ok(false)"
+    );
+    assert!(rx.try_recv().is_err(), "refused publish must not broadcast");
+    assert_eq!(count_rows(&db, "compaction", Some("running")).await, 1);
+    assert_eq!(count_rows(&db, "compaction", Some("completed")).await, 0);
+    assert_eq!(event_watermark(&db).await, watermark);
+    assert_eq!(
+        bus.event_log(SESSION, -1, 100).await.unwrap().len(),
+        events_before
+    );
+
+    // Mutating a row inside the prefix invalidates the window.
+    db.acquire()
+        .await
+        .unwrap()
+        .execute("UPDATE session_message SET data = '{}' WHERE seq = 6", ())
+        .await
+        .unwrap();
+    assert!(
+        !bus.publish_visible_checkpoint(visible_fold(CompactionReason::Manual, Some(6)), &window)
+            .await
+            .expect("mutated prefix returns Ok(false)"),
+        "mutated prefix must return Ok(false)"
+    );
+    assert!(rx.try_recv().is_err(), "refused publish must not broadcast");
+    assert_eq!(count_rows(&db, "compaction", Some("running")).await, 1);
+    assert_eq!(count_rows(&db, "compaction", Some("completed")).await, 0);
+    assert_eq!(event_watermark(&db).await, watermark);
+    assert_eq!(
+        bus.event_log(SESSION, -1, 100).await.unwrap().len(),
+        events_before
+    );
+
+    // Missing session also fails closed without broadcasting.
+    let db_deleted = seeded_session().await;
+    let bus_deleted = EventBus::new(db_deleted.clone());
+    let mut rx_deleted = bus_deleted.subscribe();
+    let (window_deleted, _) = CheckpointWindow::read_prefix(&db_deleted, SESSION, 0, 6, |_| true)
+        .await
+        .expect("read prefix")
+        .expect("prefix window");
+    db_deleted
+        .acquire()
+        .await
+        .unwrap()
+        .execute("DELETE FROM session_v2 WHERE id = ?1", [SESSION])
+        .await
+        .unwrap();
+    assert!(
+        !bus_deleted
+            .publish_visible_checkpoint(
+                visible_fold(CompactionReason::Auto, Some(6)),
+                &window_deleted,
+            )
+            .await
+            .expect("missing session returns Ok(false)"),
+        "missing session must return Ok(false)"
+    );
+    assert!(rx_deleted.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn visible_checkpoint_rejects_idle_and_non_compaction_events() {
+    let db = seeded_session().await;
+    let bus = EventBus::new(db.clone());
+    let mut rx = bus.subscribe();
+    let (window, _) = CheckpointWindow::read_prefix(&db, SESSION, 0, 6, |_| true)
+        .await
+        .expect("read prefix")
+        .expect("prefix window");
+
+    assert!(
+        bus.publish_visible_checkpoint(marked_fold(6), &window)
+            .await
+            .is_err(),
+        "visible checkpoint must reject Idle compaction"
+    );
+    assert!(
+        bus.publish_visible_checkpoint(
+            SessionEventData::CompactionStarted {
+                session_id: SESSION.to_string(),
+                reason: CompactionReason::Manual,
+                recent: String::new(),
+                input_id: None,
+            },
+            &window,
+        )
+        .await
+        .is_err(),
+        "visible checkpoint must reject CompactionStarted"
+    );
+    assert!(
+        bus.publish_visible_checkpoint(
+            SessionEventData::SessionRenamed {
+                session_id: SESSION.to_string(),
+                title: "nope".to_string(),
+            },
+            &window,
+        )
+        .await
+        .is_err(),
+        "visible checkpoint must reject non-compaction events"
+    );
+
+    assert!(rx.try_recv().is_err());
+    assert_eq!(count_rows(&db, "compaction", None).await, 0);
+    assert_eq!(event_watermark(&db).await, Some(EVENT_WATERMARK));
+}
+
+#[tokio::test]
+async fn unguarded_publish_rejects_visible_compaction_carrying_coverage_marker() {
+    let db = seeded_session().await;
+    let bus = EventBus::new(db.clone());
+    let mut rx = bus.subscribe();
+
+    for reason in [CompactionReason::Manual, CompactionReason::Auto] {
+        assert!(
+            bus.publish(visible_fold(reason, Some(6))).await.is_err(),
+            "unguarded publish must reject {reason:?} compaction with COVERED_THROUGH"
+        );
+        assert!(
+            bus.publish_as(visible_fold(reason, Some(6)), "evt_guarded".to_string())
+                .await
+                .is_err(),
+            "unguarded publish_as must reject {reason:?} compaction with COVERED_THROUGH"
+        );
+        assert!(
+            bus.publish_with_created(visible_fold(reason, Some(6)))
+                .await
+                .is_err(),
+            "unguarded publish_with_created must reject {reason:?} compaction with COVERED_THROUGH"
+        );
+        assert!(
+            bus.publish_quiet(visible_fold(reason, Some(6)))
+                .await
+                .is_err(),
+            "unguarded publish_quiet must reject {reason:?} compaction with COVERED_THROUGH"
+        );
+    }
+
+    assert!(rx.try_recv().is_err());
+    assert_eq!(count_rows(&db, "compaction", None).await, 0);
+    assert_eq!(event_watermark(&db).await, Some(EVENT_WATERMARK));
 }
 
 #[tokio::test]

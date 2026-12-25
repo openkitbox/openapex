@@ -88,7 +88,7 @@ pub(crate) const PROMOTED_CONFIRMATION_SIGHTINGS: i64 = 2;
 
 /// One memory as `get` reads it (every status).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MemoryDetail {
+pub struct MemoryDetail {
     /// `#N` handle body.
     pub id: String,
     /// One of [`CATEGORIES`](super::CATEGORIES).
@@ -141,7 +141,7 @@ pub async fn write_memory_with_embedding(
 
 /// Outcome of an atomic deduplicated `ctx_memory write`.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum WriteMemoryOutcome {
+pub enum WriteMemoryOutcome {
     /// Exact normalized duplicate found; its `updated_at` was bumped.
     ExactDuplicate { id: String },
     /// Semantic near-duplicate found; no row was inserted.
@@ -156,11 +156,46 @@ pub(crate) enum WriteMemoryOutcome {
     Inserted { id: String },
 }
 
+/// Deduplicate and write a memory, computing an optional embedding from the
+/// redacted content BEFORE opening `WriteTx` so network I/O never holds the
+/// database write gate. Single producer shared by `ctx_memory` and HTTP layers.
+/// Returns `(outcome, was_redacted)`.
+pub async fn write_memory_with_embedder(
+    db: &Db,
+    embedder: Option<&crate::mctx::embed::Embedder>,
+    project: &str,
+    content: &str,
+    category: &str,
+    now: i64,
+) -> Result<(WriteMemoryOutcome, bool)> {
+    let redacted = redact::redact_secrets(content);
+    let was_redacted = matches!(redacted, std::borrow::Cow::Owned(_));
+    let vector = match embedder {
+        Some(embedder) => match embedder.embed_documents(&[redacted.as_ref()]).await {
+            Ok(mut vectors) => vectors.pop(),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "embed memory failed before write dedup; falling back to exact dedup"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let emb_ref = embedder
+        .zip(vector.as_deref())
+        .map(|(embedder, vector)| (embedder.identity(), vector));
+    let outcome =
+        write_memory_deduped(db, project, redacted.as_ref(), category, emb_ref, now).await?;
+    Ok((outcome, was_redacted))
+}
+
 /// Deduplicate and write a memory inside a single `WriteTx` so concurrent
 /// writers cannot race between the active-row scan and the insert/touch.
 /// Any `embedding` must be computed before calling this function; never hold
 /// `WriteTx` across network I/O.
-pub(crate) async fn write_memory_deduped(
+pub async fn write_memory_deduped(
     db: &Db,
     project: &str,
     content: &str,
@@ -465,7 +500,7 @@ pub async fn insert_promoted_with_embedding(
 /// A recategorization is confined to the row's owner: a new category whose
 /// owner ([`owner_for`]) differs from the row's matches nothing, so a project
 /// fact cannot be turned into a user observation (or back) by rewording.
-pub(crate) async fn update_memory(
+pub async fn update_memory(
     db: &Db,
     project: &str,
     id: &str,
@@ -520,7 +555,7 @@ const STATUS_IN_REACH_SQL: &str =
 
 /// Archive the given memories (any status may be given; already-archived
 /// rows are left alone). Returns the ids that were actually archived.
-pub(crate) async fn archive_memories(
+pub async fn archive_memories(
     db: &Db,
     project: &str,
     ids: &[String],
@@ -1051,11 +1086,7 @@ pub async fn archive_duplicates(
 
 /// Fetch memories by id in every status, in the requested order (unknown
 /// ids are skipped).
-pub(crate) async fn get_memories(
-    db: &Db,
-    project: &str,
-    ids: &[String],
-) -> Result<Vec<MemoryDetail>> {
+pub async fn get_memories(db: &Db, project: &str, ids: &[String]) -> Result<Vec<MemoryDetail>> {
     let context = format!("get memories for project {project}");
     let (own, user) = owner_match(project);
     let result: Result<Vec<MemoryDetail>> = async {
@@ -1096,7 +1127,7 @@ pub(crate) async fn get_memories(
 
 /// Every active memory of `owner` (a project, or [`USER_SCOPE`]), ids
 /// ascending (the renderer applies category order).
-pub(crate) async fn active_memories(db: &Db, owner: &str) -> Result<Vec<MemoryRow>> {
+pub async fn active_memories(db: &Db, owner: &str) -> Result<Vec<MemoryRow>> {
     let context = format!("read active memories for {owner}");
     let result: Result<Vec<MemoryRow>> = async {
         let conn = db.acquire().await?;
@@ -1133,7 +1164,7 @@ pub(crate) async fn active_memories(db: &Db, owner: &str) -> Result<Vec<MemoryRo
 
 /// The user's active profile memories: what [`active_memories`] reads for
 /// [`USER_SCOPE`], named so a caller cannot pass a directory by mistake.
-pub(crate) async fn user_profile(db: &Db) -> Result<Vec<MemoryRow>> {
+pub async fn user_profile(db: &Db) -> Result<Vec<MemoryRow>> {
     active_memories(db, USER_SCOPE).await
 }
 
@@ -1583,7 +1614,7 @@ pub(crate) async fn embedded_memories(
 
 /// Owners with active memories, ascending. Only pool-hygiene tasks use this
 /// enumeration; note and retrospective owners come from their own inputs.
-pub(crate) async fn projects_with_active_memories(db: &Db) -> Result<Vec<String>> {
+pub async fn projects_with_active_memories(db: &Db) -> Result<Vec<String>> {
     let result: Result<Vec<String>> = async {
         let conn = db.acquire().await?;
         let mut stmt = conn

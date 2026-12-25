@@ -18,6 +18,7 @@ use crate::projector::{PostCommit, project};
 use ox_db::Db;
 use ox_schema::event::{DurableEnvelope, EventEnvelope, SessionEventData};
 use ox_schema::id;
+use ox_schema::message::CompactionReason;
 use ox_schema::support::{Finite, LocationRef, TokenUsage};
 
 /// Convert a typed event into its broadcast form with every string value
@@ -165,6 +166,25 @@ fn now_millis() -> i64 {
 struct PendingDurable {
     data: SessionEventData,
     event_id: Option<String>,
+}
+
+/// Ownership policy verified before a checkpoint-guarded publish commits.
+#[derive(Clone, Copy)]
+enum CheckpointPublishMode {
+    /// Background idle fold: requires the session to exist and have no
+    /// in-flight `running` compaction row.
+    Quiet,
+    /// Foreground manual/auto compaction: requires the session to exist, and
+    /// allows the in-flight `running` compaction row that `CompactionEnded`
+    /// settles.
+    Visible,
+}
+
+/// Checkpoint window and ownership policy verified inside the durable write
+/// transaction.
+struct CheckpointGuard<'a> {
+    window: &'a CheckpointWindow,
+    mode: CheckpointPublishMode,
 }
 
 /// An event bus with per-aggregate durable sequencing and broadcast.
@@ -361,7 +381,7 @@ impl EventBus {
         if !matches!(
             &data,
             SessionEventData::CompactionEnded {
-                reason: ox_schema::message::CompactionReason::Idle,
+                reason: CompactionReason::Idle,
                 cost: None,
                 tokens: None,
                 ..
@@ -377,7 +397,46 @@ impl EventBus {
                 event_id: None,
             }],
             false,
-            Some(window),
+            Some(CheckpointGuard {
+                window,
+                mode: CheckpointPublishMode::Quiet,
+            }),
+        )
+        .await
+        .map(|created| created.is_some())
+    }
+
+    /// Publish a visible (manual or auto) checkpoint only while its inputs
+    /// remain unchanged and the session still exists. An in-flight `running`
+    /// compaction row is allowed because `CompactionEnded` settles it, and the
+    /// committed event is broadcast to live subscribers. Guard, projection and
+    /// append share one transaction.
+    pub async fn publish_visible_checkpoint(
+        &self,
+        data: SessionEventData,
+        window: &CheckpointWindow,
+    ) -> Result<bool> {
+        if !matches!(
+            &data,
+            SessionEventData::CompactionEnded {
+                reason: CompactionReason::Manual | CompactionReason::Auto,
+                ..
+            }
+        ) {
+            return Err(anyhow!(
+                "visible checkpoint requires a manual or auto compaction"
+            ));
+        }
+        self.publish_batch_durable(
+            [PendingDurable {
+                data,
+                event_id: None,
+            }],
+            true,
+            Some(CheckpointGuard {
+                window,
+                mode: CheckpointPublishMode::Visible,
+            }),
         )
         .await
         .map(|created| created.is_some())
@@ -417,19 +476,19 @@ impl EventBus {
         &'a self,
         events: [PendingDurable; N],
         fanout: bool,
-        checkpoint_window: Option<&'a CheckpointWindow>,
+        checkpoint_guard: Option<CheckpointGuard<'a>>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<i64>>> + Send + 'a>> {
         Box::pin(async move {
             if events.is_empty() {
                 bail!("durable batch must contain at least one event");
             }
-            if checkpoint_window.is_some() && events.len() != 1 {
+            if checkpoint_guard.is_some() && events.len() != 1 {
                 bail!("checkpoint guard only supports a single event");
             }
 
             let mut aggregate_id: Option<&str> = None;
             for pending in &events {
-                if checkpoint_window.is_none() && coverage_marker(&pending.data).is_some() {
+                if checkpoint_guard.is_none() && coverage_marker(&pending.data).is_some() {
                     bail!("a marked checkpoint requires a verified prefix");
                 }
                 let kind = pending.data.kind();
@@ -462,32 +521,35 @@ impl EventBus {
             // model it feeds must not be able to disagree.
             let tx = self.db.begin().await?;
 
-            if let Some(window) = checkpoint_window {
+            if let Some(guard) = checkpoint_guard {
                 let coverage = events
                     .first()
                     .and_then(|pending| coverage_marker(&pending.data));
-                let session_offers_publish = {
-                    let mut rows = tx
-                        .query(
-                            "SELECT EXISTS (SELECT 1 FROM session_v2 WHERE id = ?1)
+                let ownership_sql = match guard.mode {
+                    CheckpointPublishMode::Quiet => {
+                        "SELECT EXISTS (SELECT 1 FROM session_v2 WHERE id = ?1)
                        AND NOT EXISTS (SELECT 1 FROM session_message
                          WHERE session_id = ?1 AND type = 'compaction'
-                           AND json_extract(data, '$.status') = 'running')",
-                            [aggregate_id.as_str()],
-                        )
-                        .await?;
+                           AND json_extract(data, '$.status') = 'running')"
+                    }
+                    CheckpointPublishMode::Visible => {
+                        "SELECT EXISTS (SELECT 1 FROM session_v2 WHERE id = ?1)"
+                    }
+                };
+                let session_offers_publish = {
+                    let mut rows = tx.query(ownership_sql, [aggregate_id.as_str()]).await?;
                     rows.next()
                         .await?
                         .context("checkpoint guard returned no row")?
                         .get::<i64>(0)?
                         != 0
                 };
-                let summarized_rows_unchanged =
-                    session_offers_publish && window.matches(&tx, &aggregate_id, coverage).await?;
+                let summarized_rows_unchanged = session_offers_publish
+                    && guard.window.matches(&tx, &aggregate_id, coverage).await?;
                 if !summarized_rows_unchanged {
                     tx.rollback()
                         .await
-                        .context("discard quiet checkpoint whose summarized rows changed")?;
+                        .context("discard checkpoint whose summarized rows changed")?;
                     return Ok(None);
                 }
             }

@@ -35,6 +35,7 @@
 //! copies it once into an `Arc<str>`; the `file:` path encodes the bytes once.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::Path;
@@ -60,10 +61,18 @@ const SNIFF_BASE64_CHARS: usize = 32;
 /// client-facing text; `label` names the attachment (bounded, never
 /// data-URL bytes).
 #[derive(Debug)]
-pub(crate) struct AttachmentError {
+pub struct AttachmentError {
     pub label: String,
     pub message: String,
 }
+
+impl fmt::Display for AttachmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AttachmentError {}
 
 impl AttachmentError {
     fn new(label: &str, message: String) -> Self {
@@ -105,7 +114,7 @@ fn charge(used: &mut usize, bytes: usize, label: &str) -> Result<(), AttachmentE
 
 /// Materialize every input, stopping at the first failure. Blocking file I/O:
 /// call from `spawn_blocking`.
-pub(crate) fn materialize(inputs: Vec<FileInput>) -> Result<Vec<FileAttachment>, AttachmentError> {
+pub fn materialize(inputs: Vec<FileInput>) -> Result<Vec<FileAttachment>, AttachmentError> {
     let mut used = 0;
     inputs
         .into_iter()

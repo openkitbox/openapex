@@ -67,6 +67,37 @@ impl SavedStore {
         Ok(out)
     }
 
+    /// List every saved approval across all projects in deterministic order.
+    pub async fn list_all(&self) -> Result<Vec<SavedInfo>> {
+        let conn = self.db.acquire().await?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, action, resource, time_created, time_updated
+                 FROM permission_saved
+                 ORDER BY project_id ASC, time_created ASC, id ASC",
+            )
+            .await?;
+        let mut rows = stmt.query(()).await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(info_of(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// Revoke every saved approval for `project_id`, returning the rows deleted.
+    pub async fn delete_for_project(&self, project_id: &str) -> Result<u64> {
+        let tx = self.db.begin().await?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM permission_saved WHERE project_id = ?1",
+                (project_id,),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
     /// The rules the engine evaluates as the ask-only fallback.
     pub(crate) async fn rules(&self, project_id: &str) -> Result<Vec<Rule>> {
         Ok(self

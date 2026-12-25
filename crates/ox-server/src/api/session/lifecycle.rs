@@ -1,8 +1,10 @@
+use std::fmt;
+use std::sync::Arc;
+
 use anyhow::{Result, anyhow};
 use salvo::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Arc;
 
 use ox_db::Db;
 use ox_schema::event::SessionEventData;
@@ -584,6 +586,94 @@ struct ForkBody {
     before: Option<String>,
 }
 
+/// Typed failure returned by [`fork_session`].
+#[derive(Debug)]
+pub enum ForkSessionError {
+    /// The parent session does not exist.
+    SessionNotFound,
+    /// The requested `before` message does not exist in the parent session.
+    MessageNotFound(String),
+    /// The parent session has no messages to fork.
+    EmptySession,
+    /// Any unexpected database or event-bus failure.
+    Other(anyhow::Error),
+}
+
+impl fmt::Display for ForkSessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SessionNotFound => f.write_str("Session not found"),
+            Self::MessageNotFound(message_id) => write!(f, "Message not found: {message_id}"),
+            Self::EmptySession => f.write_str("Session has no messages to fork"),
+            Self::Other(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ForkSessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            Self::SessionNotFound | Self::MessageNotFound(_) | Self::EmptySession => None,
+        }
+    }
+}
+
+impl From<anyhow::Error> for ForkSessionError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+/// Fork `session_id` through the single authoritative event-bus fork path,
+/// optionally renaming the new child session when `title` is non-empty.
+pub async fn fork_session(
+    app: &crate::api::AppState,
+    session_id: &str,
+    before: Option<&str>,
+    title: Option<String>,
+) -> std::result::Result<String, ForkSessionError> {
+    if load_session(&app.db, session_id).await?.is_none() {
+        return Err(ForkSessionError::SessionNotFound);
+    }
+
+    let boundary = match find_fork_boundary(&app.db, session_id, before).await? {
+        Some(boundary) => boundary,
+        None => {
+            return match before {
+                Some(message_id) => Err(ForkSessionError::MessageNotFound(message_id.to_owned())),
+                None => Err(ForkSessionError::EmptySession),
+            };
+        }
+    };
+
+    let new_session_id = id::id("ses");
+    let event = SessionEventData::SessionForked {
+        session_id: new_session_id.clone(),
+        parent_id: session_id.to_owned(),
+        boundary,
+        instructions: None,
+        instruction_entries: None,
+    };
+
+    app.bus
+        .publish_fork_with_notice(event, notice_event(&new_session_id))
+        .await?;
+
+    if let Some(title) = title
+        && !title.is_empty()
+    {
+        app.bus
+            .publish(SessionEventData::SessionRenamed {
+                session_id: new_session_id.clone(),
+                title,
+            })
+            .await?;
+    }
+
+    Ok(new_session_id)
+}
+
 #[handler] // operation_id: session.fork
 pub(crate) async fn fork(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let Some(app) = state(depot, res) else {
@@ -597,54 +687,25 @@ pub(crate) async fn fork(req: &mut Request, depot: &mut Depot, res: &mut Respons
         return;
     };
 
-    match load_session(&app.db, &session_id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => {
+    let new_session_id = match fork_session(app, &session_id, body.before.as_deref(), None).await {
+        Ok(id) => id,
+        Err(ForkSessionError::SessionNotFound) => {
             session_not_found(res, &session_id);
             return;
         }
-        Err(error) => {
+        Err(ForkSessionError::MessageNotFound(message_id)) => {
+            message_not_found(res, &session_id, &message_id);
+            return;
+        }
+        Err(ForkSessionError::EmptySession) => {
+            invalid_request_kind(res, "Session has no messages to fork", "empty_session");
+            return;
+        }
+        Err(ForkSessionError::Other(error)) => {
             unknown_error(res, &error);
             return;
         }
-    }
-
-    let boundary = match find_fork_boundary(&app.db, &session_id, body.before.as_deref()).await {
-        Ok(boundary) => boundary,
-        Err(error) => {
-            unknown_error(res, &error);
-            return;
-        }
     };
-    let boundary = match boundary {
-        Some(boundary) => boundary,
-        None => {
-            if let Some(message_id) = &body.before {
-                message_not_found(res, &session_id, message_id);
-            } else {
-                invalid_request_kind(res, "Session has no messages to fork", "empty_session");
-            }
-            return;
-        }
-    };
-
-    let new_session_id = id::id("ses");
-    let event = SessionEventData::SessionForked {
-        session_id: new_session_id.clone(),
-        parent_id: session_id.clone(),
-        boundary,
-        instructions: None,
-        instruction_entries: None,
-    };
-
-    if let Err(error) = app
-        .bus
-        .publish_fork_with_notice(event, notice_event(&new_session_id))
-        .await
-    {
-        unknown_error(res, &error);
-        return;
-    }
 
     match load_session(&app.db, &new_session_id).await {
         Ok(Some(row)) => res.render(Json(json!({ "data": row.info() }))),

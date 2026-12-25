@@ -3179,6 +3179,7 @@ dependencies = [
  "futures-util",
  "jiff 1.1.1",
  "libc",
+ "ox-automation",
  "ox-core",
  "ox-db",
  "ox-engine",

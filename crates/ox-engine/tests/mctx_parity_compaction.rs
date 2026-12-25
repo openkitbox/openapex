@@ -968,8 +968,19 @@ async fn burst_79_to_81_folds_once_in_the_background() {
     let requests = fixture.trace(&["main", "main", "summary", "main"]);
     assert_eq!(turn_of(&requests[0]), 79);
     assert_eq!(turn_of(&requests[1]), 81);
-    assert!(requests[2].contains(LATEST) && requests[2].contains("assistant-marker-81"));
+    assert!(
+        requests[2].contains("user-marker-79") && requests[2].contains("assistant-marker-79"),
+        "quiet fold summarizes earlier turn 79"
+    );
+    assert!(
+        !requests[2].contains(LATEST) && !requests[2].contains("assistant-marker-81"),
+        "quiet fold preserves newest complete turn 81 verbatim"
+    );
     assert_recovered(&requests[3]);
+    assert!(
+        requests[3].contains("assistant-marker-81"),
+        "turn 82 replays preserved turn 81 verbatim after checkpoint"
+    );
     assert_eq!(turn_of(&requests[3]), 82);
     assert!(!fixture.relief_active().await, "81% was admissible");
 }
@@ -2176,18 +2187,25 @@ async fn fold_refuses_the_old_seventy_five_percent_fixture() {
 /// must not see the checkpoint and tail handled by this event's template.
 #[tokio::test]
 async fn fold_archives_only_history_before_the_previous_checkpoint() {
-    let fixture = Fixture::new(true, &[2, 3]).await;
+    // Quiet folds preserve recent complete turns when they fit the keep budget,
+    // so give two large turns before the first fold so fold #1 summarizes
+    // turns 1..=2 while keeping turn 3 raw; the next crossing then archives
+    // only history before checkpoint #1.
+    let fixture = Fixture::new(true, &[3, 4]).await;
     fixture.turn(1).await;
     fixture
         .turn_with_text(2, format!("user-marker-2 {}", "x".repeat(36_000)))
         .await;
+    fixture
+        .turn_with_text(3, format!("user-marker-3 {}", "x".repeat(36_000)))
+        .await;
     assert_eq!(fixture.checkpoints().await.len(), 1);
     assert_eq!(
         fixture.mock.requests.lock().unwrap().len(),
-        3,
+        4,
         "no archive backlog yet"
     );
-    fixture.turn(3).await;
+    fixture.turn(4).await;
     assert_eq!(
         fixture.checkpoints().await.len(),
         2,
@@ -2207,32 +2225,39 @@ async fn fold_archives_only_history_before_the_previous_checkpoint() {
                 .unwrap()
     );
     assert!(requests[archive].contains("user-marker-1"));
-    assert!(!requests[archive].contains("user-marker-3"));
+    assert!(!requests[archive].contains("user-marker-4"));
     assert!(!requests[archive].contains("Summarized the fixture"));
 }
 
 #[tokio::test]
 async fn review_successive_archives_cover_real_rows_once() {
-    let fixture = Fixture::new(true, &[2, 3, 4, 5]).await;
+    // Quiet folds preserve recent complete turns within budget; two 36 KiB
+    // turns exceed the 2-turn keep budget and shrink to 1 preserved turn, so
+    // starting pressure at turn 3 lets each fold cover one more full turn and
+    // each subsequent crossing archive the previous checkpoint's backlog once.
+    let fixture = Fixture::new(true, &[3, 4, 5, 6, 7]).await;
     fixture
         .mock
         .valid_archive
         .store(true, std::sync::atomic::Ordering::Relaxed);
     fixture.turn(1).await;
-    for turn in 2..=5 {
+    fixture
+        .turn_with_text(2, format!("user-marker-2 {}", "x".repeat(36_000)))
+        .await;
+    for turn in 3..=7 {
         fixture
             .turn_with_text(turn, format!("user-marker-{turn} {}", "x".repeat(36_000)))
             .await;
-        assert_eq!(fixture.checkpoints().await.len(), (turn - 1) as usize);
-        if turn > 2 {
+        assert_eq!(fixture.checkpoints().await.len(), (turn - 2) as usize);
+        if turn > 3 {
             let history = compartments::load(&fixture.db, SESSION).await.unwrap();
             assert_eq!(
                 history.len(),
-                (turn - 2) as usize,
+                (turn - 3) as usize,
                 "archive must publish each time: {history:?}"
             );
             let end = compartments::coverage_end(&history).unwrap();
-            if turn == 5 {
+            if turn == 7 {
                 let first_checkpoint = fixture.checkpoints().await[0].0;
                 let last = history
                     .iter()
@@ -2256,7 +2281,7 @@ async fn review_successive_archives_cover_real_rows_once() {
                 );
             }
             assert!(
-                end >= fixture.user_row(turn - 2).await && end < fixture.user_row(turn - 1).await,
+                end >= fixture.user_row(turn - 3).await && end < fixture.user_row(turn - 2).await,
                 "coverage must reach the raw turn before the fence: {end}"
             );
         }
@@ -2266,7 +2291,7 @@ async fn review_successive_archives_cover_real_rows_once() {
         .iter()
         .filter(|body| body.contains("You are Historian"))
         .collect();
-    assert_eq!(archives.len(), 3);
+    assert_eq!(archives.len(), 4);
     for (index, body) in archives.iter().enumerate() {
         let turn = index + 1;
         assert_eq!(body.matches(&format!("user-marker-{turn}")).count(), 1);

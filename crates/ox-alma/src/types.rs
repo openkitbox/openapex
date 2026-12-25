@@ -13,8 +13,9 @@ use serde_json::{Map, Value, json};
 use ox_llm::model_catalog::{ModelCatalog, ModelEntry};
 use ox_schema::message::{AssistantContent, Message as OxMessage, ToolState};
 use ox_schema::permission::{Asked, Source as PermissionSource};
-use ox_schema::support::{Content, ModelRef};
+use ox_schema::support::{Content, ModelRef, Prompt};
 use ox_server::api::catalog_view::{provider_display_name, provider_infos};
+use ox_tools::form::{Answer, Field as FormField, FormInfo, FormValue, Option_ as FormOption};
 use ox_tools::skills::Skill as OxSkill;
 
 use crate::store::{ProjectRecord, SessionRecord};
@@ -280,6 +281,65 @@ pub fn thread_from_session(session: &SessionRecord, is_generating: bool) -> Alma
     }
 }
 
+/// Fallback context window when neither the catalog nor the model entry
+/// advertises a limit.
+pub const DEFAULT_CONTEXT_WINDOW: i64 = 200_000;
+
+/// Resolve the effective context window for `model_ref` from `catalog` and
+/// `entries`, falling back to [`DEFAULT_CONTEXT_WINDOW`].
+#[must_use]
+pub fn resolve_context_window(
+    model_ref: Option<&ModelRef>,
+    catalog: &ModelCatalog,
+    entries: &[ModelEntry],
+) -> i64 {
+    model_ref
+        .and_then(|m| {
+            catalog
+                .window_of_for(&m.provider_id, &m.id)
+                .map(i64::from)
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .find(|e| e.provider == m.provider_id && e.id == m.id)
+                        .and_then(|e| e.context.or(e.input))
+                })
+        })
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW)
+}
+
+/// Convert an ox [`Prompt`] into Alma `UIMessage.parts` (`text` + `file`
+/// parts) so REST reads and WS broadcasts share one rendering path.
+#[must_use]
+pub fn user_parts_from_prompt(prompt: &Prompt) -> Vec<Value> {
+    let mut parts = Vec::new();
+    if !prompt.text.is_empty() {
+        parts.push(json!({
+            "type": "text",
+            "text": prompt.text,
+        }));
+    }
+    if let Some(files) = &prompt.files {
+        for file in files {
+            let mut part = Map::new();
+            part.insert("type".to_owned(), json!("file"));
+            part.insert("mediaType".to_owned(), json!(file.mime));
+            part.insert(
+                "url".to_owned(),
+                json!(format!("data:{};base64,{}", file.mime, file.data)),
+            );
+            if let Some(name) = file.name.as_deref().filter(|n| !n.is_empty()) {
+                part.insert("filename".to_owned(), json!(name));
+            }
+            parts.push(Value::Object(part));
+        }
+    }
+    if parts.is_empty() {
+        parts.push(json!({ "type": "text", "text": "" }));
+    }
+    parts
+}
+
 /// Convert a single ox [`OxMessage`] into an Alma [`AlmaMessage`].
 /// Internal bookkeeping rows (`system`, `idle`, `*-switched`, etc.) return `None`
 /// so only human-visible conversation messages appear in Alma's chat timeline.
@@ -292,31 +352,22 @@ pub fn alma_message_from_ox(
 ) -> Option<AlmaMessage> {
     match msg {
         OxMessage::User {
-            id, time, prompt, ..
+            id,
+            metadata: ox_metadata,
+            time,
+            prompt,
         } => {
-            let mut parts = Vec::new();
-            if !prompt.text.is_empty() {
-                parts.push(json!({
-                    "type": "text",
-                    "text": prompt.text,
-                }));
-            }
-            if let Some(files) = &prompt.files {
-                for file in files {
-                    parts.push(json!({
-                        "type": "file",
-                        "mediaType": file.mime,
-                        "filename": file.name.as_deref().unwrap_or("attachment"),
-                    }));
-                }
-            }
-            if parts.is_empty() {
-                parts.push(json!({ "type": "text", "text": "" }));
-            }
+            let parts = user_parts_from_prompt(prompt);
             let ts = iso_from_millis(time.created);
             let mut metadata = Map::new();
             metadata.insert("depth".to_owned(), json!(depth));
-            if let Some(oid) = optimistic_id {
+            let resolved_oid = ox_metadata
+                .as_ref()
+                .and_then(|m| m.get("optimisticId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or(optimistic_id);
+            if let Some(oid) = resolved_oid {
                 metadata.insert("optimisticId".to_owned(), json!(oid));
             }
             Some(AlmaMessage {
@@ -643,6 +694,269 @@ pub fn approval_from_asked(asked: &Asked) -> ApprovalRequest {
         thread_id: asked.session_id.clone(),
         metadata,
     }
+}
+
+// ---------------------------------------------------------------------------
+// User Questions (/api/handoff/user-questions & /ws/handoff/user-questions)
+// ---------------------------------------------------------------------------
+
+/// Wire-decodable projection of [`FormInfo`] used when reading ephemeral
+/// `form.created` frames off `ox`'s `EventBus`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FormInfoWire {
+    pub id: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub metadata: Option<Value>,
+    #[serde(default)]
+    pub fields: Vec<FormField>,
+}
+
+impl From<FormInfoWire> for FormInfo {
+    fn from(wire: FormInfoWire) -> Self {
+        Self {
+            id: wire.id,
+            session_id: wire.session_id,
+            title: wire.title,
+            metadata: wire.metadata,
+            fields: wire.fields,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserQuestionDialogRequest {
+    pub request_id: String,
+    pub source: &'static str,
+    pub questions: Vec<AskUserQuestionItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskUserQuestionItem {
+    pub header: String,
+    pub question: String,
+    pub multi_select: bool,
+    pub allow_custom_answer: bool,
+    pub options: Vec<AskUserQuestionOption>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskUserQuestionOption {
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserQuestionDialogResponse {
+    pub action: String,
+    #[serde(default)]
+    pub answers: Option<Vec<AskUserQuestionAnswer>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskUserQuestionAnswer {
+    pub selected: Vec<String>,
+    #[serde(default)]
+    pub custom: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserQuestionDialogResolution {
+    pub request_id: String,
+    pub action: String,
+    pub reason: String,
+}
+
+fn question_header_and_prompt(
+    key: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+) -> (String, String) {
+    let clean_title = title.map(str::trim).filter(|s| !s.is_empty());
+    let clean_desc = description.map(str::trim).filter(|s| !s.is_empty());
+    let header = clean_title.unwrap_or(key).to_owned();
+    let question = clean_desc.or(clean_title).unwrap_or(key).to_owned();
+    (header, question)
+}
+
+fn map_question_option(opt: &FormOption) -> AskUserQuestionOption {
+    AskUserQuestionOption {
+        label: opt.label.clone(),
+        description: opt.description.clone(),
+    }
+}
+
+/// Convert an ox [`FormInfo`] into Alma's [`UserQuestionDialogRequest`].
+#[must_use]
+pub fn user_question_from_form(form: &FormInfo) -> UserQuestionDialogRequest {
+    let questions: Vec<AskUserQuestionItem> = form
+        .fields
+        .iter()
+        .map(|field| match field {
+            FormField::String {
+                key,
+                title,
+                description,
+                options,
+                custom,
+                ..
+            } => {
+                let (header, question) =
+                    question_header_and_prompt(key, title.as_deref(), description.as_deref());
+                let mapped_options: Vec<AskUserQuestionOption> = options
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(map_question_option)
+                    .collect();
+                AskUserQuestionItem {
+                    header,
+                    question,
+                    multi_select: false,
+                    allow_custom_answer: custom.unwrap_or(options.is_none()),
+                    options: mapped_options,
+                }
+            }
+            FormField::Multiselect {
+                key,
+                title,
+                description,
+                options,
+                custom,
+                ..
+            } => {
+                let (header, question) =
+                    question_header_and_prompt(key, title.as_deref(), description.as_deref());
+                let mapped_options: Vec<AskUserQuestionOption> =
+                    options.iter().map(map_question_option).collect();
+                AskUserQuestionItem {
+                    header,
+                    question,
+                    multi_select: true,
+                    allow_custom_answer: custom.unwrap_or(false),
+                    options: mapped_options,
+                }
+            }
+            FormField::Boolean {
+                key,
+                title,
+                description,
+                ..
+            } => {
+                let (header, question) =
+                    question_header_and_prompt(key, title.as_deref(), description.as_deref());
+                AskUserQuestionItem {
+                    header,
+                    question,
+                    multi_select: false,
+                    allow_custom_answer: false,
+                    options: vec![
+                        AskUserQuestionOption {
+                            label: "Yes".to_owned(),
+                            description: None,
+                        },
+                        AskUserQuestionOption {
+                            label: "No".to_owned(),
+                            description: None,
+                        },
+                    ],
+                }
+            }
+        })
+        .collect();
+
+    UserQuestionDialogRequest {
+        request_id: form.id.clone(),
+        source: "claude",
+        questions,
+        thread_id: (!form.session_id.is_empty()).then(|| form.session_id.clone()),
+        metadata: form.metadata.clone(),
+    }
+}
+
+fn resolve_option_value(options: &[FormOption], chosen: &str) -> String {
+    options
+        .iter()
+        .find(|opt| opt.label == chosen || opt.value == chosen)
+        .map_or_else(|| chosen.to_owned(), |opt| opt.value.clone())
+}
+
+/// Convert Alma [`AskUserQuestionAnswer`] entries (ordered to match `fields`)
+/// back into an ox [`Answer`].
+#[must_use]
+pub fn form_answer_from_alma(fields: &[FormField], answers: &[AskUserQuestionAnswer]) -> Answer {
+    let mut out = Answer::new();
+    for (field, answer) in fields.iter().zip(answers.iter()) {
+        match field {
+            FormField::Multiselect { key, options, .. } => {
+                let mut values: Vec<String> = answer
+                    .selected
+                    .iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|chosen| resolve_option_value(options, chosen))
+                    .collect();
+                if let Some(custom) = answer
+                    .custom
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    values.push(custom.to_owned());
+                }
+                out.insert(key.clone(), FormValue::Multiple(values));
+            }
+            FormField::Boolean { key, .. } => {
+                let candidate = answer
+                    .selected
+                    .iter()
+                    .map(String::as_str)
+                    .chain(answer.custom.as_deref())
+                    .map(str::trim)
+                    .find(|s| !s.is_empty());
+                if let Some(raw) = candidate {
+                    if raw.eq_ignore_ascii_case("yes") || raw.eq_ignore_ascii_case("true") {
+                        out.insert(key.clone(), FormValue::Boolean(true));
+                    } else if raw.eq_ignore_ascii_case("no") || raw.eq_ignore_ascii_case("false") {
+                        out.insert(key.clone(), FormValue::Boolean(false));
+                    }
+                }
+            }
+            FormField::String { key, options, .. } => {
+                let custom = answer
+                    .custom
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let resolved = if let Some(text) = custom {
+                    Some(text.to_owned())
+                } else {
+                    answer.selected.iter().find(|s| !s.trim().is_empty()).map(
+                        |chosen| match options.as_deref() {
+                            Some(opts) => resolve_option_value(opts, chosen),
+                            None => chosen.clone(),
+                        },
+                    )
+                };
+                if let Some(text) = resolved {
+                    out.insert(key.clone(), FormValue::String(text));
+                }
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

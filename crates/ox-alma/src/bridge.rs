@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -17,13 +17,16 @@ use ox_core::event_bus::EventBus;
 use ox_schema::event::{EventEnvelope, SessionEventData};
 use ox_schema::inbox::Item;
 use ox_schema::permission::{Asked, Replied, Reply};
+use ox_schema::support::ModelRef;
 use ox_server::api::AppState;
+use ox_tools::form::FormInfo;
 
 use crate::store;
 use crate::types::{
-    AlmaDelta, AlmaMessage, AlmaThread, AlmaUiMessage, ApprovalDecision, StreamOutput,
-    alma_message_from_ox, approval_from_asked, format_model_key, iso_from_millis, record_to_value,
-    thread_from_session, tool_output_to_value,
+    AlmaDelta, AlmaMessage, AlmaThread, AlmaUiMessage, ApprovalDecision, FormInfoWire,
+    StreamOutput, UserQuestionDialogResolution, alma_message_from_ox, approval_from_asked,
+    format_model_key, iso_from_millis, record_to_value, resolve_context_window,
+    thread_from_session, tool_output_to_value, user_parts_from_prompt, user_question_from_form,
 };
 
 const BROADCAST_CAPACITY: usize = 512;
@@ -62,6 +65,15 @@ impl OptimisticCache {
 
     fn optimistic_id_for(&self, message_id: &str) -> Option<String> {
         self.by_message.get(message_id).cloned()
+    }
+
+    fn forget(&mut self, optimistic_id: &str, message_id: &str) {
+        self.seen_optimistic.remove(optimistic_id);
+        if self.by_message.get(message_id).map(String::as_str) == Some(optimistic_id) {
+            self.by_message.remove(message_id);
+        }
+        self.order
+            .retain(|(opt, msg)| !(opt == optimistic_id && msg == message_id));
     }
 }
 
@@ -106,8 +118,10 @@ impl ActiveStream {
 pub struct StreamHub {
     threads_tx: broadcast::Sender<String>,
     approvals_tx: broadcast::Sender<String>,
+    questions_tx: broadcast::Sender<String>,
     settings_tx: broadcast::Sender<String>,
     active_streams: DashMap<String, ActiveStream>,
+    compacting_threads: DashSet<String>,
     /// Bounded FIFO cache correlating `optimisticId` <-> `ox` message/inbox ID.
     optimistic: Mutex<OptimisticCache>,
 }
@@ -117,12 +131,15 @@ impl StreamHub {
     pub fn new() -> Arc<Self> {
         let (threads_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (approvals_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (questions_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (settings_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Arc::new(Self {
             threads_tx,
             approvals_tx,
+            questions_tx,
             settings_tx,
             active_streams: DashMap::new(),
+            compacting_threads: DashSet::new(),
             optimistic: Mutex::new(OptimisticCache::default()),
         })
     }
@@ -138,8 +155,25 @@ impl StreamHub {
     }
 
     #[must_use]
+    pub fn subscribe_questions(&self) -> broadcast::Receiver<String> {
+        self.questions_tx.subscribe()
+    }
+
+    #[must_use]
     pub fn subscribe_settings(&self) -> broadcast::Receiver<String> {
         self.settings_tx.subscribe()
+    }
+
+    /// Return sorted IDs of threads currently undergoing context compaction.
+    #[must_use]
+    pub fn compacting_sessions(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .compacting_threads
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Record a client `optimisticId` before publishing `InboxEnqueued`.
@@ -151,6 +185,16 @@ impl StreamHub {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         cache.register(optimistic_id, message_id, MAX_OPTIMISTIC_ENTRIES)
+    }
+
+    /// Roll back an in-flight `optimisticId` registration when admission fails
+    /// before writing a durable row, allowing a subsequent retry to succeed.
+    pub fn forget_optimistic(&self, optimistic_id: &str, message_id: &str) {
+        let mut cache = self
+            .optimistic
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cache.forget(optimistic_id, message_id);
     }
 
     /// Look up the client `optimisticId` associated with an `ox` message ID.
@@ -202,6 +246,12 @@ impl StreamHub {
     fn broadcast_approval_frame(&self, frame: Value) {
         if let Ok(encoded) = serde_json::to_string(&frame) {
             let _ = self.approvals_tx.send(encoded);
+        }
+    }
+
+    fn broadcast_question_frame(&self, frame: Value) {
+        if let Ok(encoded) = serde_json::to_string(&frame) {
+            let _ = self.questions_tx.send(encoded);
         }
     }
 
@@ -275,6 +325,42 @@ impl StreamHub {
                 }
                 return;
             }
+            "form.created" => {
+                if let Some(raw_form) = envelope.data.get("form")
+                    && let Ok(wire) = serde_json::from_value::<FormInfoWire>(raw_form.clone())
+                {
+                    let info = FormInfo::from(wire);
+                    let req = user_question_from_form(&info);
+                    self.broadcast_question_frame(json!({ "type": "show", "request": req }));
+                }
+                return;
+            }
+            "form.replied" => {
+                if let Some(id) = envelope.data.get("id").and_then(Value::as_str) {
+                    let decision = UserQuestionDialogResolution {
+                        request_id: id.to_owned(),
+                        action: "accept".to_owned(),
+                        reason: "answered".to_owned(),
+                    };
+                    self.broadcast_question_frame(
+                        json!({ "type": "resolved", "decision": decision }),
+                    );
+                }
+                return;
+            }
+            "form.cancelled" => {
+                if let Some(id) = envelope.data.get("id").and_then(Value::as_str) {
+                    let decision = UserQuestionDialogResolution {
+                        request_id: id.to_owned(),
+                        action: "cancel".to_owned(),
+                        reason: "cancelled".to_owned(),
+                    };
+                    self.broadcast_question_frame(
+                        json!({ "type": "resolved", "decision": decision }),
+                    );
+                }
+                return;
+            }
             _ => {}
         }
 
@@ -304,6 +390,7 @@ impl StreamHub {
                 }
             }
             SessionEventData::SessionDeleted { session_id } => {
+                self.compacting_threads.remove(&session_id);
                 self.broadcast_thread_event("thread_deleted", json!({ "id": session_id }));
             }
             SessionEventData::ExecutionStarted { session_id } => {
@@ -353,7 +440,15 @@ impl StreamHub {
             } => {
                 let ts = iso_from_millis(created);
                 let mut metadata = Map::new();
-                if let Some(oid) = self.optimistic_id_for(&inbox_id) {
+                let optimistic_id = payload
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("optimisticId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.optimistic_id_for(&inbox_id));
+                if let Some(oid) = optimistic_id {
                     metadata.insert("optimisticId".to_owned(), json!(oid));
                 }
                 let msg = AlmaMessage {
@@ -362,7 +457,7 @@ impl StreamHub {
                     message: AlmaUiMessage {
                         id: inbox_id,
                         role: "user".to_owned(),
-                        parts: vec![json!({ "type": "text", "text": payload.prompt.text })],
+                        parts: user_parts_from_prompt(&payload.prompt),
                     },
                     timestamp: ts.clone(),
                     metadata,
@@ -686,37 +781,117 @@ impl StreamHub {
                 session_id,
                 assistant_message_id,
                 ..
+            } => {
+                self.finish_step_stream(app, &session_id, &assistant_message_id)
+                    .await;
+                self.broadcast_context_usage(app, &session_id).await;
             }
-            | SessionEventData::StepFailed {
+            SessionEventData::StepFailed {
                 session_id,
                 assistant_message_id,
                 ..
             } => {
-                let finished = self.active_streams.remove(&assistant_message_id);
-                if let Ok(Some(ox_msg)) = store::load_message(
-                    &app.db,
-                    &app.services().tools.live_tool_metadata,
-                    &session_id,
-                    &assistant_message_id,
-                )
-                .await
-                    && let Some(mut alma_msg) = alma_message_from_ox(&session_id, &ox_msg, 0, None)
-                {
-                    if let Some((_, stream)) = finished {
-                        alma_msg
-                            .metadata
-                            .insert("streamEpoch".to_owned(), json!(stream.stream_epoch));
-                        alma_msg
-                            .metadata
-                            .insert("streamSeq".to_owned(), json!(stream.last_seq));
-                    }
-                    if let Ok(data) = serde_json::to_value(alma_msg) {
-                        self.broadcast_thread_event("message_updated", data);
-                    }
-                }
+                self.finish_step_stream(app, &session_id, &assistant_message_id)
+                    .await;
+            }
+            SessionEventData::CompactionStarted { session_id, .. } => {
+                self.compacting_threads.insert(session_id.clone());
+                self.broadcast_thread_event(
+                    "context_compaction_started",
+                    json!({
+                        "threadId": session_id,
+                        "messageCount": 0,
+                    }),
+                );
+            }
+            SessionEventData::CompactionEnded { session_id, .. } => {
+                self.compacting_threads.remove(&session_id);
+                self.broadcast_thread_event(
+                    "context_compacted",
+                    json!({
+                        "threadId": session_id,
+                        "originalTokens": 0,
+                        "compactedTokens": 0,
+                        "compactedMessageCount": 0,
+                        "success": true,
+                    }),
+                );
+            }
+            SessionEventData::CompactionFailed { session_id, .. } => {
+                self.compacting_threads.remove(&session_id);
+                self.broadcast_thread_event(
+                    "context_compacted",
+                    json!({
+                        "threadId": session_id,
+                        "originalTokens": 0,
+                        "compactedTokens": 0,
+                        "compactedMessageCount": 0,
+                        "success": false,
+                    }),
+                );
             }
             _ => {}
         }
+    }
+
+    async fn finish_step_stream(
+        &self,
+        app: &AppState,
+        session_id: &str,
+        assistant_message_id: &str,
+    ) {
+        let finished = self.active_streams.remove(assistant_message_id);
+        if let Ok(Some(ox_msg)) = store::load_message(
+            &app.db,
+            &app.services().tools.live_tool_metadata,
+            session_id,
+            assistant_message_id,
+        )
+        .await
+            && let Some(mut alma_msg) = alma_message_from_ox(session_id, &ox_msg, 0, None)
+        {
+            if let Some((_, stream)) = finished {
+                alma_msg
+                    .metadata
+                    .insert("streamEpoch".to_owned(), json!(stream.stream_epoch));
+                alma_msg
+                    .metadata
+                    .insert("streamSeq".to_owned(), json!(stream.last_seq));
+            }
+            if let Ok(data) = serde_json::to_value(alma_msg) {
+                self.broadcast_thread_event("message_updated", data);
+            }
+        }
+    }
+
+    async fn broadcast_context_usage(&self, app: &AppState, session_id: &str) {
+        let Ok(Some(session)) = store::load_session(&app.db, session_id).await else {
+            return;
+        };
+        let svc = app.services();
+        let entries = svc.model_catalog.entries().await;
+        let model_ref = session
+            .model
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<ModelRef>(raw).ok());
+        let context_window =
+            resolve_context_window(model_ref.as_ref(), &svc.model_catalog, &entries);
+        let total_tokens = session.tokens_input + session.tokens_cache_read;
+        let raw_pct = if context_window > 0 {
+            ((total_tokens as f64 / context_window as f64) * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+        let usage_percent = (raw_pct * 10.0).round() / 10.0;
+        self.broadcast_thread_event(
+            "context_usage_update",
+            json!({
+                "threadId": session_id,
+                "usagePercent": usage_percent,
+                "totalTokens": total_tokens,
+                "contextWindow": context_window,
+            }),
+        );
     }
 
     fn on_text_or_reasoning_started(

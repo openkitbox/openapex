@@ -147,6 +147,22 @@ impl<'a> AutomationStore<'a> {
         Ok(infos)
     }
 
+    /// All automations across all projects, newest first.
+    pub async fn list_all(&self) -> Result<Vec<Info>> {
+        let conn = self.db.acquire().await?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {COLUMNS} FROM automation ORDER BY time_created DESC, id DESC"
+            ))
+            .await?;
+        let mut cursor = stmt.query([] as [String; 0]).await?;
+        let mut infos = Vec::new();
+        while let Some(row) = cursor.next().await? {
+            infos.push(row_to_info(&row)?);
+        }
+        Ok(infos)
+    }
+
     /// Project ids that own at least one active automation.
     pub async fn active_projects(&self) -> Result<Vec<String>> {
         let conn = self.db.acquire().await?;

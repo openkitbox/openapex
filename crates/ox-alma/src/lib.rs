@@ -142,6 +142,11 @@ fn api_router() -> Router {
                         .delete(routes::threads::delete_thread)
                         .push(Router::with_path("turns").get(routes::threads::get_thread_turns))
                         .push(
+                            Router::with_path("messages").get(routes::threads::get_thread_messages),
+                        )
+                        .push(Router::with_path("compact").post(routes::threads::compact_thread))
+                        .push(Router::with_path("branch").post(routes::threads::branch_thread))
+                        .push(
                             Router::with_path("regenerate-title")
                                 .post(routes::threads::regenerate_title),
                         )
@@ -156,22 +161,31 @@ fn api_router() -> Router {
                         .push(Router::with_path("goal").get(routes::threads::get_goal))
                         .push(Router::with_path("loop").get(routes::threads::get_loop))
                         .push(
-                            Router::with_path("file-writes").get(routes::threads::get_file_writes),
+                            Router::with_path("file-writes")
+                                .get(routes::thread_artifacts::get_file_writes),
                         )
-                        .push(Router::with_path("diff-stats").get(routes::threads::get_diff_stats))
+                        .push(
+                            Router::with_path("diff-stats")
+                                .get(routes::thread_artifacts::get_diff_stats),
+                        )
                         .push(Router::with_path("traces").get(routes::threads::get_thread_traces))
                         .push(
-                            Router::with_path("subagent-messages").get(routes::stubs::empty_array),
+                            Router::with_path("subagent-messages")
+                                .get(routes::thread_artifacts::get_subagent_messages),
                         )
                         .push(
-                            Router::with_path("subagents")
-                                .push(Router::with_path("live").get(routes::stubs::empty_array)),
+                            Router::with_path("subagents").push(
+                                Router::with_path("live")
+                                    .get(routes::thread_artifacts::get_live_subagents),
+                            ),
                         ),
                 ),
         )
         .push(
             Router::with_path("messages").push(
                 Router::with_path("{id}")
+                    .delete(routes::threads::delete_message)
+                    .push(Router::with_path("rollback").post(routes::threads::rollback_message))
                     .push(Router::with_path("trace").get(routes::threads::get_message_trace)),
             ),
         )
@@ -233,6 +247,29 @@ fn api_router() -> Router {
                         .post(routes::handoff::respond_question),
                 ),
         )
+        // Memories & Cron
+        .push(
+            Router::with_path("memories")
+                .get(routes::memories::list_memories)
+                .post(routes::memories::create_memory)
+                .push(Router::with_path("stats").get(routes::memories::get_memory_stats))
+                .push(Router::with_path("search").post(routes::memories::search_memories))
+                .push(
+                    Router::with_path("{id}")
+                        .put(routes::memories::update_memory)
+                        .delete(routes::memories::delete_memory),
+                ),
+        )
+        .push(
+            Router::with_path("cron").get(routes::cron::list_jobs).push(
+                Router::with_path("jobs").get(routes::cron::list_jobs).push(
+                    Router::with_path("{id}")
+                        .delete(routes::cron::delete_job)
+                        .push(Router::with_path("toggle").post(routes::cron::toggle_job))
+                        .push(Router::with_path("run").post(routes::cron::run_job)),
+                ),
+            ),
+        )
         // Startup probe compatibility stubs
         .push(startup_stubs_router())
 }
@@ -270,8 +307,6 @@ fn startup_stubs_router() -> Router {
                 .push(Router::with_path("status").get(routes::stubs::mobile_relay_status)),
         )
         .push(Router::with_path("personal").get(routes::stubs::personal_state))
-        .push(Router::with_path("cron").get(routes::stubs::empty_array))
-        .push(Router::with_path("memories").get(routes::stubs::empty_array))
         .push(
             Router::with_path("herdr")
                 .push(Router::with_path("{**rest}").get(routes::stubs::empty_object)),
@@ -296,7 +331,7 @@ fn ws_router() -> Router {
         .push(
             Router::with_path("handoff")
                 .push(Router::with_path("tool-approvals").goal(ws::approvals_ws))
-                .push(Router::with_path("user-questions").goal(ws::keepalive_ws)),
+                .push(Router::with_path("user-questions").goal(ws::user_questions_ws)),
         )
         .push(Router::with_path("settings").goal(ws::settings_ws))
         .push(Router::with_path("providers").goal(ws::keepalive_ws))

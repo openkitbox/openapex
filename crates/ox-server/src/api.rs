@@ -25,8 +25,8 @@ pub(crate) use automation::info_to_value_running;
 
 use crate::rpc::bridge::InProcessRequest;
 
-mod attachment;
-mod automation;
+pub mod attachment;
+pub mod automation;
 pub mod catalog_view;
 pub mod compat;
 pub mod event;

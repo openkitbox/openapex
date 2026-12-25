@@ -1,9 +1,12 @@
 //! Alma-compatible HTTP route handlers grouped by domain.
 
 pub mod catalog;
+pub mod cron;
 pub mod handoff;
 pub mod health;
+pub mod memories;
 pub mod stubs;
+pub mod thread_artifacts;
 pub mod threads;
 pub mod workspaces;
 

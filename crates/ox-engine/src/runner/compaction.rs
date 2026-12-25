@@ -35,6 +35,7 @@
 //! everything newer stays raw. Only the strict cut serializes its entire tail.
 
 mod prompt;
+mod recent_turns;
 mod segments;
 
 use std::borrow::Cow;
@@ -641,6 +642,77 @@ fn interrupted() -> SessionError {
     }
 }
 
+struct VisibleSummary {
+    summary: String,
+    window: Option<CheckpointWindow>,
+}
+
+/// Re-read a prefix window ending at `cut_seq` while keeping the original
+/// `snapshot` so a predecessor checkpoint whose physical seq trails `cut_seq`
+/// remains visible.
+async fn narrow_prefix_window(
+    db: &Db,
+    session_id: &str,
+    floor: i64,
+    snapshot: i64,
+    full_rows: &[(i64, serde_json::Value)],
+    cut_seq: i64,
+) -> Result<Option<(CheckpointWindow, Vec<(i64, serde_json::Value)>)>> {
+    let Some(cut_id) = full_rows
+        .iter()
+        .rev()
+        .find(|(seq, row)| *seq == cut_seq && row["type"].as_str() != Some("compaction"))
+        .and_then(|(_, row)| row["id"].as_str())
+    else {
+        return Ok(None);
+    };
+    let mut reached_cut = false;
+    let Some((window, rows)) =
+        CheckpointWindow::read_prefix(db, session_id, floor, snapshot, |row| {
+            if reached_cut {
+                return false;
+            }
+            if row["id"].as_str() == Some(cut_id) {
+                reached_cut = true;
+            }
+            fold_representable(row)
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok((window.range().1 == cut_seq).then_some((window, rows)))
+}
+
+/// Apply the read-only preview overlay (when magic-context is enabled) and
+/// decode the verified prefix rows so `summarize` never commits tags or drops.
+async fn decode_visible_prefix_rows(
+    ctx: &DrainCtx,
+    raw_rows: Vec<(i64, serde_json::Value)>,
+    applied_drops: &[u64],
+) -> Result<Vec<Message>> {
+    let mut values: Vec<serde_json::Value> = raw_rows.into_iter().map(|(_, value)| value).collect();
+    if ctx.config.magic_context.enabled {
+        let tags = crate::mctx::tagger::Tagger
+            .preview(&ctx.db, &ctx.session_id, &values)
+            .await?;
+        let mut drops = crate::mctx::tagger::drops(&ctx.db, &ctx.session_id).await?;
+        for tag in applied_drops {
+            drops.insert(*tag, crate::mctx::tagger::DropState::Applied);
+        }
+        crate::mctx::tagger::apply_overlay(
+            &mut values,
+            &tags,
+            &drops,
+            crate::mctx::tagger::OverlayMode::Request,
+        );
+    }
+    values
+        .into_iter()
+        .map(super::step::decode_row_owned)
+        .collect()
+}
+
 /// The read side of one compaction (upstream `summarize`): load the
 /// transcript, build the summarization request and stream it to completion,
 /// re-asking once when the reply skipped the summary template. Pure
@@ -650,7 +722,7 @@ async fn summarize(
     ctx: &DrainCtx,
     model: &ModelRef,
     session_model: &ModelRef,
-) -> std::result::Result<String, SessionError> {
+) -> std::result::Result<VisibleSummary, SessionError> {
     let run = SummaryRun::new(SummarySender {
         ctx,
         provider: &model.provider_id,
@@ -675,21 +747,68 @@ async fn summarize(
     // and floor match the live session.
     let (budget, count) = summary_budget(ctx, session_model, system_static.len());
     let head = super::step::mctx_head_preview(ctx, budget, session_model).await;
-    let rows = if ctx.config.magic_context.enabled {
-        // Apply the same preview drops the committed pass would apply, so the
-        // rows match what `load_overlaid_tail` renders for the live request
-        // after commit.
-        super::step::preview_overlaid_tail(
-            &ctx.db,
-            &ctx.session_id,
-            head.floor,
-            &head.applied_drops,
-        )
+    let latest = latest_seq(&ctx.db, &ctx.session_id)
         .await
-    } else {
-        super::step::load_history_after(&ctx.db, &ctx.session_id, head.floor).await
-    }
-    .map_err(|error| unknown_error(error.to_string()))?;
+        .map_err(|error| unknown_error(error.to_string()))?;
+    let planned_prefix = match CheckpointWindow::read_prefix(
+        &ctx.db,
+        &ctx.session_id,
+        head.floor,
+        latest,
+        fold_representable,
+    )
+    .await
+    .map_err(|error| unknown_error(error.to_string()))?
+    {
+        Some((full_window, full_rows)) => {
+            let policy = recent_turns::policy_for_visible(&budget);
+            match recent_turns::plan_prefix_boundary(
+                &full_rows,
+                full_window.range().0,
+                policy,
+                &|row| count(&live_row_text(row)),
+            ) {
+                Some(cut_seq) if cut_seq < full_window.range().1 => narrow_prefix_window(
+                    &ctx.db,
+                    &ctx.session_id,
+                    head.floor,
+                    latest,
+                    &full_rows,
+                    cut_seq,
+                )
+                .await
+                .map_err(|error| unknown_error(error.to_string()))?,
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    let (prefix_window, rows) = match planned_prefix {
+        Some((window, raw_rows)) => {
+            let rows = decode_visible_prefix_rows(ctx, raw_rows, &head.applied_drops)
+                .await
+                .map_err(|error| unknown_error(error.to_string()))?;
+            (Some(window), rows)
+        }
+        None => {
+            let rows = if ctx.config.magic_context.enabled {
+                // Apply the same preview drops the committed pass would apply, so the
+                // rows match what `load_overlaid_tail` renders for the live request
+                // after commit.
+                super::step::preview_overlaid_tail(
+                    &ctx.db,
+                    &ctx.session_id,
+                    head.floor,
+                    &head.applied_drops,
+                )
+                .await
+            } else {
+                super::step::load_history_after(&ctx.db, &ctx.session_id, head.floor).await
+            }
+            .map_err(|error| unknown_error(error.to_string()))?;
+            (None, rows)
+        }
+    };
     let (request, mut wire) = if same_model {
         // Reproduce the live request's in-memory transforms read-only: observe
         // the instruction sources after the rows are loaded (the baseline was
@@ -707,7 +826,8 @@ async fn summarize(
             &ctx.session_id,
         )
         .map_err(|error| unknown_error(error.to_string()))?;
-        let recall = if ctx.config.magic_context.enabled
+        let recall = if prefix_window.is_none()
+            && ctx.config.magic_context.enabled
             && matches!(rows.last(), Some(Message::User { .. }))
         {
             super::step::recall_block(ctx, &rows, head.context_snapshot.as_deref()).await
@@ -768,11 +888,15 @@ async fn summarize(
         let wire = SummaryWire::flat(&request, None);
         (request, wire)
     };
-    checkpoint_summary(budget, &count, async |tokens| {
+    let summary = checkpoint_summary(budget, &count, async |tokens| {
         wire.checkpoint_tokens = Some(tokens);
         bounded_reply(request, wire, true, &run).await
     })
-    .await
+    .await?;
+    Ok(VisibleSummary {
+        summary,
+        window: prefix_window,
+    })
 }
 
 /// How a summarization request relates to the live session prefix.
@@ -1580,7 +1704,7 @@ async fn publish_outcome(
     reason: CompactionReason,
     input_id: Option<String>,
     model: ModelRef,
-    run: Result<String, SessionError>,
+    run: Result<VisibleSummary, SessionError>,
     cancel: &CancellationToken,
 ) -> Result<BudgetFold, SessionError> {
     // Settle exactly once; never cancel the durable publication itself.
@@ -1590,7 +1714,50 @@ async fn publish_outcome(
         run
     };
     match run {
-        Ok(summary) => {
+        Ok(VisibleSummary {
+            summary,
+            window: Some(window),
+        }) => {
+            let mut marker = responses_compaction_marker();
+            let covered = window
+                .covered_through()
+                .expect("prefix window has coverage");
+            ox_core::checkpoint_window::set_covered_through(&mut marker, covered)
+                .map_err(|error| unknown_error(error.to_string()))?;
+            let published = ctx
+                .bus
+                .publish_visible_checkpoint(
+                    SessionEventData::CompactionEnded {
+                        session_id: ctx.session_id.clone(),
+                        reason,
+                        model: Some(model),
+                        provider_state: Some(marker),
+                        provider_context: None,
+                        text: summary,
+                        recent: String::new(),
+                        cost: None,
+                        tokens: None,
+                    },
+                    &window,
+                )
+                .await
+                .map_err(|publish| unknown_error(publish.to_string()))?;
+            if published {
+                Ok(BudgetFold::Published)
+            } else {
+                let error = SessionError {
+                    kind: "compaction.window-changed".to_owned(),
+                    message: "Compaction prefix changed while summarizing".to_owned(),
+                    status: None,
+                    response: None,
+                };
+                publish_failed(ctx, reason, input_id, error).await
+            }
+        }
+        Ok(VisibleSummary {
+            summary,
+            window: None,
+        }) => {
             ctx.bus
                 .publish(SessionEventData::CompactionEnded {
                     session_id: ctx.session_id.clone(),
@@ -1607,26 +1774,33 @@ async fn publish_outcome(
                 .map_err(|publish| unknown_error(publish.to_string()))?;
             Ok(BudgetFold::Published)
         }
-        Err(error) => {
-            ctx.bus
-                .publish(SessionEventData::CompactionFailed {
-                    session_id: ctx.session_id.clone(),
-                    reason,
-                    error: error.clone(),
-                    input_id,
-                    cost: None,
-                    tokens: None,
-                })
-                .await
-                .map_err(|publish| unknown_error(publish.to_string()))?;
-            tracing::warn!(session = %ctx.session_id, error = %error.message, "compaction failed");
-            Ok(if error.kind == "compaction.interrupted" {
-                BudgetFold::Cancelled
-            } else {
-                BudgetFold::Failed
-            })
-        }
+        Err(error) => publish_failed(ctx, reason, input_id, error).await,
     }
+}
+
+async fn publish_failed(
+    ctx: &DrainCtx,
+    reason: CompactionReason,
+    input_id: Option<String>,
+    error: SessionError,
+) -> Result<BudgetFold, SessionError> {
+    ctx.bus
+        .publish(SessionEventData::CompactionFailed {
+            session_id: ctx.session_id.clone(),
+            reason,
+            error: error.clone(),
+            input_id,
+            cost: None,
+            tokens: None,
+        })
+        .await
+        .map_err(|publish| unknown_error(publish.to_string()))?;
+    tracing::warn!(session = %ctx.session_id, error = %error.message, "compaction failed");
+    Ok(if error.kind == "compaction.interrupted" {
+        BudgetFold::Cancelled
+    } else {
+        BudgetFold::Failed
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1752,24 +1926,6 @@ fn plain_user_text(row: &serde_json::Value) -> Option<&str> {
     row.get("text")?.as_str()
 }
 
-/// A busy period can chain queued turns before idle. Tool calls, length
-/// continuations and failed attempts followed by recovery are not answers.
-fn active_start(rows: &[(i64, serde_json::Value)]) -> usize {
-    rows.iter()
-        .rposition(|(_, row)| match row["type"].as_str() {
-            Some("idle") => true,
-            Some("assistant") => match row["finish"].as_str() {
-                Some("stop" | "content-filter" | "unknown") => true,
-                Some("length" | "tool-calls" | "error") => {
-                    row["providerState"][super::step::FINAL_STEP_KEY] == true
-                }
-                _ => false,
-            },
-            _ => false,
-        })
-        .map_or(0, |i| i + 1)
-}
-
 /// `recent` can include history from before the last idle. Carry only its
 /// active suffix across another fold. Record the byte boundary alongside the
 /// existing checkpoint marker, never infer it from untrusted role labels.
@@ -1863,7 +2019,7 @@ fn pending_recent(
     rows: &[(i64, serde_json::Value)],
     count_tokens: &dyn Fn(&str) -> usize,
 ) -> Result<Recent, SummaryFailure> {
-    let active = &rows[active_start(rows)..];
+    let active = &rows[recent_turns::active_start(rows)..];
     let mut text = String::new();
     let mut boundary = PendingBoundary::Known(0);
     let mut remaining = RECENT_KEEP_TOKENS;
@@ -2292,7 +2448,7 @@ fn head_recent(
     tail: &[(i64, serde_json::Value)],
     count_tokens: &dyn Fn(&str) -> usize,
 ) -> Option<Recent> {
-    let start = active_start(tail);
+    let start = recent_turns::active_start(tail);
     if pending_synthetic(tail).is_some() {
         return None; // Only a prefix checkpoint can retain a raw tail.
     }
@@ -2374,6 +2530,18 @@ const CUT_DIGEST_TOKENS: usize = 200;
 /// nothing would ride a segment for free, letting one completion see far more
 /// than [`SEGMENT_TOKENS`].
 fn fold_row_text(row: &serde_json::Value) -> String {
+    row_text_with_tool_cap(row, fold_input::SUMMARY_TOOL_OUTPUT_CAP_BYTES)
+}
+
+/// One preserved raw row's live wire cost: unlike [`fold_row_text`] (which
+/// caps tool outputs at the 4 KiB summary tier), raw turns kept past
+/// `COVERED_THROUGH` re-enter the live request capped at
+/// [`super::output_budget::TOOL_OUTPUT_CAP_BYTES`] (32 KiB).
+fn live_row_text(row: &serde_json::Value) -> String {
+    row_text_with_tool_cap(row, super::output_budget::TOOL_OUTPUT_CAP_BYTES)
+}
+
+fn row_text_with_tool_cap(row: &serde_json::Value, tool_cap: usize) -> String {
     match row.get("type").and_then(serde_json::Value::as_str) {
         Some("compaction") => checkpoint_message(
             row.get("summary")
@@ -2386,8 +2554,10 @@ fn fold_row_text(row: &serde_json::Value) -> String {
         // This is a sizing hint, not the wire: charge a full tool allowance
         // plus marker for large JSON. Admission measures the actual head/tail.
         _ => recent_row_text_with(row, |output| {
-            let cap = fold_input::SUMMARY_TOOL_OUTPUT_CAP_BYTES;
-            Some(fold_input::limited_json(output, cap).unwrap_or_else(|| "x".repeat(cap + 128)))
+            Some(
+                fold_input::limited_json(output, tool_cap)
+                    .unwrap_or_else(|| "x".repeat(tool_cap + 128)),
+            )
         })
         .unwrap_or_default(),
     }
@@ -2821,6 +2991,7 @@ async fn prepare_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Option<Fol
     } else {
         0
     };
+    let is_overflow = matches!(trigger, FoldTrigger::Budget(_));
     let (session_model, pressure) = match trigger {
         FoldTrigger::Admitted {
             model,
@@ -2895,11 +3066,14 @@ async fn prepare_fold(ctx: &DrainCtx, trigger: FoldTrigger) -> Result<Option<Fol
     }
     let mut result = template_fold(
         ctx,
-        model,
-        budget,
-        latest,
-        covered,
-        started_at,
+        TemplateFoldInput {
+            model,
+            budget,
+            snapshot: latest,
+            floor: covered,
+            started_at,
+            keep_policy: recent_turns::policy_for_quiet(&budget, is_overflow),
+        },
         &count_tokens,
     )
     .await?;
@@ -3000,19 +3174,32 @@ fn summary_failure(error: SessionError) -> SummaryFailure {
     })
 }
 
+struct TemplateFoldInput {
+    model: ModelRef,
+    budget: Budget,
+    snapshot: i64,
+    floor: i64,
+    started_at: std::time::Instant,
+    keep_policy: recent_turns::KeepPolicy,
+}
+
 /// Replace only the stable prefix visible at startup. The read supplies the
 /// previous checkpoint at its logical boundary unless the head represents
 /// it already. Only protected prompts from this input ride `recent`; active
 /// and mid-fold rows stay raw even when the new event lands after them.
 async fn template_fold(
     ctx: &DrainCtx,
-    model: ModelRef,
-    budget: Budget,
-    snapshot: i64,
-    floor: i64,
-    started_at: std::time::Instant,
+    input: TemplateFoldInput,
     count_tokens: &(impl Fn(&str) -> usize + Send + Sync),
 ) -> Result<Option<FoldDraft>> {
+    let TemplateFoldInput {
+        model,
+        budget,
+        snapshot,
+        floor,
+        started_at,
+        keep_policy,
+    } = input;
     let Some((mut window, mut rows)) = CheckpointWindow::read_prefix(
         &ctx.db,
         &ctx.session_id,
@@ -3024,6 +3211,20 @@ async fn template_fold(
     else {
         return Ok(None);
     };
+    if let Some(cut_seq) =
+        recent_turns::plan_prefix_boundary(&rows, window.range().0, keep_policy, &|row| {
+            count_tokens(&live_row_text(row))
+        })
+        && cut_seq < window.range().1
+    {
+        let Some((narrowed_window, narrowed_rows)) =
+            narrow_prefix_window(&ctx.db, &ctx.session_id, floor, snapshot, &rows, cut_seq).await?
+        else {
+            return Ok(None);
+        };
+        window = narrowed_window;
+        rows = narrowed_rows;
+    }
     // Re-read only when a synthetic would be swallowed: truncating `rows`
     // alone would leave the checkpoint covering the omitted raw tail. Keep
     // the original snapshot since a predecessor can physically trail it.

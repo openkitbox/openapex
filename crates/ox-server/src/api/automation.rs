@@ -5,6 +5,7 @@
 //! must reject shell/code and event watches rather than granting them by
 //! default; those are created through the tools in a local session.
 
+use std::fmt;
 use std::path::Path;
 
 use anyhow::Result;
@@ -57,6 +58,7 @@ Find IDs with `automation_list`. Report what changed and the next run, if any, i
 
 /// Public snapshot in upstream wire spelling. The domain type spells the
 /// expiry `expiresAt`; upstream's `Automation.Info` exposes it as `expires`.
+#[must_use]
 pub fn info_to_value(info: &Info) -> Value {
     let mut value = serde_json::to_value(info).unwrap_or_else(|_| json!({}));
     if let Some(map) = value.as_object_mut()
@@ -134,6 +136,129 @@ fn internal(res: &mut Response, error: &anyhow::Error) {
         "InternalServerError",
         &error.to_string(),
     );
+}
+
+/// Typed failure returned by public automation operations.
+#[derive(Debug)]
+pub enum AutomationOpError {
+    /// Automations are disabled in server configuration.
+    Disabled,
+    /// No automation with this id exists (or it cannot transition).
+    NotFound(String),
+    /// The requested operation is invalid for the automation's current state.
+    Invalid(String),
+    /// The operation is forbidden in this scope.
+    Forbidden(String),
+    /// A session referenced by the automation does not exist.
+    MissingSession(String),
+    /// Any unexpected database or runtime failure.
+    Other(anyhow::Error),
+}
+
+impl fmt::Display for AutomationOpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => f.write_str(crate::automation_host::DISABLED_MESSAGE),
+            Self::NotFound(id) => write!(f, "Automation not found: {id}"),
+            Self::Invalid(message) | Self::Forbidden(message) => f.write_str(message),
+            Self::MissingSession(session_id) => write!(f, "Session not found: {session_id}"),
+            Self::Other(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for AutomationOpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            Self::Disabled
+            | Self::NotFound(_)
+            | Self::Invalid(_)
+            | Self::Forbidden(_)
+            | Self::MissingSession(_) => None,
+        }
+    }
+}
+
+impl From<anyhow::Error> for AutomationOpError {
+    fn from(error: anyhow::Error) -> Self {
+        match error.downcast::<HostError>() {
+            Ok(HostError::Disabled) => Self::Disabled,
+            Ok(HostError::NotFound(id)) => Self::NotFound(id),
+            Ok(HostError::Invalid(message)) => Self::Invalid(message),
+            Ok(HostError::Forbidden(message)) => Self::Forbidden(message),
+            Ok(HostError::MissingSession(session_id)) => Self::MissingSession(session_id),
+            Err(other) => Self::Other(other),
+        }
+    }
+}
+
+/// Return whether the automation `id` is currently running in this process.
+#[must_use]
+pub fn is_automation_running(app: &crate::api::AppState, id: &str) -> bool {
+    app.automation_running.contains(id)
+}
+
+/// Pause or resume an automation through the single guarded status transition path.
+pub async fn set_automation_status(
+    app: &crate::api::AppState,
+    id: &str,
+    status: Status,
+) -> std::result::Result<Info, AutomationOpError> {
+    if !enabled(app) {
+        return Err(AutomationOpError::Disabled);
+    }
+    let Some(info) = AutomationStore::new(&app.db).get(id).await? else {
+        return Err(AutomationOpError::NotFound(id.to_owned()));
+    };
+    change_status(&app.db, &info, status)
+        .await?
+        .ok_or_else(|| AutomationOpError::NotFound(id.to_owned()))
+}
+
+/// Run an active timer automation immediately through the authoritative manual-run path.
+pub async fn run_automation_now(
+    app: &crate::api::AppState,
+    id: &str,
+) -> std::result::Result<Info, AutomationOpError> {
+    if !enabled(app) {
+        return Err(AutomationOpError::Disabled);
+    }
+    let Some(info) = AutomationStore::new(&app.db).get(id).await? else {
+        return Err(AutomationOpError::NotFound(id.to_owned()));
+    };
+    crate::automation_wiring::run_now(app, &info.project_id, id)
+        .await
+        .map_err(AutomationOpError::from)
+}
+
+/// Delete an automation and forget its process-local action grants.
+pub async fn delete_automation(
+    app: &crate::api::AppState,
+    id: &str,
+) -> std::result::Result<(), AutomationOpError> {
+    if !enabled(app) {
+        return Err(AutomationOpError::Disabled);
+    }
+    if AutomationStore::new(&app.db).delete(id).await? {
+        app.automation_grants.forget(id);
+        Ok(())
+    } else {
+        Err(AutomationOpError::NotFound(id.to_owned()))
+    }
+}
+
+fn map_op_error(res: &mut Response, error: AutomationOpError) {
+    match error {
+        AutomationOpError::Disabled => disabled(res),
+        AutomationOpError::NotFound(id) => not_found(res, &id),
+        AutomationOpError::Invalid(message) => invalid_automation(res, &message),
+        AutomationOpError::Forbidden(message) => forbidden(res, &message),
+        AutomationOpError::MissingSession(session_id) => {
+            crate::api::session::session_not_found(res, &session_id);
+        }
+        AutomationOpError::Other(error) => internal(res, &error),
+    }
 }
 
 fn map_host_error(res: &mut Response, error: &anyhow::Error) {
@@ -457,8 +582,8 @@ async fn set_status(req: &mut Request, depot: &mut Depot, res: &mut Response, st
         invalid(res, "Missing automation id");
         return;
     };
-    let info = match scoped_info(app, &id, &directory).await {
-        Ok(Some(info)) => info,
+    match scoped_info(app, &id, &directory).await {
+        Ok(Some(_)) => {}
         Ok(None) => {
             not_found(res, &id);
             return;
@@ -467,14 +592,13 @@ async fn set_status(req: &mut Request, depot: &mut Depot, res: &mut Response, st
             map_host_error(res, &error);
             return;
         }
-    };
-    match change_status(&app.db, &info, status).await {
-        Ok(Some(updated)) => res.render(Json(envelope(
+    }
+    match set_automation_status(app, &id, status).await {
+        Ok(updated) => res.render(Json(envelope(
             &directory,
             info_to_value_running(&updated, &app.automation_running),
         ))),
-        Ok(None) => not_found(res, &id),
-        Err(error) => map_host_error(res, &error),
+        Err(error) => map_op_error(res, error),
     }
 }
 
@@ -500,8 +624,8 @@ pub(crate) async fn run(req: &mut Request, depot: &mut Depot, res: &mut Response
         invalid(res, "Missing automation id");
         return;
     };
-    let info = match scoped_info(app, &id, &directory).await {
-        Ok(Some(info)) => info,
+    match scoped_info(app, &id, &directory).await {
+        Ok(Some(_)) => {}
         Ok(None) => {
             not_found(res, &id);
             return;
@@ -510,13 +634,13 @@ pub(crate) async fn run(req: &mut Request, depot: &mut Depot, res: &mut Response
             map_host_error(res, &error);
             return;
         }
-    };
-    match crate::automation_wiring::run_now(app, &info.project_id, &id).await {
+    }
+    match run_automation_now(app, &id).await {
         Ok(info) => res.render(Json(envelope(
             &directory,
             info_to_value_running(&info, &app.automation_running),
         ))),
-        Err(error) => map_host_error(res, &error),
+        Err(error) => map_op_error(res, error),
     }
 }
 
@@ -543,12 +667,10 @@ pub(crate) async fn delete(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
     }
-    match AutomationStore::new(&app.db).delete(&id).await {
-        Ok(true) => {
-            app.automation_grants.forget(&id);
+    match delete_automation(app, &id).await {
+        Ok(()) => {
             res.status_code(StatusCode::NO_CONTENT);
         }
-        Ok(false) => not_found(res, &id),
-        Err(error) => internal(res, &error),
+        Err(error) => map_op_error(res, error),
     }
 }

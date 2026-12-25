@@ -190,7 +190,7 @@ const RRF_K: f64 = 60.0;
 
 /// Which corpus a hit came from. The discriminant indexes [`SourceFilter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Source {
+pub enum Source {
     /// Durable project facts (`mc_memory`).
     Memory,
     /// Session-scoped parked intentions (`mc_note`).
@@ -205,7 +205,8 @@ pub(crate) enum Source {
 
 impl Source {
     /// The label printed in a result line and accepted in `sources`.
-    fn label(self) -> &'static str {
+    #[must_use]
+    pub fn label(self) -> &'static str {
         match self {
             Source::Memory => "memory",
             Source::Note => "note",
@@ -216,7 +217,8 @@ impl Source {
     }
 
     /// Parse a `sources` entry.
-    fn parse(name: &str) -> Option<Self> {
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
         match name {
             "memory" => Some(Source::Memory),
             "note" => Some(Source::Note),
@@ -230,28 +232,48 @@ impl Source {
 
 /// The set of sources a query may draw from, indexed by [`Source`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SourceFilter([bool; 5]);
+pub struct SourceFilter([bool; 5]);
 
 impl SourceFilter {
     /// Every source (the default when `sources` is omitted or empty).
-    pub(crate) const ALL: Self = Self([true; 5]);
+    pub const ALL: Self = Self([true; 5]);
+
+    /// No sources enabled.
+    pub const EMPTY: Self = Self([false; 5]);
 
     /// The lanes automatic recall draws from: memories, notes and folded
     /// compartments — context that can drift out of the live window without
     /// the model noticing. Not the transcript (whatever is in the window is
     /// already in the request) and not commit history (a different corpus,
     /// and one the model asks about explicitly).
-    pub(crate) const RECALL: Self = Self([true, true, true, false, false]);
+    pub const RECALL: Self = Self([true, true, true, false, false]);
+
+    /// Filter containing only `source`.
+    #[must_use]
+    pub const fn only(source: Source) -> Self {
+        let mut bits = [false; 5];
+        bits[source as usize] = true;
+        Self(bits)
+    }
+
+    /// This filter with `source` included.
+    #[must_use]
+    pub fn with(mut self, source: Source) -> Self {
+        self.0[source as usize] = true;
+        self
+    }
 
     /// This filter with `source` excluded (recall for a session whose memory
     /// switch is off drops the memory lane, keeps the rest).
     #[must_use]
-    pub(crate) fn without(mut self, source: Source) -> Self {
+    pub fn without(mut self, source: Source) -> Self {
         self.0[source as usize] = false;
         self
     }
 
-    fn contains(self, source: Source) -> bool {
+    /// Whether `source` is enabled in this filter.
+    #[must_use]
+    pub fn contains(self, source: Source) -> bool {
         self.0[source as usize]
     }
 
@@ -264,7 +286,7 @@ impl SourceFilter {
 /// scope choice: memories are project-wide already, and notes and the
 /// transcript always belong to the current session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CompartmentScope {
+pub enum CompartmentScope {
     /// The current session only (the default, and what recall uses).
     Session,
     /// Every session whose directory equals the current project directory,
@@ -283,51 +305,52 @@ impl CompartmentScope {
 }
 
 /// One search request. Borrowed so the tool need not clone its inputs.
-pub(crate) struct SearchRequest<'a> {
+#[derive(Debug, Clone, Copy)]
+pub struct SearchRequest<'a> {
     /// Project scope (the working directory key memories are written under).
-    pub(crate) project: &'a str,
+    pub project: &'a str,
     /// The current session: scopes notes and the transcript, and compartments
     /// unless `compartment_scope` widens them to the project.
-    pub(crate) session_id: &'a str,
+    pub session_id: &'a str,
     /// Whether compartments come from this session or the whole project.
-    pub(crate) compartment_scope: CompartmentScope,
+    pub compartment_scope: CompartmentScope,
     /// The raw user query.
-    pub(crate) query: &'a str,
+    pub query: &'a str,
     /// Which sources to search.
-    pub(crate) sources: SourceFilter,
+    pub sources: SourceFilter,
     /// Maximum number of merged hits to return.
-    pub(crate) limit: usize,
+    pub limit: usize,
     /// Inclusive lower bound on `created_at` (ms), from `from`.
-    pub(crate) from_ms: Option<i64>,
+    pub from_ms: Option<i64>,
     /// Inclusive upper bound on `created_at` (ms), from `to`.
-    pub(crate) to_ms: Option<i64>,
+    pub to_ms: Option<i64>,
 }
 
 /// One unified hit, with the context needed to act on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SearchHit {
+pub struct SearchHit {
     /// Which corpus the hit came from.
-    pub(crate) source: Source,
+    pub source: Source,
     /// The source row's handle (`#N` bodies for memory/note; opaque id for
     /// compartments; the message id for a transcript row; the 7-character
     /// short oid for a commit).
-    pub(crate) id: String,
+    pub id: String,
     /// A short window around the match.
-    pub(crate) snippet: String,
+    pub snippet: String,
     /// The within-source relevance band (see the module docs on ranking).
-    pub(crate) score: i64,
+    pub score: i64,
     /// Owning scope: the project (memories) or the session (all else).
-    pub(crate) scope: String,
+    pub scope: String,
     /// Memory category.
-    pub(crate) category: Option<String>,
+    pub category: Option<String>,
     /// Note status (`active`/`pending`/`dismissed`).
-    pub(crate) status: Option<String>,
+    pub status: Option<String>,
     /// Compartment title.
-    pub(crate) title: Option<String>,
+    pub title: Option<String>,
     /// Covered ordinal range (compartments).
-    pub(crate) range: Option<(i64, i64)>,
+    pub range: Option<(i64, i64)>,
     /// Message ordinal (transcript).
-    pub(crate) ordinal: Option<i64>,
+    pub ordinal: Option<i64>,
 }
 
 impl SearchHit {
@@ -525,7 +548,7 @@ struct TranscriptRow {
 
 /// Run one search: query every selected source and return the merged,
 /// deterministically ordered hits (at most `request.limit`).
-pub(crate) async fn search(
+pub async fn search(
     db: &Db,
     embedder: Option<&super::embed::Embedder>,
     request: &SearchRequest<'_>,

@@ -34,6 +34,7 @@ mod transfer;
 mod user_shell;
 
 pub(crate) use compaction::compact;
+pub use compaction::{CompactionAdmitError, admit_and_dispatch_compaction};
 pub(crate) use control::{
     background, command, generate, interrupt, move_session, permission_get, permission_list,
     permission_reply, synthetic, wait_idle,
@@ -42,7 +43,8 @@ pub(crate) use environment::set as set_environment;
 pub use inbox::{AdmitError, admit_user_prompt};
 pub(crate) use inbox::{inbox_cancel, inbox_list, inbox_update};
 pub use lifecycle::{
-    CreatedRootSession, RootSessionSpec, create_root_session, delete_session_tree,
+    CreatedRootSession, ForkSessionError, RootSessionSpec, create_root_session,
+    delete_session_tree, fork_session,
 };
 pub(crate) use lifecycle::{create, fork, get, remove, update};
 pub(crate) use listing::list;

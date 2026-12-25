@@ -27,45 +27,50 @@ const MAX_DEPTH: usize = 16;
 
 const FAMILY_COLUMNS: &str = "id, parent_id, title, agent, time_created, time_updated";
 
-/// One session of the family, only the columns the response needs.
-struct Member {
-    id: String,
-    parent_id: Option<String>,
-    title: Option<String>,
-    agent: Option<String>,
-    created: i64,
-    updated: i64,
+/// One session of the family, carrying the fields read from `session_v2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyMember {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub title: Option<String>,
+    pub agent: Option<String>,
+    pub time_created: i64,
+    pub time_updated: i64,
 }
 
-impl Member {
+impl FamilyMember {
     fn json(&self, running: bool) -> Value {
         json!({
             "id": self.id,
             "title": self.title,
             "agent": self.agent,
             "parentID": self.parent_id,
-            "time": { "created": self.created, "updated": self.updated },
+            "time": { "created": self.time_created, "updated": self.time_updated },
             "running": running,
         })
     }
 }
 
-fn map_member(row: &ox_db::turso::Row) -> ox_db::turso::Result<Member> {
-    Ok(Member {
+fn map_member(row: &ox_db::turso::Row) -> ox_db::turso::Result<FamilyMember> {
+    Ok(FamilyMember {
         id: row.get(0)?,
         parent_id: row.get(1)?,
         title: row.get(2)?,
         agent: row.get(3)?,
-        created: row.get(4)?,
-        updated: row.get(5)?,
+        time_created: row.get(4)?,
+        time_updated: row.get(5)?,
     })
 }
 
 /// Append one breadth-first level to `out`: oldest first (ties by id), ids
 /// already present skipped (a cycle can never re-admit a session), and the
 /// total capped at [`MAX_SESSIONS`]. Returns how many sessions were added.
-fn admit_level(out: &mut Vec<Member>, mut level: Vec<Member>) -> usize {
-    level.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+fn admit_level(out: &mut Vec<FamilyMember>, mut level: Vec<FamilyMember>) -> usize {
+    level.sort_by(|a, b| {
+        a.time_created
+            .cmp(&b.time_created)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     let before = out.len();
     for member in level {
         if out.len() >= MAX_SESSIONS {
@@ -78,7 +83,7 @@ fn admit_level(out: &mut Vec<Member>, mut level: Vec<Member>) -> usize {
     out.len() - before
 }
 
-async fn load_member(db: &Db, id: &str) -> Result<Option<Member>> {
+async fn load_member(db: &Db, id: &str) -> Result<Option<FamilyMember>> {
     let sql = format!("SELECT {FAMILY_COLUMNS} FROM session_v2 WHERE id = ?1");
     let conn = db.acquire().await?;
     let mut stmt = conn.prepare(&sql).await?;
@@ -89,7 +94,7 @@ async fn load_member(db: &Db, id: &str) -> Result<Option<Member>> {
 /// Walk `parent_id` upward from `start` to the root. Stops early at a missing
 /// parent row, at a session already on the trail (a cycle), or after
 /// [`MAX_DEPTH`] steps.
-async fn find_root(db: &Db, start: Member) -> Result<Member> {
+async fn find_root(db: &Db, start: FamilyMember) -> Result<FamilyMember> {
     let mut trail = vec![start.id.clone()];
     let mut current = start;
     for _ in 0..MAX_DEPTH {
@@ -112,7 +117,7 @@ async fn find_root(db: &Db, start: Member) -> Result<Member> {
 /// `2 * MAX_SESSIONS` rows are read: ids already admitted (at most
 /// `MAX_SESSIONS`) may come back and be skipped, and any further row would be
 /// refused by the cap anyway, so a parent with a huge fan-out stays cheap.
-async fn load_children_of(db: &Db, parents: &[Member]) -> Result<Vec<Member>> {
+async fn load_children_of(db: &Db, parents: &[FamilyMember]) -> Result<Vec<FamilyMember>> {
     let placeholders = (1..=parents.len())
         .map(|n| format!("?{n}"))
         .collect::<Vec<_>>()
@@ -137,7 +142,7 @@ async fn load_children_of(db: &Db, parents: &[Member]) -> Result<Vec<Member>> {
 }
 
 /// The family of `id`, root first; `None` when `id` does not exist.
-async fn load_family(db: &Db, id: &str) -> Result<Option<Vec<Member>>> {
+pub async fn load_family(db: &Db, id: &str) -> Result<Option<Vec<FamilyMember>>> {
     let Some(start) = load_member(db, id).await? else {
         return Ok(None);
     };
