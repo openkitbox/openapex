@@ -12,6 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use salvo::http::{Method, StatusCode};
 use salvo::prelude::*;
+use salvo::websocket::WebSocketUpgrade;
 use serde::{Deserialize, Serialize};
 
 use ox_core::event_bus::EventBus;
@@ -849,6 +850,57 @@ async fn agent_list(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         },
         data,
     }));
+}
+
+/// Return whether the remote JSON-RPC route is configured and authenticated.
+///
+/// The route owner calls this before performing a WebSocket upgrade. Keeping
+/// the admission decision here makes the managed Basic credential policy the
+/// single authentication producer for HTTP and remote RPC.
+#[must_use]
+pub fn remote_rpc_auth_allowed(state: &AppState, req: &Request) -> bool {
+    state.services().config.remote_rpc_listen.is_some()
+        && state.service_password.is_some()
+        && service_auth_allowed(req, state.service_password.as_deref())
+}
+
+/// Render the fail-closed response for a remote RPC request that cannot be
+/// admitted. A missing service password is intentionally indistinguishable
+/// from an invalid credential at this boundary.
+pub fn render_remote_rpc_unauthorized(res: &mut Response) {
+    render_service_unauthorized(res);
+}
+
+#[handler]
+async fn remote_rpc(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), StatusError> {
+    let Some(state) = state(depot, res).cloned() else {
+        return Ok(());
+    };
+    if !remote_rpc_auth_allowed(&state, req) {
+        render_remote_rpc_unauthorized(res);
+        return Ok(());
+    }
+    WebSocketUpgrade::new()
+        .max_message_size(16 * 1024 * 1024)
+        .max_frame_size(16 * 1024 * 1024)
+        .upgrade(req, res, move |ws| async move {
+            crate::rpc::server::serve_websocket(ws, state).await;
+        })
+        .await
+}
+
+/// Build the remote-only router. It is mounted on the explicitly configured
+/// remote listener, never on the regular HTTP/TUI listener.
+#[must_use]
+pub fn build_remote_rpc_router(state: AppState) -> Router {
+    Router::new()
+        .hoop(affix_state::inject(state))
+        .hoop(reject_when_closing)
+        .push(Router::with_path("rpc").get(remote_rpc))
 }
 
 /// Build the salvo router with all `/api` endpoints mounted.

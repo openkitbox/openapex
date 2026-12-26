@@ -12,6 +12,27 @@ fn automations_are_enabled_by_default_but_can_be_disabled() {
 }
 
 #[test]
+fn remote_rpc_is_disabled_by_default_and_accepts_explicit_socket() {
+    assert!(Config::default().remote_rpc_listen.is_none());
+    let config = Config::parse_from_bytes(
+        PathBuf::from("ox.toml"),
+        b"remote_rpc_listen = \"127.0.0.1:9876\"\n",
+    )
+    .expect("remote rpc listener address should parse");
+    assert_eq!(config.remote_rpc_listen.as_deref(), Some("127.0.0.1:9876"));
+}
+
+#[test]
+fn remote_rpc_rejects_invalid_listener_address() {
+    let error = Config::parse_from_bytes(
+        PathBuf::from("ox.toml"),
+        b"remote_rpc_listen = \"not-an-address\"\n",
+    )
+    .expect_err("invalid remote rpc listener must fail closed");
+    assert!(error.to_string().contains("remote_rpc_listen"));
+}
+
+#[test]
 fn archive_retention_days_defaults_to_thirty() {
     let default = MctxConfig::default();
     assert_eq!(default.archive_retention_days, 30);

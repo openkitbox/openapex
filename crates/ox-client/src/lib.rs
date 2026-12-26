@@ -29,6 +29,7 @@ use opencode_tui::plugins::host::External;
 
 mod config;
 mod follow;
+pub mod remote_rpc;
 mod service;
 #[cfg(test)]
 mod tests;

@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::time::Duration;
 
 use salvo::websocket::{Message, WebSocket};
 
@@ -16,6 +17,8 @@ use tokio::io::split;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+const TRANSPORT_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bytes or a non-text message delivered by a transport to the RPC core.
 #[derive(Debug)]
@@ -31,7 +34,7 @@ pub(crate) enum Incoming {
 /// Future returned by a transport's I/O loop.
 pub(crate) type TransportFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-/// Adapts one bidirectional transport to the shared JSON-RPC connection loop.
+/// Adapts one bidirectional transport to the shared RPC connection loop.
 ///
 /// Implementations only translate transport messages into [`Incoming`] and
 /// write the already-serialized JSON frames received from `outgoing`.
@@ -97,11 +100,13 @@ impl RpcTransport for WebSocketTransport {
                     },
                     frame = outgoing.recv() => match frame {
                         Some(frame) => {
-                            let sent = tokio::select! {
-                                () = stop.cancelled() => false,
-                                () = writer_stop.cancelled() => false,
-                                result = self.socket.send(Message::text(frame)) => result.is_ok(),
-                            };
+                            let sent = send_websocket_frame(
+                                &mut self.socket,
+                                frame,
+                                &stop,
+                                &writer_stop,
+                            )
+                            .await;
                             if !sent {
                                 break;
                             }
@@ -110,16 +115,9 @@ impl RpcTransport for WebSocketTransport {
                     }
                 }
             }
-            let _ = tokio::select! {
-                () = stop.cancelled() => Ok(()),
-                () = writer_stop.cancelled() => Ok(()),
-                result = self.socket.close() => result,
-            };
-            tokio::select! {
-                () = stop.cancelled() => {},
-                () = writer_stop.cancelled() => {},
-                _ = incoming.send(Incoming::Closed) => {},
-            }
+            writer_stop.cancel();
+            let _ = self.socket.close().await;
+            let _ = incoming.send(Incoming::Closed).await;
         })
     }
 }
@@ -174,9 +172,27 @@ impl RpcTransport for UnixTransport {
                     }
                 }
             }
+            writer_stop.cancel();
             let _ = incoming.send(Incoming::Closed).await;
         })
     }
+}
+
+async fn send_websocket_frame(
+    socket: &mut WebSocket,
+    frame: String,
+    stop: &CancellationToken,
+    writer_stop: &CancellationToken,
+) -> bool {
+    tokio::time::timeout(TRANSPORT_IO_TIMEOUT, async {
+        tokio::select! {
+            () = stop.cancelled() => false,
+            () = writer_stop.cancelled() => false,
+            result = socket.send(Message::text(frame)) => result.is_ok(),
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn write_frame(writer: &mut tokio::io::WriteHalf<UnixStream>, frame: &str) -> io::Result<()> {

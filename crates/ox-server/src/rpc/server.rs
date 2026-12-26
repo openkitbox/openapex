@@ -25,10 +25,6 @@ use salvo::Service;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
-use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWriteExt;
-use tokio::io::WriteHalf;
-use tokio::io::split;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -46,6 +42,7 @@ use super::protocol::{
     reject_unknown_params, validate_hello_params,
 };
 use super::stream::{EndReason, FeedOptions, Subscription, event_feed_with_report};
+use super::transport::{Incoming, RpcTransport, UnixTransport, WebSocketTransport};
 
 /// Socket file name under `<ox home>/run`, separate from the HTTP/SSE socket.
 pub const RPC_SOCKET_NAME: &str = "ox-rpc.sock";
@@ -740,11 +737,35 @@ impl Connection {
     }
 }
 
-/// Serve one accepted connection until the client closes or the composition
-/// shuts down. Frames are parsed once; dispatched calls run concurrently so a
-/// `request.cancel` can reach an in-flight request on the same socket.
+/// Serve one accepted WebSocket through the shared RPC connection core.
+pub(crate) async fn serve_websocket(socket: salvo::websocket::WebSocket, state: AppState) {
+    let service = Arc::new(Service::new(crate::api::build_router(state.clone())));
+    let shutdown = state.runtime.stop().child_token();
+    serve_transport(
+        WebSocketTransport::new(socket),
+        service,
+        state,
+        shutdown,
+        None,
+    )
+    .await;
+}
+
+/// Serve one accepted Unix connection through the shared transport-independent
+/// RPC connection core. Frames are parsed once; dispatched calls run
+/// concurrently so a `request.cancel` can reach an in-flight request.
 pub(crate) async fn serve_connection(
     stream: UnixStream,
+    service: Arc<Service>,
+    state: AppState,
+    shutdown: CancellationToken,
+    text: Option<Arc<ox_llm::plain_text_service::DevelopmentTextService>>,
+) {
+    serve_transport(UnixTransport::new(stream), service, state, shutdown, text).await;
+}
+
+async fn serve_transport<T: RpcTransport>(
+    transport: T,
     service: Arc<Service>,
     state: AppState,
     shutdown: CancellationToken,
@@ -757,10 +778,16 @@ pub(crate) async fn serve_connection(
         directory,
         text,
     };
+    let (incoming_tx, mut incoming_rx) = mpsc::channel(WRITER_QUEUE);
     let (writer_tx, writer_rx) = mpsc::channel::<String>(WRITER_QUEUE);
+    let transport_stop = CancellationToken::new();
     let writer_stop = CancellationToken::new();
-    let (mut reader, write) = split(stream);
-    let mut writer_task = tokio::spawn(writer_loop(writer_rx, write, writer_stop.clone()));
+    let mut transport_task = tokio::spawn(transport.run(
+        incoming_tx,
+        writer_rx,
+        transport_stop.clone(),
+        writer_stop.clone(),
+    ));
     let mut connection = Connection {
         context,
         writer: Some(writer_tx),
@@ -772,30 +799,24 @@ pub(crate) async fn serve_connection(
         shutdown,
     };
     let mut decoder = FrameDecoder::new();
-    let mut buffer = [0u8; 8192];
+    let mut transport_open = true;
 
-    loop {
+    while transport_open {
         tokio::select! {
-            () = connection.shutdown.cancelled() => {
-                break;
-            }
-            read = reader.read(&mut buffer) => match read {
-                Ok(0) | Err(_) => break,
-                Ok(count) => {
-                    let lines = match decoder.push(&buffer[..count]) {
-                        Ok(lines) => lines,
-                        Err(error) => {
-                            if !connection.send(error_response(None, frame_error(error))).await
-                                || error.must_close()
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                    };
-                    for line in lines {
-                        let value = match parse_frame(&line) {
-                            Ok(value) => value,
+            () = connection.shutdown.cancelled() => break,
+            incoming = incoming_rx.recv() => {
+                let Some(incoming) = incoming else { break };
+                match incoming {
+                    Incoming::Closed => transport_open = false,
+                    Incoming::Binary => {
+                        let _ = connection
+                            .send(error_response(None, RpcError::new(ErrorCode::InvalidRequest)))
+                            .await;
+                        break;
+                    }
+                    Incoming::Bytes(chunk) => {
+                        let lines = match decoder.push(&chunk) {
+                            Ok(lines) => lines,
                             Err(error) => {
                                 if !connection.send(error_response(None, frame_error(error))).await
                                     || error.must_close()
@@ -805,24 +826,46 @@ pub(crate) async fn serve_connection(
                                 continue;
                             }
                         };
-                        if !handle_frame(&mut connection, &value).await {
+                        let mut keep_open = true;
+                        for line in lines {
+                            let value = match parse_frame(&line) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    if !connection.send(error_response(None, frame_error(error))).await
+                                        || error.must_close()
+                                    {
+                                        keep_open = false;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            };
+                            if !handle_frame(&mut connection, &value).await {
+                                keep_open = false;
+                                break;
+                            }
+                        }
+                        if !keep_open {
                             break;
                         }
                     }
                 }
-            },
+            }
         }
     }
 
     connection.end_subscriptions();
     connection.cleanup().await;
     drop(connection);
-    if tokio::time::timeout(WRITER_DRAIN, &mut writer_task)
+    transport_stop.cancel();
+    if tokio::time::timeout(WRITER_DRAIN, &mut transport_task)
         .await
         .is_err()
     {
         writer_stop.cancel();
-        let _ = writer_task.await;
+        transport_stop.cancel();
+        transport_task.abort();
+        let _ = transport_task.await;
     }
 }
 
@@ -866,6 +909,15 @@ async fn handle_frame(connection: &mut Connection, value: &Value) -> bool {
             ))
             .await;
     }
+    if handshaked && name == "hello" {
+        return connection
+            .send(error_response(
+                Some(&id),
+                RpcError::new(ErrorCode::InvalidRequest),
+            ))
+            .await;
+    }
+
     let result = match name.as_str() {
         "hello" => connection.hello(params.as_ref()).await,
         "event.subscribe" => connection.subscribe(params.as_ref()).await,
@@ -907,35 +959,6 @@ fn frame_error(error: FrameError) -> RpcError {
         _ => ErrorCode::InternalError,
     };
     RpcError::new(code)
-}
-
-async fn writer_loop(
-    mut receiver: mpsc::Receiver<String>,
-    mut write: WriteHalf<UnixStream>,
-    stop: CancellationToken,
-) {
-    loop {
-        let frame = tokio::select! {
-            () = stop.cancelled() => break,
-            frame = receiver.recv() => match frame {
-                Some(frame) => frame,
-                None => break,
-            },
-        };
-        let written = tokio::select! {
-            () = stop.cancelled() => false,
-            result = write_frame(&mut write, &frame) => result.is_ok(),
-        };
-        if !written {
-            break;
-        }
-    }
-}
-
-async fn write_frame(write: &mut WriteHalf<UnixStream>, frame: &str) -> io::Result<()> {
-    write.write_all(frame.as_bytes()).await?;
-    write.write_all(b"\n").await?;
-    write.flush().await
 }
 
 /// Unlinks only the socket this process actually bound. The lock file is

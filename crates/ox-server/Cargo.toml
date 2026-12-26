@@ -21,7 +21,7 @@ ox-mcp.workspace = true
 ox-schema.workspace = true
 ox-tools.workspace = true
 rand.workspace = true
-salvo = { workspace = true, features = ["server", "http1", "http2", "sse", "affix-state", "logging", "unix"] }
+salvo = { workspace = true, features = ["server", "http1", "http2", "sse", "websocket", "affix-state", "logging", "unix"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true

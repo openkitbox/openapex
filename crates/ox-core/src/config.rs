@@ -1,6 +1,7 @@
 //! Configuration loaded from `~/.ox/ox.toml` with environment-variable overrides.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +26,7 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
 /// Environment variable overrides.
 pub const ENV_DB_PATH: &str = "OX_DB_PATH";
 pub const ENV_LISTEN: &str = "OX_LISTEN";
+pub const ENV_REMOTE_RPC_LISTEN: &str = "OX_REMOTE_RPC_LISTEN";
 pub const ENV_ALMA_LISTEN: &str = "OX_ALMA_LISTEN";
 pub const ENV_SUBAGENT_DEPTH: &str = "OX_SUBAGENT_DEPTH";
 
@@ -739,6 +741,9 @@ pub struct Config {
     /// Address the HTTP server listens on.
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Optional remote JSON-RPC WebSocket listener address. Disabled by default.
+    #[serde(default)]
+    pub remote_rpc_listen: Option<String>,
     /// Heartbeat interval for the `event.subscribe` SSE stream, in
     /// milliseconds. Upstream hardcodes 15 seconds
     /// (`Stream.tick("15 seconds")`); the default matches. Exposed for
@@ -807,6 +812,7 @@ impl Default for Config {
             llm: LlmConfig::default(),
             db_path: default_db_path(),
             listen: default_listen(),
+            remote_rpc_listen: None,
             event_heartbeat_ms: default_event_heartbeat_ms(),
             magic_context: MctxConfig::default(),
             privacy: PrivacyConfig::default(),
@@ -1103,6 +1109,10 @@ impl Config {
             let trimmed = alma_listen.trim();
             self.alma.listen = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         }
+        if let Ok(remote_rpc_listen) = std::env::var(ENV_REMOTE_RPC_LISTEN) {
+            let trimmed = remote_rpc_listen.trim();
+            self.remote_rpc_listen = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
         if let Ok(raw) = std::env::var(ENV_SUBAGENT_DEPTH) {
             match raw.trim().parse::<usize>() {
                 Ok(depth) => self.subagent.depth = depth,
@@ -1131,6 +1141,12 @@ impl Config {
                 "timezone must not be empty when set"
             );
         }
+        if let Some(address) = self.remote_rpc_listen.as_deref() {
+            anyhow::ensure!(
+                address.parse::<SocketAddr>().is_ok(),
+                "remote_rpc_listen must be a valid host:port address"
+            );
+        }
         self.llm.validate()?;
         self.subagent.validate()?;
         self.roles.validate()?;
@@ -1146,6 +1162,10 @@ impl Config {
     /// boundary.
     pub fn pin_restart_only(&mut self, running: &Config) -> Vec<&'static str> {
         let mut rejected = Vec::new();
+        if self.remote_rpc_listen != running.remote_rpc_listen {
+            self.remote_rpc_listen = running.remote_rpc_listen.clone();
+            rejected.push("remote_rpc_listen");
+        }
         if self.listen != running.listen {
             self.listen.clone_from(&running.listen);
             rejected.push("listen");

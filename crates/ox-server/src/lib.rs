@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use salvo::Service;
 use salvo::conn::JoinedAcceptor;
+use salvo::conn::TcpListener;
 use salvo::prelude::*;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -497,8 +498,44 @@ impl RpcListener {
     }
 }
 
-/// Optional companion listener (such as `ox-alma`) started once `AppState` is
-/// composed and awaited during graceful shutdown.
+struct RemoteRpcListener {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl RemoteRpcListener {
+    async fn start(state: &AppState, address: &str) -> Result<Self> {
+        anyhow::ensure!(
+            state.service_password.is_some(),
+            "remote_rpc_listen requires service_password"
+        );
+        let listener = TcpListener::new(address.to_owned()).try_bind().await?;
+        let stop = state.runtime.stop().child_token();
+        let router = api::build_remote_rpc_router(state.clone());
+        let task_stop = stop.clone();
+        let task = tokio::spawn(async move {
+            let server = Server::new(listener);
+            let handle = server.handle();
+            let stop_task = tokio::spawn(async move {
+                task_stop.cancelled().await;
+                handle.stop_graceful(Duration::from_secs(2));
+            });
+            server.serve(router).await;
+            stop_task.abort();
+            let _ = stop_task.await;
+        });
+        Ok(Self { stop, task })
+    }
+
+    async fn finish(self) {
+        self.stop.cancel();
+        let _ = self.task.await;
+    }
+}
+
+/// Optional remote JSON-RPC WebSocket listener.
+///
+/// It is composed and awaited during graceful shutdown.
 pub type CompanionFinish = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// Factory that binds and starts a companion listener against a live `AppState`.
@@ -536,6 +573,7 @@ struct ServePlan<'a> {
     idle: Option<Duration>,
     companion: Option<CompanionStarter>,
     managed: Option<ManagedRegistration>,
+    remote_rpc_listen: Option<String>,
 }
 
 /// Shared orchestration for normal, idle, and managed service modes.
@@ -553,6 +591,7 @@ async fn serve_composed(acceptor: impl salvo::conn::Acceptor, plan: ServePlan<'_
         idle,
         companion,
         managed,
+        remote_rpc_listen,
     } = plan;
     let (state, router) =
         compose_with_options(config, service_password, Some(advertised_urls)).await?;
@@ -561,6 +600,7 @@ async fn serve_composed(acceptor: impl salvo::conn::Acceptor, plan: ServePlan<'_
     let mut registration_guard: Option<service::RegistrationGuard> = None;
     let mut rpc: Option<RpcListener> = None;
     let mut finish_companion: Option<CompanionFinish> = None;
+    let mut remote_rpc: Option<RemoteRpcListener> = None;
 
     let managed_info = if let Some(managed) = managed {
         match service::write_registration(&managed.path, managed.registration.clone()) {
@@ -580,6 +620,17 @@ async fn serve_composed(acceptor: impl salvo::conn::Acceptor, plan: ServePlan<'_
     if first_error.is_none() {
         match RpcListener::start(&state, rpc_socket_path).await {
             Ok(listener) => rpc = Some(listener),
+            Err(error) => {
+                let _ = first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    if first_error.is_none()
+        && let Some(address) = remote_rpc_listen.as_deref()
+    {
+        match RemoteRpcListener::start(&state, address).await {
+            Ok(listener) => remote_rpc = Some(listener),
             Err(error) => {
                 let _ = first_error.get_or_insert(error);
             }
@@ -624,6 +675,9 @@ async fn serve_composed(acceptor: impl salvo::conn::Acceptor, plan: ServePlan<'_
     if let Some(finish) = finish_companion {
         finish.await;
     }
+    if let Some(remote_rpc) = remote_rpc {
+        remote_rpc.finish().await;
+    }
     if let Some(rpc) = rpc {
         rpc.finish().await;
     }
@@ -648,11 +702,13 @@ pub async fn run_with_companion(
 ) -> Result<()> {
     let _lock = instance::InstanceLock::acquire(&opts.lock_path)?;
     let uds = instance::bind_unix(&opts.socket_path).await?;
+    let remote_rpc_listen = config.remote_rpc_listen.clone();
     let outcome = async {
         if opts.exit_when_idle {
             serve_composed(
                 uds,
                 ServePlan {
+                    remote_rpc_listen: remote_rpc_listen.clone(),
                     config,
                     service_password: None,
                     advertised_urls: Vec::new(),
@@ -669,6 +725,7 @@ pub async fn run_with_companion(
             serve_composed(
                 JoinedAcceptor::new(tcp, uds),
                 ServePlan {
+                    remote_rpc_listen,
                     config,
                     service_password: None,
                     advertised_urls: vec![format!("http://{bound_addr}")],
@@ -729,6 +786,7 @@ pub async fn run_service_with_companion(
         pid: std::process::id(),
         password: password.clone(),
     };
+    let remote_rpc_listen = config.remote_rpc_listen.clone();
     let outcome = serve_composed(
         JoinedAcceptor::new(tcp, uds),
         ServePlan {
@@ -742,6 +800,7 @@ pub async fn run_service_with_companion(
                 path: registration_path,
                 registration,
             }),
+            remote_rpc_listen,
         },
     )
     .await;
