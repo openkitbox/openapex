@@ -469,20 +469,17 @@ impl Usage {
     pub(crate) fn from_chat_completions(
         prompt_tokens: u64,
         completion_tokens: u64,
-        cost: Option<Finite>,
-        cached_tokens: Option<u64>,
-        reasoning_tokens: Option<u64>,
-        reasoning_tokens_included: Option<bool>,
+        details: ChatCompletionsUsageDetails,
         _proof: ChatCompletionsUsageProof,
     ) -> Self {
         Self {
             prompt_tokens,
             completion_tokens,
-            cost,
-            cached_tokens,
-            cache_write_tokens: None,
-            reasoning_tokens,
-            reasoning_tokens_included,
+            cost: details.cost,
+            cached_tokens: details.cached_tokens,
+            cache_write_tokens: details.cache_write_tokens,
+            reasoning_tokens: details.reasoning_tokens,
+            reasoning_tokens_included: details.reasoning_tokens_included,
         }
     }
 
@@ -492,6 +489,16 @@ impl Usage {
     pub fn reasoning_tokens_included(&self) -> Option<bool> {
         self.reasoning_tokens_included
     }
+}
+
+/// Usage fields specific to the Chat Completions decoder.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ChatCompletionsUsageDetails {
+    pub(crate) cost: Option<Finite>,
+    pub(crate) cached_tokens: Option<u64>,
+    pub(crate) cache_write_tokens: Option<u64>,
+    pub(crate) reasoning_tokens: Option<u64>,
+    pub(crate) reasoning_tokens_included: Option<bool>,
 }
 
 /// Proof that usage was decoded by the Chat Completions path. Its private field

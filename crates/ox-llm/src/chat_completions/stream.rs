@@ -25,7 +25,9 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::ChatError;
-use crate::chat_completions::wire::{ChatCompletionsUsageProof, Usage};
+use crate::chat_completions::wire::{
+    ChatCompletionsUsageDetails, ChatCompletionsUsageProof, Usage,
+};
 use crate::sse::SseDecoder;
 use ox_schema::support::{Finite, Record};
 
@@ -76,6 +78,9 @@ pub enum StreamEvent {
 pub struct ChunkDecoder {
     tool_index: u32,
 }
+
+#[cfg(test)]
+mod tests;
 
 impl SseDecoder for ChunkDecoder {
     fn decode(&mut self, payload: &str, out: &mut Vec<StreamEvent>) -> Result<(), ChatError> {
@@ -204,7 +209,10 @@ fn describe_error(error: &serde_json::Value) -> String {
 
 /// Extract usage from the Chat Completions chunk shape: both `prompt_tokens`
 /// and `completion_tokens` must be present, then the optional cache-hit and
-/// reasoning details are picked up from either vendor shape.
+/// reasoning details are picked up from either vendor shape. Cache-write values
+/// use this stable precedence: nested `cache_write_tokens`, nested
+/// `cache_creation_input_tokens`, top-level `cache_write_tokens`, then
+/// top-level `cache_creation_input_tokens`.
 fn usage_from(value: &serde_json::Value) -> Option<Usage> {
     let usage = value.get("usage")?;
     let prompt_tokens = usage
@@ -213,29 +221,46 @@ fn usage_from(value: &serde_json::Value) -> Option<Usage> {
     let completion_tokens = usage
         .get("completion_tokens")
         .and_then(serde_json::Value::as_u64)?;
+    let prompt_details = usage.get("prompt_tokens_details");
     Some(Usage::from_chat_completions(
         prompt_tokens,
         completion_tokens,
-        usage
-            .get("cost")
-            .and_then(|cost| serde_json::from_value::<Finite>(cost.clone()).ok()),
-        usage
-            .get("prompt_cache_hit_tokens")
-            .or_else(|| {
-                usage
-                    .get("prompt_tokens_details")
-                    .and_then(|details| details.get("cached_tokens"))
-            })
-            .and_then(serde_json::Value::as_u64),
-        usage
-            .get("completion_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .or_else(|| usage.get("reasoning_tokens"))
-            .and_then(serde_json::Value::as_u64),
-        usage
-            .get("completion_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens_included"))
-            .and_then(serde_json::Value::as_bool),
+        ChatCompletionsUsageDetails {
+            cost: usage
+                .get("cost")
+                .and_then(|cost| serde_json::from_value::<Finite>(cost.clone()).ok()),
+            cached_tokens: usage
+                .get("prompt_cache_hit_tokens")
+                .or_else(|| prompt_details.and_then(|details| details.get("cached_tokens")))
+                .and_then(serde_json::Value::as_u64),
+            cache_write_tokens: prompt_details
+                .and_then(|details| details.get("cache_write_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    prompt_details
+                        .and_then(|details| details.get("cache_creation_input_tokens"))
+                        .and_then(serde_json::Value::as_u64)
+                })
+                .or_else(|| {
+                    usage
+                        .get("cache_write_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                })
+                .or_else(|| {
+                    usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                }),
+            reasoning_tokens: usage
+                .get("completion_tokens_details")
+                .and_then(|details| details.get("reasoning_tokens"))
+                .or_else(|| usage.get("reasoning_tokens"))
+                .and_then(serde_json::Value::as_u64),
+            reasoning_tokens_included: usage
+                .get("completion_tokens_details")
+                .and_then(|details| details.get("reasoning_tokens_included"))
+                .and_then(serde_json::Value::as_bool),
+        },
         ChatCompletionsUsageProof::new(),
     ))
 }

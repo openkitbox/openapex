@@ -135,22 +135,23 @@ fn halved_ceiling(blocks: usize) -> Option<usize> {
 /// restarted every event at `usize::MAX` blocks, re-derived the very chunk the
 /// model had just rejected, and never advanced coverage: a session whose
 /// document cannot validate looped forever on the same range. One entry per
-/// session remembers the next ceiling and at most one rejected block.
+/// One entry per session remembers the next ceiling and at most one rejected
+/// chunk identity.
 pub(super) type LadderStore = Arc<std::sync::Mutex<std::collections::HashMap<String, Ladder>>>;
 
 pub(crate) struct Ladder {
     ceiling: usize,
-    rejected: Option<RejectedBlock>,
+    rejected: Option<RejectedChunk>,
 }
 
 #[derive(PartialEq)]
-struct RejectedBlock {
+struct RejectedChunk {
     covered: std::ops::RangeInclusive<i64>,
     digest: [u8; 32],
     model: ModelRef,
 }
 
-impl RejectedBlock {
+impl RejectedChunk {
     fn new(chunk: &historian::Chunk, model: &ModelRef) -> Self {
         use sha2::{Digest, Sha256};
         Self {
@@ -169,6 +170,18 @@ fn ladder_ceiling(store: &LadderStore, session_id: &str) -> Option<usize> {
         .map(|entry| entry.ceiling)
 }
 
+#[must_use]
+fn should_skip_rejected(
+    entries: &std::collections::HashMap<String, Ladder>,
+    session_id: &str,
+    identity: &RejectedChunk,
+) -> bool {
+    entries
+        .get(session_id)
+        .and_then(|entry| entry.rejected.as_ref())
+        == Some(identity)
+}
+
 /// Record that a fold cut under `blocks` blocks did not validate, and return the
 /// ceiling the session's next event starts from.
 ///
@@ -184,7 +197,7 @@ fn ladder_failed(
     store: &LadderStore,
     session_id: &str,
     blocks: usize,
-    rejected: Option<RejectedBlock>,
+    rejected: Option<RejectedChunk>,
 ) -> usize {
     let reached = halved_ceiling(blocks).unwrap_or(1);
     super::lock(store).insert(
@@ -760,34 +773,8 @@ async fn live_usage(
     Ok(origin.accepts(db, session).await?.then_some(tokens))
 }
 
-#[test]
-fn archive_never_jumps_over_a_retained_turn() -> Result<()> {
-    use serde_json::json;
-    let mut rows = [
-        (3, json!({"type":"user", "text":"covered"})),
-        (5, json!({"type":"user", "text":"retained"})),
-        (
-            7,
-            json!({"type":"compaction", "status":"completed", "reason":"idle",
-            "summary":"summary", "recent":"old", "providerState":{"ox.fold.covered-through.v1":3}}),
-        ),
-        (9, json!({"type":"user", "text":"new"})),
-    ];
-    assert_eq!(
-        physical_tail(&mut rows, 9)?,
-        4,
-        "only through the previous logical boundary"
-    );
-    assert_eq!(rows[2].0, 7);
-    assert_eq!(rows[2].1["summary"], "");
-    rows[0].1 = json!({"type":"shell", "status":"running"});
-    assert_eq!(
-        physical_tail(&mut rows, 9)?,
-        3,
-        "an unsafe row stops even an older archive"
-    );
-    Ok(())
-}
+#[cfg(test)]
+mod tests;
 
 fn mute_checkpoint(row: &mut serde_json::Value) {
     row["summary"] = serde_json::Value::String(String::new());
@@ -1259,7 +1246,16 @@ impl Firing<'_> {
                             ) {
                                 break;
                             }
-                            tracing::warn!(session = %session_id, error = %error, "historian checkpoint fold failed");
+                            if error.is::<CheckpointAdmissionFailure>() {
+                                tracing::warn!(
+                                    session = %session_id,
+                                    class = "admission",
+                                    error = %error,
+                                    "historian checkpoint fold failed"
+                                );
+                            } else {
+                                tracing::warn!(session = %session_id, error = %error, "historian checkpoint fold failed");
+                            }
                             return Err(error);
                         }
                     };
@@ -1293,13 +1289,13 @@ impl Firing<'_> {
                 }
                 break;
             };
-            let single = (chunk.blocks.len() == 1).then(|| RejectedBlock::new(&chunk, self.model));
-            if let Some(key) = &single
-                && super::lock(self.ladder)
-                    .get(session_id)
-                    .and_then(|entry| entry.rejected.as_ref())
-                    == Some(key)
-            {
+            let identity = RejectedChunk::new(&chunk, self.model);
+            if should_skip_rejected(&super::lock(self.ladder), session_id, &identity) {
+                tracing::debug!(
+                    session = %session_id,
+                    chunk = %format!("{}..{}", chunk.covered.start(), chunk.covered.end()),
+                    "historian chunk skipped: this identity already failed validation"
+                );
                 break;
             }
             let executed = match self.execute(&chunk, trigger, event_floor).await {
@@ -1351,7 +1347,7 @@ impl Firing<'_> {
                             self.ladder,
                             session_id,
                             chunk.blocks.len(),
-                            single.filter(|_| !oversized),
+                            (!oversized).then_some(identity),
                         );
                         if oversized {
                             tracing::debug!(
