@@ -236,6 +236,65 @@ const MAX_FAILURE_DETAIL_BYTES: usize = 500;
 /// the model opened, not in full: one line per attempt must stay bounded.
 const REJECTED_HEAD_CHARS: usize = 1500;
 
+/// A chunk became stale after its run was claimed; it must settle aborted.
+#[derive(Debug, thiserror::Error)]
+#[error("historian chunk no longer starts at the stored coverage boundary")]
+struct StaleBoundary;
+
+/// A timeout is a transport failure with a stable type for terminal diagnostics.
+#[derive(Debug, thiserror::Error)]
+#[error("historian completion timed out after {0}s")]
+struct HistorianTimeout(u64);
+
+/// Diagnostic-only terminal failure categories. Business decisions continue to
+/// use concrete error types at their owners; this classification never drives
+/// retry or publication behavior.
+#[derive(Debug, Clone, Copy)]
+enum TerminalFailureClass {
+    Validation,
+    Transport,
+    Timeout,
+    OutputLimit,
+    Admission,
+    StaleBoundary,
+    Other,
+}
+
+impl TerminalFailureClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Validation => "validation",
+            Self::Transport => "transport",
+            Self::Timeout => "timeout",
+            Self::OutputLimit => "output_limit",
+            Self::Admission => "admission",
+            Self::StaleBoundary => "stale_boundary",
+            Self::Other => "other",
+        }
+    }
+}
+
+fn classify_terminal_error(error: &anyhow::Error) -> TerminalFailureClass {
+    if error.is::<ValidationFailure>() {
+        TerminalFailureClass::Validation
+    } else if error.is::<StaleBoundary>() {
+        TerminalFailureClass::StaleBoundary
+    } else if error.is::<HistorianTimeout>() {
+        TerminalFailureClass::Timeout
+    } else if error.is::<completion::OutputByteLimit>() {
+        TerminalFailureClass::OutputLimit
+    } else if error.is::<ArchiveTooLarge>() {
+        TerminalFailureClass::Admission
+    } else if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<ox_llm::error::ChatError>().is_some())
+    {
+        TerminalFailureClass::Transport
+    } else {
+        TerminalFailureClass::Other
+    }
+}
+
 /// Bound [`completion::collect_text_with_limit`] by the final reserve of this
 /// attempt (including repairs and model changes) and the per-attempt deadline.
 async fn collect_text_bounded(
@@ -259,10 +318,7 @@ async fn collect_text_bounded(
     );
     match tokio::time::timeout(HISTORIAN_COMPLETION_TIMEOUT, collect).await {
         Ok(result) => result,
-        Err(_) => Err(anyhow::anyhow!(
-            "historian completion timed out after {}s",
-            HISTORIAN_COMPLETION_TIMEOUT.as_secs()
-        )),
+        Err(_) => Err(HistorianTimeout(HISTORIAN_COMPLETION_TIMEOUT.as_secs()).into()),
     }
 }
 
@@ -546,11 +602,13 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
         }
     };
     if !continuity {
-        let error = "historian chunk no longer starts at the stored coverage boundary";
-        settle_run(ctx.db, &run_id, RunState::Aborted, Some(error), None).await?;
+        let error = StaleBoundary;
+        let detail = error.to_string();
+        settle_run(ctx.db, &run_id, RunState::Aborted, Some(&detail), None).await?;
         tracing::debug!(
             session = %plan.session_id,
             chunk = %chunk_ref,
+            class = TerminalFailureClass::StaleBoundary.as_str(),
             error = %error,
             "historian skipped a stale chunk after claiming"
         );
@@ -614,13 +672,13 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
                 return Err(error);
             }
             Err(error) => {
-                let detail = failure_detail(&error);
                 // Nothing came back: one step down the chain, as one more
                 // attempt of this run, while the attempt budget allows it.
                 let Some(next) = chain.next_after(model).filter(|_| attempt < last_attempt) else {
-                    settle_failed_detail(ctx.db, &run_id, &detail).await;
+                    settle_failed(ctx.db, &run_id, &error).await;
                     return Err(error);
                 };
+                let detail = failure_detail(&error);
                 tracing::warn!(
                     session = %plan.session_id,
                     failed_model = %format!("{}/{}", model.provider_id, model.id),
@@ -740,6 +798,12 @@ pub async fn run(ctx: &RunCtx<'_, '_>, plan: &RunPlan<'_>) -> Result<Option<RunO
                         );
                     }
                     let error = anyhow::Error::new(failure);
+                    tracing::warn!(
+                        session = %plan.session_id,
+                        run = %run_id,
+                        class = TerminalFailureClass::Validation.as_str(),
+                        "historian terminal validation failure"
+                    );
                     settle_failed(ctx.db, &run_id, &error).await;
                     return Err(error);
                 }
@@ -1203,6 +1267,11 @@ fn importance_of(importance: Option<i64>) -> f64 {
 /// Settle a row `failed` without masking the error that caused it: a failed
 /// settle only warns, so the caller still sees the original cause.
 async fn settle_failed(db: &ox_db::Db, run_id: &str, error: &anyhow::Error) {
+    tracing::warn!(
+        run = %run_id,
+        class = classify_terminal_error(error).as_str(),
+        "historian terminal failure classified"
+    );
     let detail = failure_detail(error);
     settle_failed_detail(db, run_id, &detail).await;
 }
