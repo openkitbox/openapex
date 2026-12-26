@@ -17,7 +17,6 @@ fn create_documents_required_fields_by_type() {
         ("trigger", "type=at: at"),
         ("trigger", "type=every: every"),
         ("trigger", "type=cron: cron and tz"),
-        ("trigger", "type=event: server and event"),
         ("action", "type=prompt: prompt"),
         ("action", "type=code: code"),
         ("action", "type=shell: command"),
@@ -62,6 +61,31 @@ fn create_documents_required_fields_by_type() {
             .as_str()
             .is_some_and(|text| text.contains("null clears")),
         "state must document clearing with null: {state}"
+    );
+}
+
+#[test]
+fn automation_tools_advertise_only_timer_triggers() {
+    let schema = Operation::Create.schema();
+    let trigger = &schema["properties"]["trigger"]["description"];
+    assert!(
+        trigger
+            .as_str()
+            .is_some_and(|text| !text.contains("type=event")),
+        "unexpected event trigger: {trigger}"
+    );
+    for operation in Operation::ALL {
+        let description = operation.description();
+        assert!(
+            !description.to_ascii_lowercase().contains("event"),
+            "unexpected event support: {description}"
+        );
+    }
+    let tool = update_tool(Arc::new(Recording::default()));
+    assert!(
+        tool.guidance()
+            .is_some_and(|text| text.contains("timers only")),
+        "guidance must explain the timer restriction"
     );
 }
 

@@ -241,7 +241,6 @@ pub async fn delete_automation(
         return Err(AutomationOpError::Disabled);
     }
     if AutomationStore::new(&app.db).delete(id).await? {
-        app.automation_grants.forget(id);
         Ok(())
     } else {
         Err(AutomationOpError::NotFound(id.to_owned()))
@@ -391,13 +390,31 @@ pub(crate) async fn create(req: &mut Request, depot: &mut Depot, res: &mut Respo
         map_host_error(res, &error);
         return;
     }
-    if let Err(error) = AutomationStore::new(&app.db).insert(&info).await {
-        internal(res, &error);
+    if !matches!(info.action, Action::Prompt { .. }) {
+        invalid_automation(res, "HTTP automation creation only supports prompt actions");
         return;
     }
+    let Some(owner_session) = info.session_id.as_deref() else {
+        invalid_automation(
+            res,
+            "A prompt action needs a session for HTTP automation creation",
+        );
+        return;
+    };
+    let stored = match app
+        .automation_host
+        .persist_created(&info, owner_session)
+        .await
+    {
+        Ok(stored) => stored,
+        Err(error) => {
+            map_host_error(res, &error);
+            return;
+        }
+    };
     res.render(Json(envelope(
         &directory,
-        info_to_value_running(&info, &app.automation_running),
+        info_to_value_running(&stored, &app.automation_running),
     )));
 }
 
@@ -476,17 +493,19 @@ pub(crate) async fn update(req: &mut Request, depot: &mut Depot, res: &mut Respo
         );
         return;
     }
-    let trigger_changed = fields
-        .trigger
-        .as_ref()
-        .is_some_and(|trigger| *trigger != current.trigger);
     let action_changed = fields
         .action
         .as_ref()
         .is_some_and(|action| *action != current.action);
     let action = fields.action.as_ref().unwrap_or(&current.action);
-    let must_validate_target =
-        matches!(action, Action::Prompt { .. }) || trigger_changed || action_changed;
+    if action_changed {
+        invalid_automation(
+            res,
+            "HTTP automation updates cannot change the unattended action",
+        );
+        return;
+    }
+    let must_validate_target = matches!(action, Action::Prompt { .. });
     if must_validate_target
         && let Err(error) = validate_action_target(
             &app.db,
@@ -506,15 +525,16 @@ pub(crate) async fn update(req: &mut Request, depot: &mut Depot, res: &mut Respo
         .timezone
         .clone()
         .unwrap_or_else(|| "UTC".to_owned());
-    match update_stored(
-        &app.db,
-        &current,
+    match update_stored(crate::automation_host::UpdateRequest {
+        db: &app.db,
+        current: &current,
         fields,
-        &zone,
-        id::now_millis(),
-        automation_plan::parse_http_time,
-        automation_plan::http_interval,
-    )
+        default_zone: &zone,
+        now_ms: id::now_millis(),
+        parse_expires: automation_plan::parse_http_time,
+        interval: automation_plan::http_interval,
+        grant: current.grant.as_ref(),
+    })
     .await
     {
         Ok(info) => res.render(Json(envelope(

@@ -1,20 +1,19 @@
 //! In-process automation host shared by the HTTP layer and the model tools.
 //!
-//! The host owns process-local grants and running markers, resolves the
-//! caller's project/session, and delegates every create/update decision to the
-//! pure planner and every mutation to the domain store.
+//! The host owns running markers, resolves the caller's project/session, and
+//! delegates every create/update decision to the pure planner and every
+//! mutation to the domain store.
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
-use ox_automation::action::{Authorizer, Grant, RunTicket};
 use ox_automation::store::AutomationStore;
-use ox_automation::types::{Action, Info, Status, Target, Trigger};
+use ox_automation::types::{Action, Info, Status, Target, Trigger, UnattendedGrant};
 use ox_db::Db;
+use ox_engine::permission::{PermissionService, automation_resource, automation_resources};
 use ox_engine::runner::Live;
 use ox_schema::id::now_millis;
 use ox_tools::automation::AutomationService;
@@ -170,16 +169,29 @@ pub(crate) async fn validate_owner_session(db: &Db, info: &Info) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct UpdateRequest<'a> {
+    pub db: &'a Db,
+    pub current: &'a Info,
+    pub fields: UpdateFields,
+    pub default_zone: &'a str,
+    pub now_ms: i64,
+    pub parse_expires: fn(&str, &str, i64) -> Result<i64>,
+    pub interval: fn(&str, &Action) -> Result<i64>,
+    pub grant: Option<&'a UnattendedGrant>,
+}
+
 /// Persist a planned update with the store's status/run_count CAS.
-pub(crate) async fn update_stored(
-    db: &Db,
-    current: &Info,
-    fields: UpdateFields,
-    default_zone: &str,
-    now_ms: i64,
-    parse_expires: impl FnOnce(&str, &str, i64) -> Result<i64>,
-    interval: impl FnOnce(&str, &Action) -> Result<i64>,
-) -> Result<Info> {
+pub(crate) async fn update_stored(request: UpdateRequest<'_>) -> Result<Info> {
+    let UpdateRequest {
+        db,
+        current,
+        fields,
+        default_zone,
+        now_ms,
+        parse_expires,
+        interval,
+        grant,
+    } = request;
     validate_owner_session(db, current).await?;
     let next = automation_plan::apply_update(
         current,
@@ -190,17 +202,23 @@ pub(crate) async fn update_stored(
         interval,
     )
     .map_err(|error| HostError::invalid(error.to_string()))?;
+    let mut next = next;
+    next.grant = grant.cloned();
     let store = AutomationStore::new(db);
-    if !store.save(&next, current).await? {
+    if !store
+        .save_with_grant(&next, current, next.grant.as_ref())
+        .await?
+    {
         return Err(HostError::invalid(format!(
             "automation {} changed during update",
             next.id
         )));
     }
-    store
+    let stored = store
         .get(&next.id)
         .await?
-        .ok_or_else(|| HostError::not_found(&next.id))
+        .ok_or_else(|| HostError::not_found(&next.id))?;
+    Ok(stored)
 }
 
 /// Guarded status change shared by HTTP pause/resume and the tool host.
@@ -216,53 +234,8 @@ pub(crate) async fn change_status(db: &Db, info: &Info, status: Status) -> Resul
 }
 
 // ---------------------------------------------------------------------------
-// Process-local grants and run markers
+// Run markers
 // ---------------------------------------------------------------------------
-
-/// What the creating tool call approved for one automation. There is no
-/// interactive approval during an unattended run, so an automation created in
-/// another process (or before a restart) has no grants and fails closed.
-#[derive(Default)]
-struct Grants {
-    shell: bool,
-    execute: bool,
-    tools: HashSet<String>,
-    sessions: HashSet<String>,
-    subagents: HashSet<String>,
-}
-
-#[derive(Default)]
-pub(crate) struct GrantBook {
-    grants: Mutex<HashMap<String, Grants>>,
-}
-
-impl GrantBook {
-    pub(crate) fn forget(&self, id: &str) {
-        self.grants
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(id);
-    }
-}
-
-impl Authorizer for GrantBook {
-    fn allows(&self, ticket: &RunTicket<'_>, grant: Grant<'_>) -> bool {
-        let book = self
-            .grants
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(grants) = book.get(ticket.id) else {
-            return false;
-        };
-        match grant {
-            Grant::Shell => grants.shell,
-            Grant::Execute => grants.execute,
-            Grant::Tool(name) => grants.execute && grants.tools.contains(name),
-            Grant::Subagent(name) => grants.subagents.contains(name),
-            Grant::Session(name) => grants.sessions.contains(name),
-        }
-    }
-}
 
 pub(crate) use ox_automation::running::RunningBook;
 
@@ -286,28 +259,28 @@ struct ToolCreateInput {
 
 /// Host half of the automation tools. The caller's session determines the
 /// project; a row from another project is never returned or changed.
+type LiveCell = Arc<OnceLock<Arc<Live>>>;
+type PermissionCell = Arc<OnceLock<Arc<PermissionService>>>;
+
 pub(crate) struct AutomationHost {
     db: Db,
-    grants: Arc<GrantBook>,
     running: Arc<RunningBook>,
-    live: Arc<OnceLock<Arc<Live>>>,
+    live: LiveCell,
+    permissions: PermissionCell,
 }
 
 impl AutomationHost {
     #[must_use]
-    pub(crate) fn new(
-        db: Db,
-        grants: Arc<GrantBook>,
-        running: Arc<RunningBook>,
-    ) -> (Arc<Self>, Arc<OnceLock<Arc<Live>>>) {
+    pub(crate) fn new(db: Db, running: Arc<RunningBook>) -> (Arc<Self>, LiveCell, PermissionCell) {
         let live = Arc::new(OnceLock::new());
+        let permissions = Arc::new(OnceLock::new());
         let host = Arc::new(Self {
             db,
-            grants,
             running,
             live: Arc::clone(&live),
+            permissions: Arc::clone(&permissions),
         });
-        (host, live)
+        (host, live, permissions)
     }
 
     fn enabled(&self) -> bool {
@@ -348,8 +321,141 @@ impl AutomationHost {
     fn overlay(&self, info: &Info) -> Value {
         crate::api::info_to_value_running(info, &self.running)
     }
+
+    fn permission_service(&self) -> Result<&PermissionService> {
+        self.permissions
+            .get()
+            .map(Arc::as_ref)
+            .ok_or_else(|| HostError::forbidden("Permission service is unavailable"))
+    }
+
+    async fn require_saved_allow(
+        &self,
+        project_id: &str,
+        operation: &str,
+        action: &Action,
+        owner_session: &str,
+    ) -> Result<()> {
+        require_saved_allow(
+            self.permission_service()?,
+            project_id,
+            operation,
+            action,
+            owner_session,
+        )
+        .await
+    }
+
+    /// Persist a new unattended definition and its authorization receipt as one
+    /// host-owned operation shared by the tool and HTTP create paths.
+    pub(crate) async fn persist_created(&self, info: &Info, owner_session: &str) -> Result<Info> {
+        self.require_saved_allow(&info.project_id, "create", &info.action, owner_session)
+            .await?;
+        let owner_agent = session_agent(&self.db, owner_session).await?;
+        let grant = grant_for_action(info, owner_session, &owner_agent)?;
+        let store = AutomationStore::new(&self.db);
+        store.insert_with_grant(info, Some(&grant)).await?;
+        store
+            .get(&info.id)
+            .await?
+            .ok_or_else(|| HostError::not_found(&info.id))
+    }
 }
 
+pub(crate) async fn require_saved_allow(
+    permission_service: &PermissionService,
+    project_id: &str,
+    operation: &str,
+    action: &Action,
+    owner_session: &str,
+) -> Result<()> {
+    let (kind, target) = match action {
+        Action::Shell { .. } => ("shell", None::<&str>),
+        Action::Code { .. } => ("code", None::<&str>),
+        Action::Prompt {
+            to: Some(Target::Session { session }),
+            ..
+        } => ("prompt", Some(session.as_str())),
+        Action::Prompt {
+            to: Some(Target::Subagent { subagent }),
+            ..
+        } => ("prompt", Some(subagent.as_str())),
+        Action::Prompt { to: None, .. } => {
+            return Err(HostError::invalid("prompt action has no resolved target"));
+        }
+    };
+    let target = target.or(Some(owner_session));
+    let resources = match action {
+        Action::Code { code, .. } => automation_resources(operation, kind, target, Some(code))
+            .map_err(|error| HostError::invalid(error.to_string()))?,
+        _ => vec![automation_resource(operation, kind, target)],
+    };
+    for resource in resources {
+        if !permission_service
+            .has_saved_allow(project_id, &format!("automation_{operation}"), &resource)
+            .await?
+        {
+            return Err(HostError::forbidden(format!(
+                "Permission receipt required for automation {operation} {kind}: {resource}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn session_agent(db: &Db, session_id: &str) -> Result<String> {
+    let conn = db.acquire().await?;
+    let mut statement = conn
+        .prepare("SELECT agent FROM session_v2 WHERE id = ?1")
+        .await?;
+    let row = ox_db::optional(&mut statement, [session_id])
+        .await?
+        .ok_or_else(|| HostError::missing_session(session_id))?;
+    let agent: Option<String> = row.get(0)?;
+    Ok(agent.unwrap_or_else(|| ox_tools::agent::DEFAULT_AGENT.to_owned()))
+}
+
+pub(crate) fn grant_for_action(
+    info: &Info,
+    owner_session: &str,
+    owner_agent: &str,
+) -> Result<UnattendedGrant> {
+    let mut grant = UnattendedGrant {
+        version: UnattendedGrant::VERSION,
+        owner_session: owner_session.to_owned(),
+        owner_agent: owner_agent.to_owned(),
+        shell: false,
+        execute: false,
+        tools: Vec::new(),
+        sessions: Vec::new(),
+        subagents: Vec::new(),
+    };
+    match &info.action {
+        Action::Shell { .. } => grant.shell = true,
+        Action::Code { code, .. } => {
+            grant.execute = true;
+            let scanned = ox_codemode::scan::scan(code)
+                .map_err(|error| HostError::invalid(format!("code rejected by scan: {error}")))?;
+            grant.tools.extend(scanned.tools);
+        }
+        Action::Prompt {
+            to: Some(Target::Session { session }),
+            ..
+        } => grant.sessions.push(session.clone()),
+        Action::Prompt {
+            to: Some(Target::Subagent { subagent }),
+            ..
+        } => grant.subagents.push(subagent.clone()),
+        Action::Prompt { to: None, .. } => {
+            return Err(HostError::invalid("prompt action has no resolved target"));
+        }
+    }
+    grant.validate(owner_session, owner_agent)?;
+    Ok(grant)
+}
+
+/// Persisted grant owner identity is the effective agent used by the session,
+/// so child sessions cannot later be reinterpreted as primary agents.
 impl AutomationService for AutomationHost {
     fn create<'a>(
         &'a self,
@@ -388,6 +494,11 @@ impl AutomationService for AutomationHost {
                 automation_plan::tool_interval,
             )
             .map_err(|error| HostError::invalid(error.to_string()))?;
+            if matches!(info.trigger, Trigger::Event { .. }) {
+                return Err(HostError::invalid(
+                    "Create an event automation from a tool call in a local session",
+                ));
+            }
             validate_action_target(
                 &self.db,
                 &info.action,
@@ -396,10 +507,8 @@ impl AutomationService for AutomationHost {
                 ActionScope::Tool,
             )
             .await?;
-            AutomationStore::new(&self.db).insert(&info).await?;
-            // Permission to create a record is not approval for an unattended
-            // action. This host receives no action-specific approval receipt.
-            Ok(self.overlay(&info))
+            let stored = self.persist_created(&info, session_id).await?;
+            Ok(self.overlay(&stored))
         })
     }
 
@@ -445,16 +554,16 @@ impl AutomationService for AutomationHost {
                         ..
                     }
                 );
-            let changed_definition = fields
+            let trigger_changed = fields
                 .trigger
                 .as_ref()
-                .is_some_and(|trigger| *trigger != current.trigger)
-                || fields
-                    .action
-                    .as_ref()
-                    .is_some_and(|action| *action != current.action);
+                .is_some_and(|trigger| *trigger != current.trigger);
+            let action_changed = fields
+                .action
+                .as_ref()
+                .is_some_and(|action| *action != current.action);
             if current.session_id.as_deref() != Some(session_id)
-                && (needs_approval || changed_definition)
+                && (needs_approval || trigger_changed || action_changed)
             {
                 let message = match current.session_id.as_deref() {
                     Some(owner) => format!(
@@ -465,6 +574,13 @@ impl AutomationService for AutomationHost {
                 };
                 return Err(HostError::invalid(message));
             }
+            if matches!(next_trigger, Trigger::Event { .. })
+                && !matches!(current.trigger, Trigger::Event { .. })
+            {
+                return Err(HostError::invalid(
+                    "Create or update an event automation from a tool call in a local session",
+                ));
+            }
             validate_action_target(
                 &self.db,
                 next_action,
@@ -474,15 +590,34 @@ impl AutomationService for AutomationHost {
             )
             .await?;
             let zone = self.default_zone();
-            let info = update_stored(
-                &self.db,
-                &current,
+            let owner_session = current.session_id.as_deref().unwrap_or(session_id);
+            let owner_agent = session_agent(&self.db, owner_session).await?;
+            if action_changed {
+                self.require_saved_allow(&current.project_id, "update", next_action, owner_session)
+                    .await?;
+            }
+            let next_grant = if action_changed {
+                Some(grant_for_action(
+                    &Info {
+                        action: next_action.clone(),
+                        ..current.clone()
+                    },
+                    owner_session,
+                    owner_agent.as_str(),
+                )?)
+            } else {
+                current.grant.clone()
+            };
+            let info = update_stored(UpdateRequest {
+                db: &self.db,
+                current: &current,
                 fields,
-                &zone,
-                now_millis(),
-                automation_plan::parse_tool_expiry,
-                automation_plan::tool_interval,
-            )
+                default_zone: &zone,
+                now_ms: now_millis(),
+                parse_expires: automation_plan::parse_tool_expiry,
+                interval: automation_plan::tool_interval,
+                grant: next_grant.as_ref(),
+            })
             .await?;
             Ok(self.overlay(&info))
         })
@@ -541,7 +676,6 @@ impl AutomationService for AutomationHost {
                     "automation {id} could not be removed"
                 )));
             }
-            self.grants.forget(id);
             Ok(json!({ "id": id, "removed": true }))
         })
     }

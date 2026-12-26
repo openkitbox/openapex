@@ -13,7 +13,10 @@ pub mod scan;
 pub mod tools;
 
 pub use limits::Limits;
-pub use runtime::{CodeOutput, ExecutionError, execute, execute_scoped};
+pub use runtime::{
+    CancellationToken, CodeOutput, ExecutionError, execute, execute_scoped,
+    execute_scoped_with_cancellation,
+};
 pub use scan::{PermissionAction, Scan};
 pub use tools::{CallEvent, CallStatus, Completion, ToolCallRecord, ToolInvoker};
 

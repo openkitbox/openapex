@@ -11,6 +11,7 @@ git2 = { version = "0.22", default-features = false }
 jiff.workspace = true
 ox-acp-client.workspace = true
 ox-context.workspace = true
+ox-codemode = { path = "../ox-codemode" }
 ox-core.workspace = true
 ox-db.workspace = true
 ox-llm.workspace = true

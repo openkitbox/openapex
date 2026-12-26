@@ -3,6 +3,15 @@ use std::path::PathBuf;
 use super::{Config, MAX_ARCHIVE_RETENTION_DAYS, MctxConfig};
 
 #[test]
+fn automations_are_enabled_by_default_but_can_be_disabled() {
+    assert!(Config::default().automations);
+
+    let parsed = Config::parse_from_bytes(PathBuf::from("ox.toml"), b"automations = false\n")
+        .expect("explicit automation disable should parse");
+    assert!(!parsed.automations);
+}
+
+#[test]
 fn archive_retention_days_defaults_to_thirty() {
     let default = MctxConfig::default();
     assert_eq!(default.archive_retention_days, 30);

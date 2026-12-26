@@ -22,6 +22,17 @@ pub struct Lease<'a> {
 }
 
 impl<'a> Lease<'a> {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The unique fence token issued for this lease acquisition.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
     /// Try to become the holder. A live lease owned by someone else returns
     /// `None`; an expired one is taken over in the same SQL statement.
     pub async fn acquire(

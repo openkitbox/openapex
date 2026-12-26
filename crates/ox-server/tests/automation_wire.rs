@@ -81,6 +81,33 @@ impl Fixture {
             Some(StatusCode::OK),
             "session {id} must be created"
         );
+        let project_id = ox_server::project::resolve_project(
+            &self.state.db,
+            std::path::Path::new(&self.directory),
+        )
+        .await
+        .expect("resolve session project")
+        .id;
+        self.state
+            .permissions
+            .saved()
+            .save(
+                &project_id,
+                "automation_create",
+                &["automation/create/prompt/owner".to_owned()],
+            )
+            .await
+            .expect("save automation prompt receipt");
+        self.state
+            .permissions
+            .saved()
+            .save(
+                &project_id,
+                "automation_update",
+                &["automation/update/prompt/owner".to_owned()],
+            )
+            .await
+            .expect("save automation update receipt");
     }
 
     async fn finish(self) {
@@ -131,6 +158,15 @@ async fn automation_http_routes_cover_create_list_update_run_and_errors() {
     assert_eq!(created["data"]["state"], json!({"v": 1}));
     assert!(created["data"]["expires"].is_number());
     assert!(created["data"].get("running").is_none());
+    let stored = ox_automation::store::AutomationStore::new(&fixture.state.db)
+        .get(&id)
+        .await
+        .expect("read created automation")
+        .expect("created automation row");
+    assert!(
+        stored.grant.is_some(),
+        "HTTP prompt creation must persist a grant"
+    );
 
     let mut response = TestClient::get(fixture.url("/api/experimental/automation"))
         .query("location[directory]", &fixture.directory)
@@ -250,6 +286,7 @@ async fn automation_http_routes_cover_create_list_update_run_and_errors() {
         last_output: None,
         timeout: None,
         running: None,
+        grant: None,
         state: None,
         time: ox_automation::types::TimeInfo {
             created: now_millis(),
@@ -453,13 +490,13 @@ async fn automation_http_patch_allows_unchanged_tool_code_actions() {
         .await;
     assert_eq!(
         response.status_code,
-        Some(StatusCode::FORBIDDEN),
-        "changed code action still needs HTTP reauthorization"
+        Some(StatusCode::BAD_REQUEST),
+        "changed code action must be rejected by HTTP"
     );
     let changed: Value = response.take_json().await.expect("changed action JSON");
     assert_eq!(
         changed["message"],
-        "Unattended code actions need an interactive permission grant"
+        "HTTP automation updates cannot change the unattended action"
     );
 
     let mut response = TestClient::patch(fixture.url("/api/experimental/automation/aut_code"))
@@ -469,14 +506,11 @@ async fn automation_http_patch_allows_unchanged_tool_code_actions() {
         .await;
     assert_eq!(
         response.status_code,
-        Some(StatusCode::FORBIDDEN),
-        "replacing the trigger still needs HTTP reauthorization"
+        Some(StatusCode::OK),
+        "replacing the trigger keeps the existing unattended action"
     );
     let replaced: Value = response.take_json().await.expect("replaced trigger JSON");
-    assert_eq!(
-        replaced["message"],
-        "Unattended code actions need an interactive permission grant"
-    );
+    assert_eq!(replaced["data"]["timeout"], "20 minutes");
 
     fixture.finish().await;
 }

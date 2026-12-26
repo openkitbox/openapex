@@ -71,6 +71,44 @@ async fn raw_int(db: &Db, column: &str, id: &str) -> Result<Option<i64>> {
 }
 
 #[tokio::test]
+async fn tick_skips_a_malformed_grant_and_dispatches_other_due_rows() -> Result<()> {
+    let db = Db::open_in_memory().await?;
+    let now = 1_000_000;
+    let lease = Lease::acquire(&db, "automation", "scheduler", now, 100_000)
+        .await?
+        .expect("lease free");
+    let scheduler = Scheduler::new(&db, AutomationStore::new(&db), lease);
+    let store = AutomationStore::new(&db);
+    let due = Some(now - 1_000);
+    store.insert(&info("bad", every(), due, None)?).await?;
+    store.insert(&info("good", every(), due, None)?).await?;
+    db.acquire_write()
+        .await?
+        .execute(
+            "UPDATE automation SET unattended_grant = '{\"version\":999}' WHERE id = 'bad'",
+            (),
+        )
+        .await?;
+
+    assert!(store.get("bad").await.is_err(), "fixture must be malformed");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let report = scheduler
+        .tick(&ManualClock::new(now), move |run| {
+            assert_eq!(run.id, "good", "invalid rows must never dispatch");
+            seen.fetch_add(1, Ordering::Relaxed);
+            async { Ok(RunResult::success(Some("ok".to_owned()))) }
+        })
+        .await?;
+
+    assert_eq!(report.invalid, 1);
+    assert_eq!(report.fired, 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(store.get("good").await?.expect("good row").run_count, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn tick_dispatches_a_due_slot_near_expiry_and_lease_end() -> Result<()> {
     let db = Db::open_in_memory().await?;
     let lease = Lease::acquire(&db, "automation", "scheduler", 0, 1_000)
@@ -107,6 +145,103 @@ async fn tick_dispatches_a_due_slot_near_expiry_and_lease_end() -> Result<()> {
         "the next slot is past expiry so the repeating run finishes"
     );
     assert_eq!(raw_int(&db, "failures", "a").await?, Some(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn tick_persists_late_for_a_successful_late_slot() -> Result<()> {
+    let db = Db::open_in_memory().await?;
+    let now = 100_000;
+    let lease = Lease::acquire(&db, "automation", "scheduler", now, 1_000)
+        .await?
+        .expect("lease free");
+    let scheduler = Scheduler::new(&db, AutomationStore::new(&db), lease);
+    let store = AutomationStore::new(&db);
+    store
+        .insert(&info("late", every(), Some(now - LATE_AFTER_MS), None)?)
+        .await?;
+
+    let clock = ManualClock::new(now);
+    let report = scheduler
+        .tick_claimed(&clock, |run| {
+            assert!(run.late, "late marker must reach the handler");
+            async { Ok(RunResult::success(Some("ok".to_owned()))) }
+        })
+        .await?;
+    assert_eq!(report.fired, 1);
+    assert_eq!(
+        store.get("late").await?.expect("row").last_outcome,
+        Some(Outcome::Late)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tick_keeps_failed_late_slot_failed() -> Result<()> {
+    let db = Db::open_in_memory().await?;
+    let now = 100_000;
+    let lease = Lease::acquire(&db, "automation", "scheduler", now, 1_000)
+        .await?
+        .expect("lease free");
+    let scheduler = Scheduler::new(&db, AutomationStore::new(&db), lease);
+    let store = AutomationStore::new(&db);
+    store
+        .insert(&info(
+            "late-failed",
+            every(),
+            Some(now - LATE_AFTER_MS),
+            None,
+        )?)
+        .await?;
+
+    let clock = ManualClock::new(now);
+    scheduler
+        .tick(&clock, |_| async {
+            Ok(RunResult::failed(Some("boom".to_owned())))
+        })
+        .await?;
+
+    assert_eq!(
+        store.get("late-failed").await?.expect("row").last_outcome,
+        Some(Outcome::Failed)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_completion_never_marks_a_late_run() -> Result<()> {
+    let db = Db::open_in_memory().await?;
+    let now = 100_000;
+    let lease = Lease::acquire(&db, "automation", "scheduler", now, 1_000)
+        .await?
+        .expect("lease free");
+    let scheduler = Scheduler::new(&db, AutomationStore::new(&db), lease);
+    let store = AutomationStore::new(&db);
+    store
+        .insert(&info("manual", every(), Some(now - LATE_AFTER_MS), None)?)
+        .await?;
+    let info = store.get("manual").await?.expect("manual row");
+    let run = store
+        .claim_manual("manual", now, info.run_count)
+        .await?
+        .expect("manual claim");
+
+    scheduler
+        .complete(
+            &ManualClock::new(now),
+            &ClaimedRun {
+                info: run,
+                late: false,
+                fence: None,
+            },
+            RunResult::success(None),
+        )
+        .await?;
+
+    assert_eq!(
+        store.get("manual").await?.expect("row").last_outcome,
+        Some(Outcome::Fired)
+    );
     Ok(())
 }
 
@@ -346,12 +481,13 @@ async fn complete_rejects_a_stale_ticket_without_writing() -> Result<()> {
     let now = clock.now_ms();
     let store = AutomationStore::new(&db);
     store.insert(&info("a", every(), Some(50), None)?).await?;
-    assert!(store.claim("a", now, 0).await?);
+    assert!(store.claim_manual("a", now, 0).await?.is_some());
     let old = store.get("a").await?.expect("first claim");
-    assert!(store.claim("a", now + 1, 1).await?);
+    assert!(store.claim_manual("a", now + 1, 1).await?.is_some());
     let stale = ClaimedRun {
         info: old,
         late: false,
+        fence: None,
     };
     assert!(
         !scheduler
@@ -377,7 +513,7 @@ async fn expired_lease_blocks_tick_and_completion() -> Result<()> {
     let clock = ManualClock::new(1_000_200);
     let store = AutomationStore::new(&db);
     store.insert(&info("a", every(), Some(50), None)?).await?;
-    assert!(store.claim("a", 1_000_000, 0).await?);
+    assert!(store.claim_manual("a", 1_000_000, 0).await?.is_some());
     let claimed = store.get("a").await?.expect("claimed");
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -395,6 +531,7 @@ async fn expired_lease_blocks_tick_and_completion() -> Result<()> {
     let run = ClaimedRun {
         info: claimed,
         late: false,
+        fence: None,
     };
     assert!(
         !scheduler

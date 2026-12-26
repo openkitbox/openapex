@@ -27,6 +27,7 @@ pub struct ShellRequest<'a> {
     /// `None` waits until the command exits on its own; `Some` bounds launch
     /// and execution and stops the process group when it expires.
     pub timeout: Option<Duration>,
+    pub cancellation: tokio_util::sync::CancellationToken,
 }
 
 /// Host port that owns the durable job table and process lifecycle.
@@ -68,6 +69,11 @@ impl<S: ShellJob> ActionExecutor for ShellExecutor<S> {
                 .as_deref()
                 .map(crate::duration::parse_timeout)
                 .transpose()?;
+            if ctx.cancellation.is_cancelled() {
+                return Ok(RunResult::cancelled(Some(
+                    "automation action cancelled".to_owned(),
+                )));
+            }
             let outcome = match self
                 .jobs
                 .run(ShellRequest {
@@ -75,16 +81,27 @@ impl<S: ShellJob> ActionExecutor for ShellExecutor<S> {
                     command,
                     cwd: &run.info.directory,
                     timeout,
+                    cancellation: ctx.cancellation.clone(),
                 })
                 .await
             {
                 Ok(outcome) => outcome,
                 Err(err) => {
+                    if ctx.cancellation.is_cancelled() {
+                        return Ok(RunResult::cancelled(Some(
+                            "automation action cancelled".to_owned(),
+                        )));
+                    }
                     return Ok(RunResult::failed(Some(
                         bounded_output(&err.to_string(), ctx.limits.output_bytes).into_owned(),
                     )));
                 }
             };
+            if ctx.cancellation.is_cancelled() {
+                return Ok(RunResult::cancelled(Some(
+                    "automation action cancelled".to_owned(),
+                )));
+            }
             let output = if outcome.timed_out {
                 let message = match run.info.timeout.as_deref() {
                     Some(timeout) => format!("Timed out after {timeout}"),

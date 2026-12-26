@@ -245,6 +245,7 @@ pub(crate) fn create_info(
         last_output: None,
         timeout,
         running: None,
+        grant: None,
         state: fields.state.filter(|value| !value.is_null()),
         time: TimeInfo {
             created: scope.now_ms,
@@ -366,6 +367,7 @@ pub(crate) fn apply_update(
         last_output: current.last_output.clone(),
         timeout,
         running: None,
+        grant: current.grant.clone(),
         state,
         time: TimeInfo {
             created: current.time.created,

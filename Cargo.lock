@@ -3212,6 +3212,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -3298,6 +3300,7 @@ dependencies = [
  "git2",
  "jiff 1.1.1",
  "ox-acp-client",
+ "ox-codemode",
  "ox-context",
  "ox-core",
  "ox-db",

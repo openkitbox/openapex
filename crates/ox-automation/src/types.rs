@@ -9,6 +9,114 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Versioned, bounded authorization receipt persisted with an automation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnattendedGrant {
+    pub version: u16,
+    pub owner_session: String,
+    pub owner_agent: String,
+    pub shell: bool,
+    pub execute: bool,
+    pub tools: Vec<String>,
+    pub sessions: Vec<String>,
+    pub subagents: Vec<String>,
+}
+
+impl UnattendedGrant {
+    pub const VERSION: u16 = 1;
+    const MAX_OWNER_FIELD_BYTES: usize = 256;
+    const MAX_LIST_ITEM_BYTES: usize = 256;
+    const MAX_TOTAL_STRING_BYTES: usize = 64 * 1024;
+    const MAX_TOTAL_ELEMENTS: usize = 256;
+
+    pub fn parse(raw: &str, owner_session: &str, owner_agent: &str) -> Result<Self> {
+        let grant: Self = serde_json::from_str(raw)?;
+        grant.validate(owner_session, owner_agent)?;
+        Ok(grant)
+    }
+
+    pub fn validate(&self, owner_session: &str, owner_agent: &str) -> Result<()> {
+        ensure!(
+            self.version == Self::VERSION,
+            "unknown unattended grant version"
+        );
+        ensure!(
+            self.owner_session == owner_session,
+            "unattended grant owner mismatch"
+        );
+        ensure!(
+            self.owner_agent == owner_agent,
+            "unattended grant agent mismatch"
+        );
+        ensure!(
+            !self.owner_session.trim().is_empty(),
+            "unattended grant owner is empty"
+        );
+        ensure!(
+            !self.owner_agent.trim().is_empty(),
+            "unattended grant agent is empty"
+        );
+        ensure!(
+            self.owner_session.len() <= Self::MAX_OWNER_FIELD_BYTES,
+            "unattended grant owner session is too long"
+        );
+        ensure!(
+            self.owner_agent.len() <= Self::MAX_OWNER_FIELD_BYTES,
+            "unattended grant owner agent is too long"
+        );
+        ensure!(
+            self.tools.len() <= 128,
+            "unattended grant has too many tools"
+        );
+        ensure!(
+            self.sessions.len() <= 128,
+            "unattended grant has too many sessions"
+        );
+        ensure!(
+            self.subagents.len() <= 128,
+            "unattended grant has too many subagents"
+        );
+
+        let total_elements = self
+            .tools
+            .len()
+            .checked_add(self.sessions.len())
+            .and_then(|total| total.checked_add(self.subagents.len()))
+            .ok_or_else(|| anyhow::anyhow!("unattended grant element count overflow"))?;
+        ensure!(
+            total_elements <= Self::MAX_TOTAL_ELEMENTS,
+            "unattended grant has too many total elements"
+        );
+
+        let mut total_string_bytes = self
+            .owner_session
+            .len()
+            .checked_add(self.owner_agent.len())
+            .ok_or_else(|| anyhow::anyhow!("unattended grant string size overflow"))?;
+        for (kind, values) in [
+            ("tool", &self.tools),
+            ("session", &self.sessions),
+            ("subagent", &self.subagents),
+        ] {
+            for value in values {
+                ensure!(
+                    value.len() <= Self::MAX_LIST_ITEM_BYTES,
+                    "unattended grant {kind} is too long"
+                );
+                total_string_bytes = total_string_bytes
+                    .checked_add(value.len())
+                    .ok_or_else(|| anyhow::anyhow!("unattended grant string size overflow"))?;
+            }
+        }
+        ensure!(
+            total_string_bytes <= Self::MAX_TOTAL_STRING_BYTES,
+            "unattended grant has too many total string bytes"
+        );
+        Ok(())
+    }
+}
+
 /// When an automation fires. Wall-clock triggers carry an IANA zone; `event`
 /// triggers subscribe to a connected MCP server instead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -362,6 +470,9 @@ pub struct Info {
     /// Server-side run indicator; never persisted in the database.
     #[serde(default, skip_serializing_if = "running_is_skipped")]
     pub running: Option<bool>,
+    /// Durable authorization receipt loaded with the row; never exposed on the wire.
+    #[serde(skip)]
+    pub grant: Option<UnattendedGrant>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<Value>,
     pub time: TimeInfo,

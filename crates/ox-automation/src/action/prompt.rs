@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use futures_util::future::BoxFuture;
+use tokio_util::sync::CancellationToken;
 
 use super::{ActionContext, ActionExecutor, Grant, RunTicket};
 use crate::scheduler::{ClaimedRun, RunResult};
@@ -17,9 +18,6 @@ pub enum MessageKind {
     Send,
 }
 
-/// Queue a prompt into an existing session's inbox and dispatch it. The port
-/// must never wait for a user form and must reject a target session that left
-/// the automation's project: both are errors, not interactive approvals.
 pub struct SessionPromptRequest<'a> {
     pub ticket: RunTicket<'a>,
     pub message_id: String,
@@ -45,6 +43,34 @@ pub struct SubagentRequest<'a> {
 pub trait PromptPort: Send + Sync {
     fn prompt_session<'a>(&'a self, req: SessionPromptRequest<'a>) -> BoxFuture<'a, Result<()>>;
     fn start_subagent<'a>(&'a self, req: SubagentRequest<'a>) -> BoxFuture<'a, Result<()>>;
+
+    fn prompt_session_with_cancellation<'a>(
+        &'a self,
+        req: SessionPromptRequest<'a>,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let result = self.prompt_session(req).await;
+            if cancellation.is_cancelled() {
+                anyhow::bail!("automation action cancelled");
+            }
+            result
+        })
+    }
+
+    fn start_subagent_with_cancellation<'a>(
+        &'a self,
+        req: SubagentRequest<'a>,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let result = self.start_subagent(req).await;
+            if cancellation.is_cancelled() {
+                anyhow::bail!("automation action cancelled");
+            }
+            result
+        })
+    }
 }
 
 /// Delivers prompt actions and code hand-offs through the same port.
@@ -88,17 +114,32 @@ impl<P: PromptPort> PromptExecutor<P> {
                     ))));
                 }
                 let child_id = format!("ses_{}_{}", run.info.id, run.info.run_count);
-                self.port
-                    .start_subagent(SubagentRequest {
-                        ticket,
-                        child_id,
-                        parent_id,
-                        message_id,
-                        agent: subagent,
-                        text,
-                        unattended: true,
-                    })
-                    .await?;
+                if ctx.cancellation.is_cancelled() {
+                    return Ok(RunResult::cancelled(Some(
+                        "automation action cancelled".to_owned(),
+                    )));
+                }
+                let result = self
+                    .port
+                    .start_subagent_with_cancellation(
+                        SubagentRequest {
+                            ticket,
+                            child_id,
+                            parent_id,
+                            message_id,
+                            agent: subagent,
+                            text,
+                            unattended: true,
+                        },
+                        ctx.cancellation.clone(),
+                    )
+                    .await;
+                if ctx.cancellation.is_cancelled() {
+                    return Ok(RunResult::cancelled(Some(
+                        "automation action cancelled".to_owned(),
+                    )));
+                }
+                result?;
                 Ok(RunResult::success(Some(format!(
                     "Prompt delivered to subagent {subagent}"
                 ))))
@@ -109,15 +150,30 @@ impl<P: PromptPort> PromptExecutor<P> {
                         "missing creation grant to prompt session {session}"
                     ))));
                 }
-                self.port
-                    .prompt_session(SessionPromptRequest {
-                        ticket,
-                        message_id,
-                        session_id: session,
-                        text,
-                        unattended: true,
-                    })
-                    .await?;
+                if ctx.cancellation.is_cancelled() {
+                    return Ok(RunResult::cancelled(Some(
+                        "automation action cancelled".to_owned(),
+                    )));
+                }
+                let result = self
+                    .port
+                    .prompt_session_with_cancellation(
+                        SessionPromptRequest {
+                            ticket,
+                            message_id,
+                            session_id: session,
+                            text,
+                            unattended: true,
+                        },
+                        ctx.cancellation.clone(),
+                    )
+                    .await;
+                if ctx.cancellation.is_cancelled() {
+                    return Ok(RunResult::cancelled(Some(
+                        "automation action cancelled".to_owned(),
+                    )));
+                }
+                result?;
                 Ok(RunResult::success(Some(format!(
                     "Prompt delivered to {session}"
                 ))))

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use futures_util::future::BoxFuture;
+use futures_util::future::pending;
 use ox_automation::action::code::CodeExecutor;
 use ox_automation::action::prompt::{
     PromptExecutor, PromptPort, SessionPromptRequest, SubagentRequest,
@@ -14,12 +15,81 @@ use ox_automation::action::{
 use ox_automation::scheduler::ClaimedRun;
 use ox_automation::types::{Action, Info};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 struct AllowAll;
 
 impl Authorizer for AllowAll {
     fn allows(&self, _ticket: &RunTicket<'_>, _grant: Grant<'_>) -> bool {
         true
+    }
+}
+
+struct BlockingPrompt;
+
+impl PromptPort for BlockingPrompt {
+    fn prompt_session<'a>(&'a self, _req: SessionPromptRequest<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(pending())
+    }
+
+    fn start_subagent<'a>(&'a self, _req: SubagentRequest<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(pending())
+    }
+
+    fn prompt_session_with_cancellation<'a>(
+        &'a self,
+        _req: SessionPromptRequest<'a>,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            cancellation.cancelled().await;
+            anyhow::bail!("cancelled")
+        })
+    }
+
+    fn start_subagent_with_cancellation<'a>(
+        &'a self,
+        _req: SubagentRequest<'a>,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            cancellation.cancelled().await;
+            anyhow::bail!("cancelled")
+        })
+    }
+}
+
+struct CancellingPrompt;
+
+impl PromptPort for CancellingPrompt {
+    fn prompt_session<'a>(&'a self, _req: SessionPromptRequest<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn start_subagent<'a>(&'a self, _req: SubagentRequest<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn prompt_session_with_cancellation<'a>(
+        &'a self,
+        _req: SessionPromptRequest<'a>,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            cancellation.cancelled().await;
+            anyhow::bail!("cancelled")
+        })
+    }
+
+    fn start_subagent_with_cancellation<'a>(
+        &'a self,
+        _req: SubagentRequest<'a>,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            cancellation.cancelled().await;
+            anyhow::bail!("cancelled")
+        })
     }
 }
 
@@ -94,6 +164,106 @@ fn shell_action() -> Action {
 }
 
 #[tokio::test]
+async fn prompt_cancellation_stops_an_in_flight_port() -> Result<()> {
+    let executor = PromptExecutor::new(Arc::new(BlockingPrompt));
+    let run = ClaimedRun {
+        info: info(
+            Action::Prompt {
+                prompt: "hello".to_owned(),
+                to: Some(ox_automation::types::Target::Session {
+                    session: "target".to_owned(),
+                }),
+            },
+            None,
+            "/work",
+        )?,
+        late: false,
+        fence: None,
+    };
+    let allow = AllowAll;
+    let limits = ActionLimits::default();
+    let cancellation = CancellationToken::new();
+    let cancel = cancellation.clone();
+    let task = tokio::spawn(async move {
+        executor
+            .execute(
+                &run,
+                ActionContext::new(0, Some(&allow), &limits).with_cancellation(cancellation),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task).await??;
+    assert!(result?.cancelled);
+    Ok(())
+}
+#[tokio::test]
+async fn subagent_cancellation_reaches_prompt_port() -> Result<()> {
+    let executor = PromptExecutor::new(Arc::new(CancellingPrompt));
+    let run = ClaimedRun {
+        info: info(
+            Action::Prompt {
+                prompt: "hello".to_owned(),
+                to: Some(ox_automation::types::Target::Subagent {
+                    subagent: "general".to_owned(),
+                }),
+            },
+            None,
+            "/work",
+        )?,
+        late: false,
+        fence: None,
+    };
+    let allow = AllowAll;
+    let limits = ActionLimits::default();
+    let cancellation = CancellationToken::new();
+    let cancel = cancellation.clone();
+    let task = tokio::spawn(async move {
+        executor
+            .execute(
+                &run,
+                ActionContext::new(0, Some(&allow), &limits).with_cancellation(cancellation),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task).await??;
+    assert!(!result?.success);
+    Ok(())
+}
+#[tokio::test]
+async fn code_cancellation_is_a_cancelled_result() -> Result<()> {
+    let executor = CodeExecutor::new(
+        Arc::new(PromptExecutor::new(Arc::new(NoPrompt))),
+        Arc::new(NoTools),
+        ox_codemode::Limits::default(),
+    );
+    let run = ClaimedRun {
+        info: info(code_action("while (true) {}"), None, "/")?,
+        late: false,
+        fence: None,
+    };
+    let allow = AllowAll;
+    let limits = ActionLimits::default();
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let result = executor
+        .execute(
+            &run,
+            ActionContext::new(0, Some(&allow), &limits).with_cancellation(cancellation),
+        )
+        .await?;
+    assert!(
+        result.cancelled,
+        "cancellation must not become a retryable failure"
+    );
+    assert!(!result.success);
+    Ok(())
+}
+
+#[tokio::test]
 async fn code_timeout_from_info_is_exact_and_bounded() -> Result<()> {
     let executor = CodeExecutor::new(
         Arc::new(PromptExecutor::new(Arc::new(NoPrompt))),
@@ -107,6 +277,7 @@ async fn code_timeout_from_info_is_exact_and_bounded() -> Result<()> {
             "/",
         )?,
         late: false,
+        fence: None,
     };
     let allow = AllowAll;
     let limits = ActionLimits::default();
@@ -141,6 +312,7 @@ async fn code_without_timeout_runs_past_executor_default() -> Result<()> {
             "/",
         )?,
         late: false,
+        fence: None,
     };
     let allow = AllowAll;
     let limits = ActionLimits::default();
@@ -166,6 +338,7 @@ async fn code_default_output_limit_is_32_kib() -> Result<()> {
             "/",
         )?,
         late: false,
+        fence: None,
     };
     let allow = AllowAll;
     let limits = ActionLimits::default();
@@ -191,6 +364,7 @@ async fn shell_timeout_passes_option_and_reports_exact_timeout_message() -> Resu
     let run = ClaimedRun {
         info: info(shell_action(), Some("2 seconds"), "/work")?,
         late: false,
+        fence: None,
     };
     let allow = AllowAll;
     let limits = ActionLimits::default();
@@ -210,6 +384,7 @@ async fn shell_timeout_passes_option_and_reports_exact_timeout_message() -> Resu
     let generic_run = ClaimedRun {
         info: info(shell_action(), None, "/work")?,
         late: false,
+        fence: None,
     };
     let generic = ShellExecutor::new(generic_job);
     let generic = generic
@@ -230,6 +405,7 @@ async fn shell_without_timeout_waits_naturally_and_truncates_output() -> Result<
     let run = ClaimedRun {
         info: info(shell_action(), None, "/work")?,
         late: false,
+        fence: None,
     };
     let allow = AllowAll;
     let limits = ActionLimits::default();

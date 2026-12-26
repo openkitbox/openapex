@@ -82,10 +82,10 @@ pub struct AppState {
     /// Authoritative URLs advertised by `GET /api/info` (the real bound TCP
     /// endpoint, or empty in Unix-socket-only idle mode).
     pub advertised_urls: Vec<String>,
-    /// Process-local automation action grants shared by the tool host and runs.
-    pub(crate) automation_grants: Arc<crate::automation_host::GrantBook>,
     /// Process-local running markers shared by HTTP, tools, and the scheduler.
     pub(crate) automation_running: Arc<crate::automation_host::RunningBook>,
+    /// Authoritative automation definition producer shared by HTTP and tools.
+    pub(crate) automation_host: Arc<crate::automation_host::AutomationHost>,
 }
 
 impl AppState {

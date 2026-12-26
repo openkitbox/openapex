@@ -7,8 +7,10 @@
 
 use anyhow::Result;
 use futures_util::future::BoxFuture;
+use tokio_util::sync::CancellationToken;
 
 use crate::scheduler::{ClaimedRun, RunResult};
+use crate::types::UnattendedGrant;
 
 pub mod code;
 pub mod prompt;
@@ -64,6 +66,33 @@ pub trait Authorizer: Send + Sync {
     fn allows(&self, ticket: &RunTicket<'_>, grant: Grant<'_>) -> bool;
 }
 
+/// Authorizer backed by the immutable grant loaded with one claimed run.
+#[derive(Debug)]
+pub struct GrantAuthorizer<'a> {
+    grant: &'a UnattendedGrant,
+}
+
+impl<'a> GrantAuthorizer<'a> {
+    #[must_use]
+    pub const fn new(grant: &'a UnattendedGrant) -> Self {
+        Self { grant }
+    }
+}
+
+impl Authorizer for GrantAuthorizer<'_> {
+    fn allows(&self, _ticket: &RunTicket<'_>, grant: Grant<'_>) -> bool {
+        match grant {
+            Grant::Shell => self.grant.shell,
+            Grant::Execute => self.grant.execute,
+            Grant::Tool(name) => {
+                self.grant.execute && self.grant.tools.iter().any(|tool| tool == name)
+            }
+            Grant::Subagent(name) => self.grant.subagents.iter().any(|agent| agent == name),
+            Grant::Session(name) => self.grant.sessions.iter().any(|session| session == name),
+        }
+    }
+}
+
 /// Per-run budgets passed to every executor. Action timeouts come only from
 /// the automation row's `timeout`, never from a second executor default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,17 +109,18 @@ impl Default for ActionLimits {
 }
 
 /// Everything an executor needs from the host for one run.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ActionContext<'a> {
     pub now_ms: i64,
     /// `None` fails closed: no grant can be assumed during an unattended run.
     pub authorizer: Option<&'a dyn Authorizer>,
     pub limits: &'a ActionLimits,
+    pub cancellation: CancellationToken,
 }
 
 impl<'a> ActionContext<'a> {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         now_ms: i64,
         authorizer: Option<&'a dyn Authorizer>,
         limits: &'a ActionLimits,
@@ -99,7 +129,14 @@ impl<'a> ActionContext<'a> {
             now_ms,
             authorizer,
             limits,
+            cancellation: CancellationToken::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = cancellation;
+        self
     }
 
     #[must_use]

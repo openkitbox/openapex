@@ -683,6 +683,17 @@ CREATE TABLE IF NOT EXISTS mc_dream_run (
 CREATE INDEX IF NOT EXISTS mc_dream_run_started_idx ON mc_dream_run (started_at DESC);
 "#;
 
+/// V30: durable unattended authorization receipts. Missing receipts remain
+/// fail-closed for rows created before this migration.
+const MIGRATION_V30: &str = r#"
+ALTER TABLE automation ADD COLUMN unattended_grant text;
+"#;
+
+/// V31: scheduler claim fencing. `NULL` identifies manual claims.
+const MIGRATION_V31: &str = r#"
+ALTER TABLE automation ADD COLUMN claim_lease_token text;
+"#;
+
 /// Versioned migrations, applied in order. `PRAGMA user_version` tracks how
 /// far the database has been migrated; each migration runs in a transaction
 /// that bumps `user_version` to its own version number.
@@ -716,6 +727,8 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (27, MIGRATION_V27),
     (28, MIGRATION_V28),
     (29, MIGRATION_V29),
+    (30, MIGRATION_V30),
+    (31, MIGRATION_V31),
 ];
 
 /// Async handle to the database.

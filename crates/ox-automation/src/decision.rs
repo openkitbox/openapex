@@ -147,6 +147,9 @@ pub struct SettleInput {
     /// A one-shot `at` trigger, a run that returned `done`, or a repeating
     /// schedule whose next slot is already past its expiry deadline.
     pub one_shot: bool,
+    /// Whether this scheduled run missed its grace window. Manual runs always
+    /// pass `false` through [`manual_completion`].
+    pub late: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,7 +186,11 @@ pub fn settle(input: &SettleInput) -> Settle {
                 input.next_due_at
             },
             retry_at: None,
-            outcome: Outcome::Fired,
+            outcome: if input.late {
+                Outcome::Late
+            } else {
+                Outcome::Fired
+            },
         },
         RunOutcome::Failed => {
             if input.one_shot || input.failures.saturating_add(1) >= MAX_ATTEMPTS {
@@ -270,6 +277,7 @@ pub fn manual_completion<'a>(
         trigger: &info.trigger,
         state_snapshot: info.state.as_ref(),
         expires_snapshot: info.expires_at,
+        fence: None,
     }
 }
 

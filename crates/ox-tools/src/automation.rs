@@ -80,8 +80,7 @@ fn trigger_schema() -> Value {
         "type": "object",
         "description": "Set type and the matching nonempty strings. \
             type=at: at (timestamp); type=every: every (e.g. 30m); \
-            type=cron: cron and tz (five fields and IANA zone); \
-            type=event: server and event (MCP; optional args). \
+            type=cron: cron and tz (five fields and IANA zone). \
             tz is optional for at and every."
     })
 }
@@ -132,7 +131,7 @@ impl Operation {
     fn description(self) -> &'static str {
         match self {
             Self::Create => {
-                "Create an automation that runs a prompt, a Code Mode script, or a shell command once at a set time, on an interval, on a cron, or when an MCP server sends an event."
+                "Schedule a prompt, Code Mode script, or shell command to run once, at an interval, or on a cron schedule."
             }
             Self::Update => "Update an automation in place; omitted fields stay unchanged.",
             Self::List => {
@@ -142,7 +141,7 @@ impl Operation {
                 "Pause an automation. It keeps its settings and does not run until resumed."
             }
             Self::Resume => {
-                "Resume a paused automation. A missed `at` runs once; repeating timers resume at their next slot. Event watches request replay from their saved cursor."
+                "Resume a paused automation. A missed `at` runs once; repeating timers resume at their next slot."
             }
             Self::Delete => "Delete an automation for good.",
         }
@@ -206,7 +205,7 @@ impl Tool for AutomationTool {
 
     fn guidance(&self) -> Option<&'static str> {
         Some(
-            "Use automation tools for scheduled, recurring and event-driven work instead of sleeping or polling in a turn.",
+            "Use automation tools for scheduled and recurring timer work instead of sleeping or polling in a turn; timers only.",
         )
     }
 

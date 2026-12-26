@@ -19,6 +19,28 @@ use rquickjs::{
 
 use crate::{CallEvent, CallStatus, Completion, Limits, ToolCallRecord, ToolInvoker, scan};
 
+/// A cloneable cancellation signal shared with the blocking QuickJS runtime.
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
+
+impl CancellationToken {
+    /// Create a signal that is initially not cancelled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request that the current execution stop.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// One completion delivered from a host task to the VM thread.
 type CompletionMessage = (u64, Result<String, String>);
 
@@ -29,6 +51,15 @@ struct PendingCall {
 }
 
 type PendingCalls = Mutex<BTreeMap<u64, PendingCall>>;
+
+struct InstallContext {
+    invoker: Arc<dyn ToolInvoker>,
+    buffer: Arc<Mutex<String>>,
+    output_bytes: usize,
+    tx: Sender<CompletionMessage>,
+    pending: Arc<PendingCalls>,
+    cancellation: CancellationToken,
+}
 
 /// A bounded wait slice: the host may stay in flight indefinitely, so the VM
 /// must wake often enough to re-check its wall-clock deadline.
@@ -111,6 +142,9 @@ pub enum ExecutionError {
     /// The wall-clock deadline (or the post-run deadline check) fired.
     #[error("script exceeded its {0:?} deadline")]
     Timeout(Duration),
+    /// The caller cancelled the run before it completed.
+    #[error("code execution cancelled")]
+    Cancelled,
     /// A runtime, bridge or decoding failure.
     #[error("code execution failed: {0}")]
     Runtime(String),
@@ -136,7 +170,14 @@ pub fn execute(
     invoker: Arc<dyn ToolInvoker>,
     limits: &Limits,
 ) -> Result<CodeOutput, ExecutionError> {
-    execute_impl(code, None, bindings, invoker, limits)
+    execute_impl(
+        code,
+        None,
+        bindings,
+        invoker,
+        limits,
+        &CancellationToken::new(),
+    )
 }
 
 /// Execute with an additional authorization filter. The scanner still runs
@@ -148,7 +189,26 @@ pub fn execute_scoped(
     invoker: Arc<dyn ToolInvoker>,
     limits: &Limits,
 ) -> Result<CodeOutput, ExecutionError> {
-    execute_impl(code, Some(allowed), bindings, invoker, limits)
+    execute_scoped_with_cancellation(
+        code,
+        allowed,
+        bindings,
+        invoker,
+        limits,
+        &CancellationToken::new(),
+    )
+}
+
+/// Execute a scoped program until it completes, times out, or is cancelled.
+pub fn execute_scoped_with_cancellation(
+    code: &str,
+    allowed: &BTreeSet<String>,
+    bindings: &str,
+    invoker: Arc<dyn ToolInvoker>,
+    limits: &Limits,
+    cancellation: &CancellationToken,
+) -> Result<CodeOutput, ExecutionError> {
+    execute_impl(code, Some(allowed), bindings, invoker, limits, cancellation)
 }
 
 fn execute_impl(
@@ -157,6 +217,7 @@ fn execute_impl(
     bindings: &str,
     invoker: Arc<dyn ToolInvoker>,
     limits: &Limits,
+    cancellation: &CancellationToken,
 ) -> Result<CodeOutput, ExecutionError> {
     let scanned = scan::scan(code).map_err(|err| ExecutionError::Scan(err.to_string()))?;
     if let Some(allowed) = allowed {
@@ -188,12 +249,14 @@ fn execute_impl(
     runtime.set_memory_limit(limits.memory_bytes);
     runtime.set_max_stack_size(limits.stack_bytes);
     let trip = interrupted.clone();
+    let cancellation_for_interrupt = cancellation.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
+        let stopped = cancellation_for_interrupt.is_cancelled();
         let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        if expired {
-            trip.store(true, Ordering::Relaxed);
+        if stopped || expired {
+            trip.store(true, Ordering::Release);
         }
-        expired
+        stopped || expired
     })));
     let context = QContext::full(&runtime)
         .map_err(|err| ExecutionError::Runtime(format!("create context: {err}")))?;
@@ -207,11 +270,14 @@ fn execute_impl(
         let settle = install_globals(
             &ctx,
             &scanned,
-            invoker.clone(),
-            Arc::clone(&logs),
-            limits.output_bytes,
-            tx.clone(),
-            Arc::clone(&pending),
+            InstallContext {
+                invoker: invoker.clone(),
+                buffer: Arc::clone(&logs),
+                output_bytes: limits.output_bytes,
+                tx: tx.clone(),
+                pending: Arc::clone(&pending),
+                cancellation: cancellation.clone(),
+            },
         )
         .map_err(|err| ExecutionError::Runtime(err.to_string()))?;
         ctx.eval::<(), _>(HARDEN)
@@ -227,14 +293,14 @@ fn execute_impl(
         let mut tool_error: Option<String> = None;
 
         loop {
-            if expired(&interrupted, deadline) {
+            if let Some(error) = terminated(&interrupted, cancellation, deadline, limits) {
                 abandon_pending(&pending, invoker.as_ref(), &calls);
-                return Err(timed_out(limits));
+                return Err(error);
             }
             while ctx.execute_pending_job() {
-                if expired(&interrupted, deadline) {
+                if let Some(error) = terminated(&interrupted, cancellation, deadline, limits) {
                     abandon_pending(&pending, invoker.as_ref(), &calls);
-                    return Err(timed_out(limits));
+                    return Err(error);
                 }
             }
             while let Ok(message) = rx.try_recv() {
@@ -245,9 +311,9 @@ fn execute_impl(
                 {
                     tool_error = Some(error);
                 }
-                if expired(&interrupted, deadline) {
+                if let Some(error) = terminated(&interrupted, cancellation, deadline, limits) {
                     abandon_pending(&pending, invoker.as_ref(), &calls);
-                    return Err(timed_out(limits));
+                    return Err(error);
                 }
             }
             match promise.state() {
@@ -256,8 +322,11 @@ fn execute_impl(
                         Some(deadline) => {
                             let remaining = deadline.saturating_duration_since(Instant::now());
                             if remaining.is_zero() {
+                                let error =
+                                    terminated(&interrupted, cancellation, Some(deadline), limits)
+                                        .expect("zero remaining deadline must terminate");
                                 abandon_pending(&pending, invoker.as_ref(), &calls);
-                                return Err(timed_out(limits));
+                                return Err(error);
                             }
                             remaining.min(WAIT_SLICE)
                         }
@@ -296,9 +365,9 @@ fn execute_impl(
                             return Err(ExecutionError::Runtime(format!("resolve program: {err}")));
                         }
                     };
-                    if expired(&interrupted, deadline) {
+                    if let Some(error) = terminated(&interrupted, cancellation, deadline, limits) {
                         abandon_pending(&pending, invoker.as_ref(), &calls);
-                        return Err(timed_out(limits));
+                        return Err(error);
                     }
                     if let Some(error) = tool_error {
                         abandon_pending(&pending, invoker.as_ref(), &calls);
@@ -315,8 +384,8 @@ fn execute_impl(
             }
         }
     });
-    if expired(&interrupted, deadline) {
-        return Err(timed_out(limits));
+    if let Some(error) = terminated(&interrupted, cancellation, deadline, limits) {
+        return Err(error);
     }
     let result = outcome?;
     let (kept_logs, truncated) =
@@ -349,12 +418,16 @@ fn install_bindings<'js>(ctx: &Ctx<'js>, bindings: &str) -> AnyResult<()> {
 fn install_globals<'js>(
     ctx: &Ctx<'js>,
     scanned: &scan::Scan,
-    invoker: Arc<dyn ToolInvoker>,
-    buffer: Arc<Mutex<String>>,
-    output_bytes: usize,
-    tx: Sender<CompletionMessage>,
-    pending: Arc<PendingCalls>,
+    install: InstallContext,
 ) -> AnyResult<Function<'js>> {
+    let InstallContext {
+        invoker,
+        buffer,
+        output_bytes,
+        tx,
+        pending,
+        cancellation,
+    } = install;
     let next_ticket = Arc::new(AtomicU64::new(1));
     let tool_bridge = Function::new(
         ctx.clone(),
@@ -375,7 +448,11 @@ fn install_globals<'js>(
                 // awaits, so holding this lock across `start` cannot deadlock.
                 if let Some(call) = waiting.get(&ticket) {
                     let done = completion(ticket, tx.clone(), Arc::clone(&claimed));
-                    if let Err(error) = invoker.start(&call.path, &call.args, done) {
+                    let call_path = call.path.clone();
+                    let call_args = call.args.clone();
+                    if let Err(error) =
+                        invoker.start_with_cancellation(&call_path, &call_args, &cancellation, done)
+                    {
                         send_error(&tx, ticket, &claimed, error.to_string());
                     }
                 }
@@ -423,9 +500,21 @@ fn send_error(tx: &Sender<CompletionMessage>, ticket: u64, claimed: &AtomicBool,
     }
 }
 
-fn expired(interrupted: &AtomicBool, deadline: Option<Instant>) -> bool {
-    interrupted.load(Ordering::Relaxed)
+fn terminated(
+    interrupted: &AtomicBool,
+    cancellation: &CancellationToken,
+    deadline: Option<Instant>,
+    limits: &Limits,
+) -> Option<ExecutionError> {
+    if cancellation.is_cancelled() {
+        return Some(ExecutionError::Cancelled);
+    }
+    if interrupted.load(Ordering::Acquire)
         || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        return Some(timed_out(limits));
+    }
+    None
 }
 
 /// Build the timeout error for a run that actually crossed a deadline.

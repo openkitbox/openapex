@@ -22,7 +22,8 @@ use ox_automation::action::prompt::{
 };
 use ox_automation::action::shell::{ShellExecutor, ShellJob, ShellOutcome, ShellRequest};
 use ox_automation::action::{
-    ActionContext, ActionExecutor, ActionLimits, Authorizer, RunTicket, bounded_output,
+    ActionContext, ActionExecutor, ActionLimits, Authorizer, GrantAuthorizer, RunTicket,
+    bounded_output,
 };
 use ox_automation::decision::manual_completion;
 use ox_automation::lease::Lease;
@@ -44,7 +45,7 @@ use ox_tools::session_ops::{
     ChildSessionSpec, create_child_session,
 };
 
-use crate::automation_host::{GrantBook, HostError, RunningBook};
+use crate::automation_host::{HostError, RunningBook};
 
 #[cfg(test)]
 mod tests;
@@ -62,7 +63,6 @@ pub(crate) struct SchedulerOptions {
     pub config: SchedulerConfig,
     pub gate: Gate,
     pub limits: ActionLimits,
-    pub authorizer: Option<Arc<dyn Authorizer>>,
     pub running: Arc<RunningBook>,
 }
 
@@ -73,7 +73,6 @@ impl Default for SchedulerOptions {
             config: SchedulerConfig::new(),
             gate: Arc::new(|| true),
             limits: ActionLimits::default(),
-            authorizer: None,
             running: Arc::new(RunningBook::default()),
         }
     }
@@ -127,22 +126,24 @@ async fn scheduler_loop(
         let gate = Arc::clone(&options.gate);
         let cancelled = stop.clone();
         let limits = options.limits;
-        let authorizer = options.authorizer.clone();
         let executor_for_handler = Arc::clone(&executor);
-        let handler = move |info: &Info| {
+        let handler = move |run: Arc<ClaimedRun>| {
             let executor = Arc::clone(&executor_for_handler);
             let gate = Arc::clone(&gate);
             let cancelled = cancelled.clone();
-            let authorizer = authorizer.clone();
-            let info = info.clone();
             async move {
                 if cancelled.is_cancelled() || !gate() {
                     return Ok(RunResult::cancelled(Some(
                         "automations are disabled or shutting down".to_owned(),
                     )));
                 }
-                let run = ClaimedRun { info, late: false };
-                let context = ActionContext::new(now_millis(), authorizer.as_deref(), &limits);
+                let authorizer = run.info.grant.as_ref().map(GrantAuthorizer::new);
+                let context = ActionContext::new(
+                    now_millis(),
+                    authorizer.as_ref().map(|value| value as &dyn Authorizer),
+                    &limits,
+                )
+                .with_cancellation(cancelled.clone());
                 let result = match executor.execute(&run, context).await {
                     Ok(result) => result,
                     Err(error) => RunResult::failed(Some(
@@ -168,7 +169,7 @@ async fn scheduler_loop(
         };
         // `serve` releases the lease only on its shutdown branch; an error exit
         // leaves it to expire at the TTL instead.
-        scheduler.serve(clock, handler, shutdown).await?;
+        scheduler.serve_claimed(clock, handler, shutdown).await?;
     }
 }
 
@@ -254,7 +255,9 @@ pub(crate) fn production_gate(state: &crate::api::AppState) -> Gate {
 // Server ports for the action executors
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct ServerPrompt {
+    state: crate::api::AppState,
     db: Db,
     bus: EventBus,
     runner: Runner,
@@ -264,6 +267,7 @@ impl ServerPrompt {
     #[must_use]
     fn new(state: &crate::api::AppState) -> Self {
         Self {
+            state: state.clone(),
             db: state.db.clone(),
             bus: state.bus.clone(),
             runner: state.runner.clone(),
@@ -295,7 +299,11 @@ impl ServerPrompt {
         message_id: &str,
         text: &str,
         unattended: bool,
+        cancellation: &CancellationToken,
     ) -> Result<()> {
+        if cancellation.is_cancelled() {
+            bail!("automation action cancelled");
+        }
         let metadata = unattended.then(|| {
             let mut metadata = Record::default();
             metadata.insert(UNATTENDED_KEY.to_owned(), json!(true));
@@ -303,30 +311,87 @@ impl ServerPrompt {
             metadata.insert(UNATTENDED_RULES_KEY.to_owned(), json!([]));
             metadata
         });
-        self.bus
-            .publish(SessionEventData::InboxEnqueued {
-                session_id: session_id.to_owned(),
-                inbox_id: message_id.to_owned(),
-                item: Item::User {
-                    payload: UserPayload {
-                        prompt: PromptPayload {
-                            text: text.to_owned(),
-                            files: None,
-                            agents: None,
-                            skills: None,
-                        },
-                        metadata: Some(metadata.unwrap_or_default()),
+        let event = SessionEventData::InboxEnqueued {
+            session_id: session_id.to_owned(),
+            inbox_id: message_id.to_owned(),
+            item: Item::User {
+                payload: UserPayload {
+                    prompt: PromptPayload {
+                        text: text.to_owned(),
+                        files: None,
+                        agents: None,
+                        skills: None,
                     },
-                    delivery: Delivery::Steer,
+                    metadata: Some(metadata.unwrap_or_default()),
                 },
-            })
-            .await?;
-        self.runner.dispatch(session_id, message_id).await
+                delivery: Delivery::Steer,
+            },
+        };
+        self.bus.publish(event).await?;
+        if cancellation.is_cancelled() {
+            self.bus
+                .publish(SessionEventData::InboxCancelled {
+                    session_id: session_id.to_owned(),
+                    inbox_id: message_id.to_owned(),
+                })
+                .await?;
+            bail!("automation action cancelled");
+        }
+        let dispatch_result = self.runner.dispatch(session_id, message_id).await;
+        if cancellation.is_cancelled() {
+            if let Err(cleanup_error) = self
+                .bus
+                .publish(SessionEventData::InboxCancelled {
+                    session_id: session_id.to_owned(),
+                    inbox_id: message_id.to_owned(),
+                })
+                .await
+            {
+                tracing::warn!(
+                    session = %session_id,
+                    inbox = %message_id,
+                    error = %cleanup_error,
+                    "failed to compensate cancelled automation prompt"
+                );
+            }
+            return Err(anyhow::anyhow!("automation action cancelled"));
+        }
+        if let Err(error) = dispatch_result {
+            if let Err(cleanup_error) = self
+                .bus
+                .publish(SessionEventData::InboxCancelled {
+                    session_id: session_id.to_owned(),
+                    inbox_id: message_id.to_owned(),
+                })
+                .await
+            {
+                tracing::warn!(
+                    session = %session_id,
+                    inbox = %message_id,
+                    error = %cleanup_error,
+                    "failed to compensate automation prompt enqueue"
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
 impl PromptPort for ServerPrompt {
     fn prompt_session<'a>(&'a self, req: SessionPromptRequest<'a>) -> BoxFuture<'a, Result<()>> {
+        self.prompt_session_with_cancellation(req, CancellationToken::new())
+    }
+
+    fn start_subagent<'a>(&'a self, req: SubagentRequest<'a>) -> BoxFuture<'a, Result<()>> {
+        self.start_subagent_with_cancellation(req, CancellationToken::new())
+    }
+
+    fn prompt_session_with_cancellation<'a>(
+        &'a self,
+        req: SessionPromptRequest<'a>,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let automation = self.automation_project(&req.ticket).await?;
             let project_id = self.session_project_id(req.session_id).await?;
@@ -335,12 +400,26 @@ impl PromptPort for ServerPrompt {
                 "target session {} left the automation's project",
                 req.session_id
             );
-            self.enqueue(req.session_id, &req.message_id, req.text, req.unattended)
-                .await
+            let prompt = self.clone();
+            let session_id = req.session_id.to_owned();
+            let message_id = req.message_id;
+            let text = req.text.to_owned();
+            let unattended = req.unattended;
+            let task = tokio::spawn(async move {
+                prompt
+                    .enqueue(&session_id, &message_id, &text, unattended, &cancellation)
+                    .await
+            });
+            task.await
+                .map_err(|error| anyhow::anyhow!("prompt delivery task failed: {error}"))?
         })
     }
 
-    fn start_subagent<'a>(&'a self, req: SubagentRequest<'a>) -> BoxFuture<'a, Result<()>> {
+    fn start_subagent_with_cancellation<'a>(
+        &'a self,
+        req: SubagentRequest<'a>,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let automation = self.automation_project(&req.ticket).await?;
             let project_id = self.session_project_id(req.parent_id).await?;
@@ -348,25 +427,56 @@ impl PromptPort for ServerPrompt {
                 project_id == automation.project_id,
                 "the parent session left the automation's project"
             );
-            let _ = create_child_session(
-                &self.db,
-                &self.bus,
-                ChildSessionSpec {
-                    parent_id: req.parent_id.to_owned(),
-                    session_id: Some(req.child_id.clone()),
-                    project_override: None,
-                    title: Some(format!("automation {}", req.agent)),
-                    agent: Some(req.agent.to_owned()),
-                    agent_constraint: AgentConstraint::SubagentOnly,
-                    model_policy: ChildModelPolicy::Explicit(None),
-                    metadata_policy: ChildMetadataPolicy::HostDefault,
-                    permissions_policy: ChildPermissionsPolicy::None,
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                },
-            )
-            .await?;
-            self.enqueue(&req.child_id, &req.message_id, req.text, req.unattended)
-                .await
+            if cancellation.is_cancelled() {
+                bail!("automation action cancelled");
+            }
+            let prompt = self.clone();
+            let child_id = req.child_id.clone();
+            let message_id = req.message_id.clone();
+            let text = req.text.to_owned();
+            let unattended = req.unattended;
+            let parent_id = req.parent_id.to_owned();
+            let agent = req.agent.to_owned();
+            let task_cancellation = cancellation.clone();
+            let task = tokio::spawn(async move {
+                let _ = create_child_session(
+                    &prompt.db,
+                    &prompt.bus,
+                    ChildSessionSpec {
+                        parent_id,
+                        session_id: Some(child_id.clone()),
+                        project_override: None,
+                        title: Some(format!("automation {agent}")),
+                        agent: Some(agent),
+                        agent_constraint: AgentConstraint::SubagentOnly,
+                        model_policy: ChildModelPolicy::Explicit(None),
+                        metadata_policy: ChildMetadataPolicy::HostDefault,
+                        permissions_policy: ChildPermissionsPolicy::None,
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                    },
+                )
+                .await?;
+                let result = prompt
+                    .enqueue(
+                        &child_id,
+                        &message_id,
+                        &text,
+                        unattended,
+                        &task_cancellation,
+                    )
+                    .await;
+                if let Err(error) = result {
+                    if let Err(cleanup_error) =
+                        crate::api::session::delete_session_tree(&prompt.state, &child_id).await
+                    {
+                        tracing::warn!(session = %child_id, error = %cleanup_error, "failed to clean up cancelled automation child");
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            });
+            task.await
+                .map_err(|error| anyhow::anyhow!("subagent delivery task failed: {error}"))?
         })
     }
 }
@@ -396,7 +506,12 @@ impl ShellJob for ServerShell {
                 metadata: Record::default(),
             })?;
             while !session.settled() {
-                session.wait_change(Duration::from_millis(50)).await;
+                tokio::select! {
+                    () = req.cancellation.cancelled() => {
+                        session.stop(false).await;
+                    }
+                    () = session.wait_change(Duration::from_millis(50)) => {}
+                }
             }
             let exit = session.exit();
             Ok(ShellOutcome {
@@ -451,7 +566,17 @@ impl ox_codemode::ToolInvoker for RegistryInvoker {
         })
     }
 
-    fn start(&self, path: &str, args: &str, done: CodemodeCompletion) -> Result<()> {
+    fn start(&self, path: &str, args: &str, done: ox_codemode::Completion) -> anyhow::Result<()> {
+        self.start_with_cancellation(path, args, &ox_codemode::CancellationToken::new(), done)
+    }
+
+    fn start_with_cancellation(
+        &self,
+        path: &str,
+        args: &str,
+        cancellation: &ox_codemode::CancellationToken,
+        done: CodemodeCompletion,
+    ) -> Result<()> {
         // No runtime means no place to drive the tool; returning `Err` lets the
         // runtime settle the call with an error instead of leaving it pending.
         let handle = tokio::runtime::Handle::try_current()?;
@@ -459,25 +584,37 @@ impl ox_codemode::ToolInvoker for RegistryInvoker {
         let arguments: Value = serde_json::from_str(args)?;
         let tools = Arc::clone(&self.tools);
         let directory = self.directory.clone();
+        let cancellation = cancellation.clone();
+        let tool_cancellation = CancellationToken::new();
         let call_id = format!("automation_{path}");
         handle.spawn(async move {
             let result: Result<String, String> = async {
                 let tool = tools
                     .get(&path)
                     .ok_or_else(|| format!("tool {path} is not registered"))?;
-                let output = tool
-                    .execute(
-                        ox_tools::contract::ToolContext {
-                            session_id: "automation".to_owned(),
-                            directory,
-                            assistant_message_id: call_id.clone(),
-                            call_id,
-                            cancellation: CancellationToken::new(),
-                            registry: Arc::clone(&tools),
-                        },
-                        arguments,
-                    )
-                    .await;
+                let tool_cancellation_for_context = tool_cancellation.clone();
+                let execute = tool.execute(
+                    ox_tools::contract::ToolContext {
+                        session_id: "automation".to_owned(),
+                        directory,
+                        assistant_message_id: call_id.clone(),
+                        call_id,
+                        cancellation: tool_cancellation_for_context,
+                        registry: Arc::clone(&tools),
+                    },
+                    arguments,
+                );
+                let output = tokio::select! {
+                    () = async {
+                        while !cancellation.is_cancelled() {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    } => {
+                        tool_cancellation.cancel();
+                        return Err("nested tool cancelled".to_owned());
+                    }
+                    output = execute => output,
+                };
                 match output.error {
                     Some(error) => Err(error),
                     None => Ok(output.content.to_string()),
@@ -520,15 +657,10 @@ fn server_actions(
     }
 }
 
-fn scheduler_options(
-    gate: Gate,
-    grants: Arc<GrantBook>,
-    running: Arc<RunningBook>,
-) -> SchedulerOptions {
+fn scheduler_options(gate: Gate, running: Arc<RunningBook>) -> SchedulerOptions {
     SchedulerOptions {
         owner: format!("ox-{}-{}", std::process::id(), ox_schema::id::id("own")),
         gate,
-        authorizer: Some(grants),
         running,
         ..SchedulerOptions::default()
     }
@@ -543,7 +675,6 @@ pub(crate) fn spawn_tasks(state: &crate::api::AppState) -> Vec<JoinHandle<()>> {
         Arc::new(server_actions(state)),
         scheduler_options(
             production_gate(state),
-            Arc::clone(&state.automation_grants),
             Arc::clone(&state.automation_running),
         ),
         stop.clone(),
@@ -618,6 +749,7 @@ pub(crate) async fn run_now(
             trigger: &claimed.trigger,
             state_snapshot: claimed.state.as_ref(),
             expires_snapshot: claimed.expires_at,
+            fence: None,
         };
         let _ = store.finish(&completion).await?;
         drop(guard);
@@ -628,14 +760,16 @@ pub(crate) async fn run_now(
         return Ok(attach_running(fresh, &state.automation_running));
     }
 
-    let run = ClaimedRun {
+    let run = Arc::new(ClaimedRun {
         info: claimed,
         late: false,
-    };
+        fence: None,
+    });
     let actions = server_actions(state);
+    let authorizer = run.info.grant.as_ref().map(GrantAuthorizer::new);
     let context = ActionContext::new(
         now_millis(),
-        Some(state.automation_grants.as_ref()),
+        authorizer.as_ref().map(|value| value as &dyn Authorizer),
         &limits,
     );
     let result = match actions.execute(&run, context).await {

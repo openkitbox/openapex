@@ -759,9 +759,8 @@ pub struct Config {
     #[serde(default)]
     pub mcp: McpConfig,
     /// Whether automation tools, HTTP endpoints and the scheduler are live.
-    /// Off by default so an existing server gains no unattended execution path
-    /// just by upgrading.
-    #[serde(default)]
+    /// Enabled by default; set it to false to disable unattended execution.
+    #[serde(default = "default_automations")]
     pub automations: bool,
     /// Default IANA zone for wall-clock triggers that omit `tz`.
     #[serde(default)]
@@ -794,6 +793,10 @@ pub struct Config {
     pub alma: AlmaConfig,
 }
 
+fn default_automations() -> bool {
+    true
+}
+
 fn default_event_heartbeat_ms() -> u64 {
     15_000
 }
@@ -808,7 +811,7 @@ impl Default for Config {
             magic_context: MctxConfig::default(),
             privacy: PrivacyConfig::default(),
             mcp: McpConfig::default(),
-            automations: false,
+            automations: true,
             timezone: None,
             subagent: SubagentConfig::default(),
             events: EventsConfig::default(),

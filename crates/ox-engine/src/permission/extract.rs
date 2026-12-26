@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use anyhow::{Result, anyhow};
 use ox_tools::agent::Mode;
 use serde_json::Value;
 
@@ -22,7 +23,13 @@ pub struct Extraction {
 /// saved pattern. An MCP tool (`is_mcp`) is identified by its registered name
 /// instead of by a naming convention.
 #[must_use]
-pub fn extract(tool: &str, input: &Value, directory: &Path, is_mcp: bool) -> Option<Extraction> {
+pub fn extract(
+    tool: &str,
+    input: &Value,
+    directory: &Path,
+    is_mcp: bool,
+    owner_session: Option<&str>,
+) -> Option<Extraction> {
     if is_mcp {
         return Some(extract_mcp(tool));
     }
@@ -35,7 +42,12 @@ pub fn extract(tool: &str, input: &Value, directory: &Path, is_mcp: bool) -> Opt
         "webfetch" => Some(field_call("webfetch", input, "url", &["*"])),
         "subagent" => Some(subagent_call(input)),
         "skill" => Some(skill_call(input)),
-        "question" | "todowrite" | "todo" | "capability_search" | "automation" => None,
+        "question" | "todowrite" | "todo" | "capability_search" => None,
+        "automation_create" => Some(automation_create_call(input, owner_session)),
+        "automation_update" if !input.get("action").is_some() => None,
+        "automation_update" => Some(automation_update_call(input, owner_session)),
+        "automation_list" | "automation_pause" | "automation_resume" | "automation_delete"
+        | "automation" => None,
         _ => Some(fail_closed()),
     }
 }
@@ -52,6 +64,112 @@ pub fn extract_mcp(tool: &str) -> Extraction {
         action: "mcp",
         resources: vec![tool.to_owned()],
         save: vec!["*".to_owned()],
+    }
+}
+
+/// Stable exact resource for an automation definition. The resource binds the
+/// operation, action kind and target, so a receipt cannot be reused for a
+/// different automation mutation.
+#[must_use]
+pub fn automation_resource(operation: &str, action: &str, target: Option<&str>) -> String {
+    let target = target.unwrap_or("none");
+    format!("automation/{operation}/{action}/{target}")
+}
+
+fn automation_tool_resource(base: &str, tool: &str) -> String {
+    format!("{base}/tool/{tool}")
+}
+
+pub fn automation_resources(
+    operation: &str,
+    kind: &str,
+    target: Option<&str>,
+    code: Option<&str>,
+) -> Result<Vec<String>> {
+    let base = automation_resource(operation, kind, target);
+    let mut resources = vec![base.clone()];
+    if kind == "code" {
+        let code = code.ok_or_else(|| anyhow!("code action is missing code"))?;
+        let scanned = ox_codemode::scan::scan(code).map_err(|error| anyhow!(error))?;
+        resources.extend(
+            scanned
+                .tools
+                .iter()
+                .map(|tool| automation_tool_resource(&base, tool)),
+        );
+    }
+    Ok(resources)
+}
+
+fn automation_create_call(input: &Value, owner_session: Option<&str>) -> Extraction {
+    let Some(action) = input.get("action").and_then(Value::as_object) else {
+        return fail_closed();
+    };
+    let Some(kind) = action.get("type").and_then(Value::as_str) else {
+        return fail_closed();
+    };
+    if !matches!(kind, "prompt" | "code" | "shell") {
+        return fail_closed();
+    }
+    let target = action
+        .get("to")
+        .and_then(Value::as_object)
+        .and_then(|target| {
+            target
+                .get("session")
+                .or_else(|| target.get("subagent"))
+                .and_then(Value::as_str)
+        })
+        .or(owner_session);
+    let resources = match automation_resources(
+        "create",
+        kind,
+        target,
+        action.get("code").and_then(Value::as_str),
+    ) {
+        Ok(resources) => resources,
+        Err(_) => return fail_closed(),
+    };
+    Extraction {
+        action: "automation_create",
+        save: resources.clone(),
+        resources,
+    }
+}
+
+fn automation_update_call(input: &Value, owner_session: Option<&str>) -> Extraction {
+    let Some(action) = input.get("action").and_then(Value::as_object) else {
+        return fail_closed();
+    };
+    let Some(kind) = action.get("type").and_then(Value::as_str) else {
+        return fail_closed();
+    };
+    if !matches!(kind, "prompt" | "code" | "shell") {
+        return fail_closed();
+    }
+    let target = action
+        .get("to")
+        .and_then(Value::as_object)
+        .and_then(|target| {
+            target
+                .get("session")
+                .or_else(|| target.get("subagent"))
+                .and_then(Value::as_str)
+        })
+        .or(owner_session);
+    let resources = match automation_resources(
+        "update",
+        kind,
+        target,
+        action.get("code").and_then(Value::as_str),
+    ) {
+        Ok(resources) => resources,
+        Err(_) => return fail_closed(),
+    };
+    Extraction {
+        action: "automation_update",
+        save: resources.clone(),
+        resources,
     }
 }
 

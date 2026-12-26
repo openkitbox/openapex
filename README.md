@@ -32,9 +32,9 @@ the Bun implementation's files.
   retried mid-turn.
 - **MCP:** process-wide local stdio and remote MCP servers expose resources and
   namespaced tools.
-- **Automations and MCP Events:** scheduled, cron and MCP-event triggers can run
-  prompt, Code Mode or shell actions. MCP Events supports push, poll and signed
-  webhook delivery.
+- **Automations:** run a prompt, Code Mode script or shell command once, at an
+  interval or on a cron schedule.
+- **MCP Events:** receive events via push, poll or signed webhooks.
 - **Magic context:** durable project memories, searchable notes, transcript
   compartments, context folding and background consolidation through the
   `ctx_*` tools.
@@ -372,9 +372,9 @@ not an ox capability.
 
 ## Automations and MCP Events
 
-Both features are **disabled by default**. Enable automations with the top-level
-`automations` key. Use `timezone` for a default IANA zone for wall-clock
-triggers:
+Automations are **enabled by default**. Set the top-level `automations = false`
+when unattended execution is not wanted. Use `timezone` for a default IANA zone
+for wall-clock triggers:
 
 ```toml
 automations = true
@@ -383,9 +383,9 @@ timezone = "UTC" # optional; UTC is used when no zone is configured
 
 An automation combines one trigger with one action:
 
-- **Triggers:** `at` for a one-shot time, `every` for an interval, `cron` for a
-  cron expression, or `event` for an event from a connected MCP server. Cron
-  triggers require a timezone.
+- **Triggers:** `at` for a one-shot time, `every` for an interval, or `cron` for
+  a five-field cron expression with an IANA timezone (`tz`). Neither the tools
+  nor the HTTP API can create MCP event triggers.
 - **Actions:** `prompt` for a model turn, `code` for a resource-limited Code Mode
   JavaScript program, or `shell` for a command.
 
@@ -394,10 +394,12 @@ Manage automations through the OpenCode `/automation` command, the HTTP API at
 update, `DELETE`, `POST .../{id}/pause`, `POST .../{id}/resume` and
 `POST .../{id}/run`), or the `automation_create`, `automation_update`,
 `automation_list`, `automation_pause`, `automation_resume` and
-`automation_delete` tools. The HTTP create path accepts scheduled prompt actions; event triggers and unattended
-shell/code actions must be created through a tool call in a local session so ox
-can obtain an interactive permission grant. Unsupported or unauthorized setup
-fails closed.
+`automation_delete` tools. The HTTP create path accepts scheduled prompt actions;
+MCP event triggers are not accepted by either creation path, and unattended
+code/shell actions must be created through a local tool call so ox can obtain an
+interactive permission grant. Every unattended automation, including an HTTP
+prompt automation, requires a persisted `Always` permission receipt before it
+is stored. Unsupported or unauthorized setup fails closed.
 
 Create requests accept optional `directory`, `timeout` and `state` fields;
 updates accept optional `name`, `trigger`, `action`, `expires`, `timeout` and
@@ -409,9 +411,8 @@ set an absolute `directory` for the automation; relative paths are rejected and
 tool calls use the calling session's directory.
 
 `POST /api/experimental/automation/{id}/run` (the TUI "run now" action) triggers
-a manual run. Only active automations can run; event automations are refused
-because they run only when their event arrives, and each automation allows at
-most one concurrent execution. A manual run keeps the existing schedule unless
+a manual run. Only active timer automations can run, and each automation allows
+at most one concurrent execution. A manual run keeps the existing schedule unless
 the automation reaches a terminal state, and an update made during a run applies
 to later runs without being overwritten when the current run finishes.
 
@@ -419,10 +420,11 @@ Failed scheduled runs record the failure and retry with exponential backoff up t
 a fixed attempt limit, after which the automation ends as done/failed. A failed
 `at` automation that actually started also ends as done/failed without retry.
 Missed or expired slots are recorded as diagnostics and do not count as failures.
-Automations remain disabled unless explicitly enabled as shown above.
+Automations can be disabled explicitly with `automations = false`; otherwise the
+scheduler and automation tools are live.
 
-MCP Events bridges event types exposed by connected MCP servers into ox's event
-bus, where they can drive automation event triggers. Enable it separately:
+MCP Events are a separate integration and do not create automations in this
+phase; the automation tools and HTTP API support timer triggers only.
 
 ```toml
 [mcp.events]

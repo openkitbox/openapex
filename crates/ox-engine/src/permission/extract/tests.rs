@@ -2,10 +2,81 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{Extraction, extract};
+use super::{Extraction, automation_create_call, extract};
 
 fn extract_subagent(input: &Value) -> Option<Extraction> {
-    extract("subagent", input, Path::new("/workspace"), false)
+    extract("subagent", input, Path::new("/workspace"), false, None)
+}
+
+#[test]
+fn automation_create_extracts_exact_action_resource() {
+    let input = json!({
+        "action": {"type": "prompt", "to": {"session": "target"}}
+    });
+    assert_eq!(
+        automation_create_call(&input, Some("owner")),
+        Extraction {
+            action: "automation_create",
+            resources: vec!["automation/create/prompt/target".to_owned()],
+            save: vec!["automation/create/prompt/target".to_owned()],
+        }
+    );
+}
+
+#[test]
+fn code_automation_resource_includes_each_scanned_tool() {
+    let input = json!({
+        "action": {
+            "type": "code",
+            "code": "tools.read({path: \"README.md\"}); tools.grep({pattern: \"grant\"});"
+        }
+    });
+    let extraction = automation_create_call(&input, Some("owner"));
+    assert_eq!(
+        extraction.resources,
+        vec![
+            "automation/create/code/owner".to_owned(),
+            "automation/create/code/owner/tool/grep".to_owned(),
+            "automation/create/code/owner/tool/read".to_owned(),
+        ]
+    );
+    assert_eq!(extraction.save, extraction.resources);
+}
+
+#[test]
+fn automation_actions_fail_closed_for_unknown_kinds() {
+    for tool in ["automation_create", "automation_update"] {
+        let extracted = extract(
+            tool,
+            &json!({"action": {"type": "unknown"}}),
+            Path::new("/workspace"),
+            false,
+            Some("owner"),
+        );
+        assert_eq!(
+            extracted,
+            Some(Extraction {
+                action: "unknown",
+                resources: vec!["*".to_owned()],
+                save: Vec::new(),
+            }),
+            "{tool} must reject unknown action kinds",
+        );
+    }
+}
+
+#[test]
+fn automation_update_fails_closed_when_action_is_missing() {
+    assert_eq!(
+        extract(
+            "automation_update",
+            &json!({"id": "aut_1"}),
+            Path::new("/workspace"),
+            false,
+            Some("owner"),
+        ),
+        None
+    );
 }
 
 #[test]
@@ -107,7 +178,7 @@ fn subagent_fails_closed_on_invalid_agent_or_legacy_read_only() {
 fn mcp_tool_named_subagent_uses_mcp_extraction() {
     let input = json!({"read_only": true});
     assert_eq!(
-        extract("subagent", &input, Path::new("/workspace"), true),
+        extract("subagent", &input, Path::new("/workspace"), true, None),
         Some(Extraction {
             action: "mcp",
             resources: vec!["subagent".to_owned()],

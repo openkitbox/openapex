@@ -200,6 +200,27 @@ impl SavedStore {
         let row = ox_db::optional(&mut stmt, (project_id, id)).await?;
         row.as_ref().map(info_of).transpose()
     }
+
+    /// Return whether one exact persistent approval exists. Automation grants
+    /// use this narrow query rather than treating a broad permission rule as
+    /// approval for a different unattended action or target.
+    pub(crate) async fn has_exact_allow(
+        &self,
+        project_id: &str,
+        action: &str,
+        resource: &str,
+    ) -> Result<bool> {
+        let conn = self.db.acquire().await?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT 1 FROM permission_saved
+                 WHERE project_id = ?1 AND action = ?2 AND resource = ?3 LIMIT 1",
+            )
+            .await?;
+        Ok(ox_db::optional(&mut stmt, (project_id, action, resource))
+            .await?
+            .is_some())
+    }
 }
 
 fn info_of(row: &Row) -> Result<SavedInfo> {

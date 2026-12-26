@@ -289,14 +289,12 @@ async fn build_state_with_mode(
     // One read-only config behind an `Arc`: every actor and spawned task clones
     // the handle, never the struct.
     let config = std::sync::Arc::new(config);
-    let automation_grants = Arc::new(automation_host::GrantBook::default());
     let automation_running = Arc::new(automation_host::RunningBook::default());
-    let (automation_host, automation_live) = automation_host::AutomationHost::new(
-        db.clone(),
-        Arc::clone(&automation_grants),
-        Arc::clone(&automation_running),
-    );
-    tools.register_automations(automation_host);
+    let (automation_host, automation_live, automation_permissions) =
+        automation_host::AutomationHost::new(db.clone(), Arc::clone(&automation_running));
+    let automation_service: Arc<dyn ox_tools::automation::AutomationService> =
+        automation_host.clone();
+    tools.register_automations(automation_service);
     // Register MCP tools AFTER all builtin/non-MCP tools (including
     // `automation_*`) so `Await`, `Deferred`, and hot-reload all arbitrate MCP
     // tool names in the exact same non-destructive order.
@@ -325,6 +323,7 @@ async fn build_state_with_mode(
     // composite so nested calls stream progress to this same bus and overlay.
     execute_wiring::install(&tools, runner.nested_tool_host(), bus_handle.clone());
     let permissions = runner.permission_service();
+    let _ = automation_permissions.set(Arc::clone(&permissions));
     let live = runner.live();
     let _ = automation_live.set(Arc::clone(&live));
     let dreamer = mctx::dreamer::Dreamer::new(db_handle.clone(), Arc::clone(&live));
@@ -341,8 +340,8 @@ async fn build_state_with_mode(
         runtime,
         service_password: None,
         advertised_urls,
-        automation_grants,
         automation_running,
+        automation_host,
     };
     if mcp_startup == McpStartup::Await
         && !state.is_closing()

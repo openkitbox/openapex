@@ -133,6 +133,30 @@ fn due_decision_orders_skip_retry_missed_and_late_fire() {
 }
 
 #[test]
+fn settle_marks_only_late_success_as_late() {
+    let now = 1_000_000;
+    let late_success = settle(&SettleInput {
+        now_ms: now,
+        outcome: RunOutcome::Succeeded,
+        failures: 0,
+        next_due_at: Some(now + 10_000),
+        one_shot: false,
+        late: true,
+    });
+    assert_eq!(late_success.outcome, Outcome::Late);
+
+    let late_failure = settle(&SettleInput {
+        now_ms: now,
+        outcome: RunOutcome::Failed,
+        failures: 0,
+        next_due_at: Some(now + 10_000),
+        one_shot: false,
+        late: true,
+    });
+    assert_eq!(late_failure.outcome, Outcome::Failed);
+}
+
+#[test]
 fn settle_never_expires_and_uses_explicit_one_shot_failures() {
     let now = 1_000_000;
     let repeating = |outcome, failures| SettleInput {
@@ -141,6 +165,7 @@ fn settle_never_expires_and_uses_explicit_one_shot_failures() {
         failures,
         next_due_at: Some(now + 10_000),
         one_shot: false,
+        late: false,
     };
 
     let success = settle(&repeating(RunOutcome::Succeeded, 0));

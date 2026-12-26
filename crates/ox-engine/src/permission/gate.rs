@@ -149,6 +149,8 @@ pub(crate) struct AuthorizeParams<'a> {
     /// Whether `tool` was registered by the MCP hub; MCP calls use the
     /// tool-name resource instead of parsing built-in arguments.
     pub is_mcp: bool,
+    /// Session owner used to bind automation permission resources.
+    pub owner_session: Option<&'a str>,
     pub cancellation: &'a CancellationToken,
 }
 
@@ -194,7 +196,7 @@ pub struct PermissionService {
 
 impl PermissionService {
     #[must_use]
-    pub(crate) fn new(db: Db, bus: EventBus, shutdown: CancellationToken) -> Self {
+    pub fn new(db: Db, bus: EventBus, shutdown: CancellationToken) -> Self {
         Self::with_timeout(db, bus, shutdown, ASK_TIMEOUT)
     }
 
@@ -238,6 +240,17 @@ impl PermissionService {
     #[must_use]
     pub fn saved(&self) -> &SavedStore {
         &self.saved
+    }
+
+    pub async fn has_saved_allow(
+        &self,
+        project_id: &str,
+        action: &str,
+        resource: &str,
+    ) -> Result<bool> {
+        self.saved
+            .has_exact_allow(project_id, action, resource)
+            .await
     }
 
     /// Settle one request. A successful reply is consumed exactly once: the
@@ -360,9 +373,10 @@ impl PermissionService {
             source,
             unattended,
             is_mcp,
+            owner_session,
             cancellation,
         } = params;
-        let Some(extraction) = extract(tool, input, directory, is_mcp) else {
+        let Some(extraction) = extract(tool, input, directory, is_mcp, owner_session) else {
             return Decision::Allow;
         };
         let raw_input = input.to_string();

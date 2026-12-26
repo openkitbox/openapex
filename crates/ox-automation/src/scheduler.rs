@@ -19,7 +19,7 @@ use crate::decision::{
 };
 use crate::lease::Lease;
 use crate::running::RunningBook;
-use crate::store::{AutomationStore, Completion, FinishResult};
+use crate::store::{AutomationStore, Completion, FinishResult, is_invalid_row};
 use crate::types::{Info, Outcome, Status, Trigger};
 
 /// An action handed to the caller with the ticket that authorises its result.
@@ -27,6 +27,8 @@ use crate::types::{Info, Outcome, Status, Trigger};
 pub struct ClaimedRun {
     pub info: Info,
     pub late: bool,
+    /// Scheduler lease fence for this run; manual claims carry `None`.
+    pub fence: Option<String>,
 }
 
 /// What an executor reports back. `terminal` marks a run that ended the
@@ -89,6 +91,8 @@ pub struct TickReport {
     pub already_running: usize,
     /// Row vanished between listing and reading.
     pub missing: usize,
+    /// Number of due rows rejected as malformed persisted data.
+    pub invalid: usize,
     /// Settlement rejected by the ticket/state guard.
     pub stale_finish: usize,
     /// Pre-dispatch cancellations recorded as skipped diagnostics.
@@ -197,13 +201,27 @@ impl<'a> Scheduler<'a> {
         self
     }
 
-    /// Process every currently due row once. The clock is read at entry for
-    /// the due decisions, again for each heartbeat and again for each
-    /// completion: no settlement derives its instant from the tick start.
+    /// Process every currently due row once. The legacy info-only callback is
+    /// retained for callers that do not need the late marker.
     pub async fn tick<C, F, Fut>(&self, clock: &C, handler: F) -> Result<TickReport>
     where
         C: Clock,
         F: Fn(&Info) -> Fut,
+        Fut: Future<Output = Result<RunResult>> + 'static,
+    {
+        self.tick_claimed(clock, |run: Arc<ClaimedRun>| handler(&run.info))
+            .await
+    }
+
+    /// Process every currently due row once using the claimed run context.
+    /// The handler receives a cheap shared handle; settlement retains its own
+    /// handle until the completion guard has finished. The clock is read at
+    /// entry for the due decisions, again for each heartbeat and again for
+    /// each completion: no settlement derives its instant from the tick start.
+    pub async fn tick_claimed<C, F, Fut>(&self, clock: &C, handler: F) -> Result<TickReport>
+    where
+        C: Clock,
+        F: Fn(Arc<ClaimedRun>) -> Fut,
         Fut: Future<Output = Result<RunResult>> + 'static,
     {
         let now_ms = clock.now_ms();
@@ -236,7 +254,15 @@ impl<'a> Scheduler<'a> {
 
         let mut claims = Vec::new();
         for (id, retry_at) in candidates {
-            let Some(info) = self.store.get(&id).await? else {
+            let Some(info) = (match self.store.get(&id).await {
+                Ok(info) => info,
+                Err(error) if is_invalid_row(&error) => {
+                    report.invalid += 1;
+                    tracing::warn!(automation_id = %id, error = %error, "skipping invalid automation row");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }) else {
                 report.missing += 1;
                 continue;
             };
@@ -283,11 +309,16 @@ impl<'a> Scheduler<'a> {
                         state: None,
                         now_ms,
                         count_failure: false,
+                        fence: Some(self.lease.token()),
                         trigger: &info.trigger,
                         state_snapshot: info.state.as_ref(),
                         expires_snapshot: info.expires_at,
                     };
-                    match self.store.finish(&completion).await? {
+                    match self
+                        .store
+                        .finish_fenced(&completion, self.lease.name())
+                        .await?
+                    {
                         FinishResult::Applied => report.expired += 1,
                         FinishResult::MissingTicket => report.stale_finish += 1,
                     }
@@ -311,24 +342,39 @@ impl<'a> Scheduler<'a> {
                         state: None,
                         now_ms,
                         count_failure: false,
+                        fence: Some(self.lease.token()),
                         trigger: &info.trigger,
                         state_snapshot: info.state.as_ref(),
                         expires_snapshot: info.expires_at,
                     };
-                    match self.store.finish(&completion).await? {
+                    match self
+                        .store
+                        .finish_fenced(&completion, self.lease.name())
+                        .await?
+                    {
                         FinishResult::Applied => report.missed += 1,
                         FinishResult::MissingTicket => report.stale_finish += 1,
                     }
                     drop(running_guard);
                 }
                 Decision::Fire { late } => {
-                    if let Some(claimed) = self.store.claim_due(&id, now_ms, info.run_count).await?
+                    if let Some(claimed) = self
+                        .store
+                        .claim_due(
+                            &id,
+                            now_ms,
+                            info.run_count,
+                            self.lease.name(),
+                            self.lease.token(),
+                        )
+                        .await?
                     {
                         claims.push((
-                            ClaimedRun {
+                            Arc::new(ClaimedRun {
                                 info: claimed,
                                 late,
-                            },
+                                fence: Some(self.lease.token().to_owned()),
+                            }),
                             running_guard,
                         ));
                     } else {
@@ -346,7 +392,7 @@ impl<'a> Scheduler<'a> {
         let mut aborts = Vec::with_capacity(claims.len());
         let mut futures = Vec::with_capacity(claims.len());
         for (run, running_guard) in claims {
-            let future = handler(&run.info);
+            let future = handler(Arc::clone(&run));
             let (future, abort) = futures_util::future::abortable(future);
             aborts.push(abort);
             futures.push(async move { (run, running_guard, future.await) });
@@ -448,6 +494,7 @@ impl<'a> Scheduler<'a> {
                 trigger: &run.info.trigger,
                 state_snapshot: run.info.state.as_ref(),
                 expires_snapshot: run.info.expires_at,
+                fence: run.fence.as_deref(),
             }
         } else {
             let next_due_at = if result.success {
@@ -470,6 +517,7 @@ impl<'a> Scheduler<'a> {
                 failures,
                 next_due_at,
                 one_shot: one_shot || finished_schedule,
+                late: run.late,
             });
             Completion {
                 id: &run.info.id,
@@ -485,9 +533,17 @@ impl<'a> Scheduler<'a> {
                 trigger: &run.info.trigger,
                 state_snapshot: run.info.state.as_ref(),
                 expires_snapshot: run.info.expires_at,
+                fence: run.fence.as_deref(),
             }
         };
-        Ok(self.store.finish(&completion).await? == FinishResult::Applied)
+        let settled = if run.fence.is_some() {
+            self.store
+                .finish_fenced(&completion, self.lease.name())
+                .await?
+        } else {
+            self.store.finish(&completion).await?
+        };
+        Ok(settled == FinishResult::Applied)
     }
 
     /// Production loop: renew the lease while idle, tick, then wait for the
@@ -502,6 +558,22 @@ impl<'a> Scheduler<'a> {
     where
         C: Clock,
         F: Fn(&Info) -> Fut,
+        Fut: Future<Output = Result<RunResult>> + 'static,
+    {
+        self.serve_claimed(clock, |run: Arc<ClaimedRun>| handler(&run.info), shutdown)
+            .await
+    }
+
+    /// Production loop using the claimed run context.
+    pub async fn serve_claimed<C, F, Fut>(
+        self,
+        clock: C,
+        handler: F,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<()>
+    where
+        C: Clock,
+        F: Fn(Arc<ClaimedRun>) -> Fut,
         Fut: Future<Output = Result<RunResult>> + 'static,
     {
         let mut shutdown = std::pin::pin!(shutdown);
@@ -524,7 +596,7 @@ impl<'a> Scheduler<'a> {
                 }
                 _ = tokio::time::sleep(self.config.poll) => {}
             }
-            self.tick(&clock, &handler).await?;
+            self.tick_claimed(&clock, &handler).await?;
         }
     }
 }

@@ -4,7 +4,7 @@
 //! saved-permission storage are owned by later tasks.
 
 pub use engine::evaluate;
-pub use extract::{Extraction, extract, extract_mcp};
+pub use extract::{Extraction, automation_resource, automation_resources, extract, extract_mcp};
 pub use shell::{ShellCommands, analyze};
 
 pub mod engine;

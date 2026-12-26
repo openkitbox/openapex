@@ -53,6 +53,7 @@ impl Gate {
                 source: self.source.clone(),
                 unattended: self.unattended.as_deref(),
                 is_mcp,
+                owner_session: Some(session_id),
                 cancellation,
             })
             .await

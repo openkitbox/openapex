@@ -47,16 +47,26 @@ pub trait ToolInvoker: Send + Sync {
     fn invoke(&self, path: &str, args: &str) -> anyhow::Result<String>;
 
     /// Start one tool call and reply through `done` when it settles. The
-    /// default keeps synchronous implementations working by calling `invoke`
-    /// and completing immediately. An implementation overriding this method
-    /// must call `done` exactly once; if it returns `Err` without calling
-    /// `done`, the runtime supplies an error completion itself.
+    /// default keeps synchronous implementations working by calling `invoke`.
+    /// Implementations that need cancellation-aware async work may override
+    /// `start_with_cancellation`.
     fn start(&self, path: &str, args: &str, done: Completion) -> anyhow::Result<()> {
         match self.invoke(path, args) {
             Ok(result) => done(Ok(result)),
             Err(error) => done(Err(error.to_string())),
         }
         Ok(())
+    }
+
+    /// Start a call with the cancellation signal for the current code run.
+    fn start_with_cancellation(
+        &self,
+        path: &str,
+        args: &str,
+        _cancellation: &crate::CancellationToken,
+        done: Completion,
+    ) -> anyhow::Result<()> {
+        self.start(path, args, done)
     }
 
     /// Observe a call's lifecycle. Hosts that only need `invoke` need not

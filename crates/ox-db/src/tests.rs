@@ -12,6 +12,27 @@ async fn count(db: &Db) -> Result<i64> {
     Ok(stmt.query_row(()).await?.get(0)?)
 }
 
+async fn automation_column(db: &Db, expected: &str) -> Result<bool> {
+    let conn = db.acquire().await?;
+    let mut stmt = conn.prepare("PRAGMA table_info(automation)").await?;
+    let mut rows = stmt.query(()).await?;
+    let mut matches = 0;
+    while let Some(row) = rows.next().await? {
+        if row.get::<String>(1)? == expected {
+            anyhow::ensure!(
+                row.get::<String>(2)?.eq_ignore_ascii_case("text"),
+                "automation column {expected} should be text"
+            );
+            matches += 1;
+        }
+    }
+    anyhow::ensure!(
+        matches <= 1,
+        "automation column {expected} must not be duplicated"
+    );
+    Ok(matches == 1)
+}
+
 // Drive the writer once, without yielding to any spawned cleanup task.
 async fn assert_pending(writer: impl Future) {
     tokio::select! {
@@ -152,11 +173,12 @@ fn dropping_without_a_runtime_discards_the_open_connection() -> Result<()> {
 }
 
 #[tokio::test]
-async fn migration_v29_creates_schema_and_backfills_v28_archives() -> Result<()> {
-    // Fresh DB reaches V29 with mc_memory.archived_at and mc_dream_run.
+async fn migration_v31_creates_schema_and_backfills_v28_archives() -> Result<()> {
+    // Fresh DB reaches V31 with mc_memory.archived_at, mc_dream_run, and automation grants.
     let fresh = Db::open_in_memory().await?;
-    assert_eq!(fresh.user_version().await?, 29);
+    assert_eq!(fresh.user_version().await?, 31);
     assert!(fresh.table_exists("mc_dream_run").await?);
+    assert!(automation_column(&fresh, "unattended_grant").await?);
     {
         let conn = fresh.acquire().await?;
         let mut stmt = conn
@@ -166,7 +188,7 @@ async fn migration_v29_creates_schema_and_backfills_v28_archives() -> Result<()>
     }
     // Re-running migrate is a no-op.
     fresh.migrate().await?;
-    assert_eq!(fresh.user_version().await?, 29);
+    assert_eq!(fresh.user_version().await?, 31);
 
     // Simulate a V28 database with an active row and an archived row carrying embeddings.
     let dir = std::env::temp_dir().join(format!("ox-db-v29-upgrade-{}", std::process::id()));
@@ -206,8 +228,9 @@ async fn migration_v29_creates_schema_and_backfills_v28_archives() -> Result<()>
     }
 
     let upgraded = Db::open(&db_path).await?;
-    assert_eq!(upgraded.user_version().await?, 29);
+    assert_eq!(upgraded.user_version().await?, 31);
     assert!(upgraded.table_exists("mc_dream_run").await?);
+    assert!(automation_column(&upgraded, "unattended_grant").await?);
     let conn = upgraded.acquire().await?;
     let mut stmt = conn
         .prepare("SELECT archived_at, embedding, embedding_model FROM mc_memory WHERE id = ?1")

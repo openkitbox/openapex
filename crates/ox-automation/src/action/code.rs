@@ -119,11 +119,26 @@ impl<P: PromptPort> CodeExecutor<P> {
         let timeout = run.info.timeout.as_deref();
         let mut limits = self.limits;
         limits.timeout = timeout.map(crate::duration::parse_timeout).transpose()?;
+        let cancellation = ox_codemode::CancellationToken::new();
+        let cancellation_for_wait = cancellation.clone();
+        let parent_cancellation = ctx.cancellation.clone();
+        let watcher = tokio::spawn(async move {
+            parent_cancellation.cancelled().await;
+            cancellation_for_wait.cancel();
+        });
         let output = tokio::task::spawn_blocking(move || {
-            ox_codemode::execute_scoped(&code, &allowed, &bindings, invoker, &limits)
+            ox_codemode::execute_scoped_with_cancellation(
+                &code,
+                &allowed,
+                &bindings,
+                invoker,
+                &limits,
+                &cancellation,
+            )
         })
         .await
         .map_err(|err| anyhow::anyhow!("code task failed: {err}"))?;
+        watcher.abort();
         match output {
             Ok(output) => {
                 let logs = bounded_output(&output.logs, ctx.limits.output_bytes).into_owned();
@@ -148,6 +163,14 @@ impl<P: PromptPort> CodeExecutor<P> {
                 })
             }
             Err(err) => {
+                if matches!(&err, ox_codemode::ExecutionError::Cancelled) {
+                    return Ok(ProgramResult {
+                        result: RunResult::cancelled(Some(
+                            "automation action cancelled".to_owned(),
+                        )),
+                        send: None,
+                    });
+                }
                 let message = match (&err, timeout) {
                     (ox_codemode::ExecutionError::Timeout(_), Some(timeout)) => {
                         format!("Timed out after {timeout}")
@@ -182,8 +205,9 @@ impl<P: PromptPort> ActionExecutor for CodeExecutor<P> {
             let Action::Code { code, args } = &run.info.action else {
                 return Ok(RunResult::failed(Some("not a code action".to_owned())));
             };
-            let ProgramResult { mut result, send } =
-                self.run_program(run, code, args.as_ref(), ctx).await?;
+            let ProgramResult { mut result, send } = self
+                .run_program(run, code, args.as_ref(), ctx.clone())
+                .await?;
             let Some(send) = send else { return Ok(result) };
             let ticket = RunTicket::new(run);
             let requested = send.to.as_ref().map(|to| Target::Subagent {
@@ -210,6 +234,11 @@ impl<P: PromptPort> ActionExecutor for CodeExecutor<P> {
                     }
                 }
             }
+            if ctx.cancellation.is_cancelled() {
+                return Ok(RunResult::cancelled(Some(
+                    "automation action cancelled".to_owned(),
+                )));
+            }
             let handed = self
                 .prompt
                 .deliver(
@@ -217,7 +246,7 @@ impl<P: PromptPort> ActionExecutor for CodeExecutor<P> {
                     &send.prompt,
                     &target,
                     super::prompt::MessageKind::Send,
-                    ctx,
+                    ctx.clone(),
                 )
                 .await?;
             if !handed.success {

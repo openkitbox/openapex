@@ -10,8 +10,8 @@ use std::{
 };
 
 use ox_codemode::{
-    CallEvent, CallStatus, ExecutionError, Limits, ToolCallRecord, ToolInvoker, execute,
-    execute_scoped,
+    CallEvent, CallStatus, CancellationToken, ExecutionError, Limits, ToolCallRecord, ToolInvoker,
+    execute, execute_scoped, execute_scoped_with_cancellation,
 };
 use serde_json::{Value, json};
 
@@ -620,6 +620,36 @@ fn execute_with_timeout_stops_a_long_running_script() {
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "the interrupt handler stops the loop promptly"
+    );
+}
+
+#[test]
+fn execute_with_cancellation_stops_a_long_running_script() {
+    let cancellation = CancellationToken::new();
+    let canceller = cancellation.clone();
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        canceller.cancel();
+    });
+    let limits = Limits {
+        timeout: None,
+        ..Limits::default()
+    };
+    let started = Instant::now();
+    let error = execute_scoped_with_cancellation(
+        "while (true) {}",
+        &BTreeSet::new(),
+        "{}",
+        Arc::new(NoHookInvoker),
+        &limits,
+        &cancellation,
+    )
+    .expect_err("cancellation interrupts the script");
+    cancel_thread.join().expect("canceller finished");
+    assert!(matches!(error, ExecutionError::Cancelled), "{error:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancellation must interrupt the loop promptly"
     );
 }
 

@@ -8,20 +8,26 @@ use ox_llm::model_catalog::ModelCatalog;
 use ox_tools::automation::AutomationService;
 
 use super::*;
-use crate::automation_host::{AutomationHost, GrantBook, RunningBook};
+use crate::automation_host::{AutomationHost, RunningBook};
 
 async fn host() -> Result<(Db, Arc<AutomationHost>)> {
-    host_with_grants(Arc::new(GrantBook::default())).await
+    host_with_grants(true).await
 }
 
-async fn host_with_grants(grants: Arc<GrantBook>) -> Result<(Db, Arc<AutomationHost>)> {
+async fn host_without_grants() -> Result<(Db, Arc<AutomationHost>)> {
+    host_with_grants(false).await
+}
+
+async fn host_with_grants(seed_grants: bool) -> Result<(Db, Arc<AutomationHost>)> {
     let db = Db::open_in_memory().await?;
     db.acquire().await?.execute(
-        "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
-         VALUES ('owner','project','test','/','1',1,1)",
-        (),
-    ).await?;
-    let (host, live) = AutomationHost::new(db.clone(), grants, Arc::new(RunningBook::default()));
+            "INSERT OR IGNORE INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+             VALUES ('owner','project','test','/','1',1,1)",
+            (),
+        )
+        .await?;
+    let (host, live, permissions) =
+        AutomationHost::new(db.clone(), Arc::new(RunningBook::default()));
     let config = Config {
         automations: true,
         ..Config::default()
@@ -36,6 +42,36 @@ async fn host_with_grants(grants: Arc<GrantBook>) -> Result<(Db, Arc<AutomationH
         embedder: None,
     };
     live.get_or_init(|| Arc::new(Live::new(services)));
+    let permission_service = Arc::new(ox_engine::permission::PermissionService::new(
+        db.clone(),
+        ox_core::event_bus::EventBus::new(db.clone()),
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    let _ = permissions.set(Arc::clone(&permission_service));
+    if seed_grants {
+        for operation in ["create", "update"] {
+            for kind in ["prompt", "code", "shell"] {
+                let resource = ox_engine::permission::extract::automation_resource(
+                    operation,
+                    kind,
+                    Some("owner"),
+                );
+                permission_service
+                    .saved()
+                    .save("project", &format!("automation_{operation}"), &[resource])
+                    .await?;
+            }
+        }
+        for operation in ["create", "update"] {
+            for tool in ["read", "grep"] {
+                let resource = format!("automation/{operation}/code/owner/tool/{tool}");
+                permission_service
+                    .saved()
+                    .save("project", &format!("automation_{operation}"), &[resource])
+                    .await?;
+            }
+        }
+    }
     Ok((db, host))
 }
 
@@ -171,28 +207,148 @@ async fn delete_is_project_scoped_and_waits_for_the_writer() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_requested_action_is_not_an_approval() -> Result<()> {
-    use ox_automation::action::{Authorizer, Grant, RunTicket};
+async fn unattended_high_risk_creation_requires_a_persisted_permission_receipt() -> Result<()> {
+    let (_db, host) = host_without_grants().await?;
+    let error = host
+        .create(
+            "owner",
+            &json!({
+                "name": "shell",
+                "trigger": {"type":"at", "at":"2100-01-01T00:00:00Z"},
+                "action": {"type":"shell", "command":"true"}
+            }),
+        )
+        .await
+        .expect_err("shell automation must not receive an implicit grant");
+    assert!(error.to_string().to_lowercase().contains("permission"));
+    Ok(())
+}
 
-    let book = Arc::new(GrantBook::default());
-    let (_db, host) = host_with_grants(Arc::clone(&book)).await?;
-    for (action, grant) in [
-        (json!({"type":"shell", "command":"true"}), Grant::Shell),
-        (json!({"type":"code", "code":"return null"}), Grant::Execute),
-        (
-            json!({"type":"prompt", "prompt":"report"}),
-            Grant::Session("owner"),
-        ),
-    ] {
-        let mut input = request();
-        input["action"] = action;
-        let created = host.create("owner", &input).await?;
-        let ticket = RunTicket {
-            id: created["id"].as_str().context("missing id")?,
-            run_count: 1,
-        };
-        assert!(!book.allows(&ticket, grant), "implicit grant: {grant:?}");
-    }
+#[tokio::test]
+async fn code_creation_requires_a_receipt_for_each_scanned_tool() -> Result<()> {
+    let (db, host) = host().await?;
+    db.acquire()
+        .await?
+        .execute(
+            "DELETE FROM permission_saved WHERE resource = 'automation/create/code/owner/tool/read'",
+            (),
+        )
+        .await?;
+    let error = host
+        .create(
+            "owner",
+            &json!({
+                "name": "code",
+                "trigger": {"type":"at", "at":"2100-01-01T00:00:00Z"},
+                "action": {"type":"code","code":"tools.read({path: \"README.md\"});"}
+            }),
+        )
+        .await
+        .expect_err("code automation must require each scanned tool receipt");
+    assert!(error.to_string().contains("tool/read"));
+    Ok(())
+}
+#[tokio::test]
+async fn update_requires_a_new_persisted_receipt_when_the_action_changes() -> Result<()> {
+    let (db, host) = host().await?;
+    let created = host
+        .create(
+            "owner",
+            &json!({
+                "name": "prompt",
+                "trigger": {"type":"at", "at":"2100-01-01T00:00:00Z"},
+                "action": {"type":"prompt", "prompt":"report"}
+            }),
+        )
+        .await?;
+    let id = created["id"].as_str().context("missing id")?.to_owned();
+    db.acquire()
+        .await?
+        .execute(
+            "DELETE FROM permission_saved WHERE project_id = 'project'",
+            (),
+        )
+        .await?;
+    let error = host
+        .update(
+            "owner",
+            &json!({
+                "id": id,
+                "action": {"type":"shell", "command":"true"}
+            }),
+        )
+        .await
+        .expect_err("changed action must require a new persisted receipt");
+    assert!(error.to_string().to_lowercase().contains("permission"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn trigger_only_update_retains_grant_without_a_new_receipt() -> Result<()> {
+    let (db, host) = host().await?;
+    let created = host
+        .create(
+            "owner",
+            &json!({
+                "name": "shell",
+                "trigger": {"type":"every", "every":"30m"},
+                "action": {"type":"shell", "command":"true"}
+            }),
+        )
+        .await?;
+    let id = created["id"].as_str().context("missing id")?.to_owned();
+    let before = AutomationStore::new(&db)
+        .get(&id)
+        .await?
+        .context("missing row before update")?;
+    let grant = before.grant.clone().context("missing creation grant")?;
+
+    db.acquire()
+        .await?
+        .execute(
+            "DELETE FROM permission_saved WHERE project_id = 'project'",
+            (),
+        )
+        .await?;
+
+    let updated = host
+        .update(
+            "owner",
+            &json!({
+                "id": id,
+                "trigger": {"type":"every", "every":"45m"}
+            }),
+        )
+        .await?;
+    assert_eq!(updated["trigger"]["every"], "45m");
+
+    let after = AutomationStore::new(&db)
+        .get(&id)
+        .await?
+        .context("missing row after update")?;
+    assert_eq!(after.grant, Some(grant));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_requested_action_is_persisted_with_its_grant() -> Result<()> {
+    let (db, host) = host().await?;
+    let created = host
+        .create(
+            "owner",
+            &json!({
+                "name": "shell",
+                "trigger": {"type":"at", "at":"2100-01-01T00:00:00Z"},
+                "action": {"type":"shell", "command":"true"}
+            }),
+        )
+        .await?;
+    let id = created["id"].as_str().context("missing id")?;
+    let stored = AutomationStore::new(&db)
+        .get(id)
+        .await?
+        .context("missing row")?;
+    assert_eq!(stored.grant.as_ref().map(|grant| grant.shell), Some(true));
     Ok(())
 }
 
@@ -241,11 +397,12 @@ async fn host_with_config(
 ) -> Result<(Db, Arc<AutomationHost>)> {
     let db = Db::open_in_memory().await?;
     db.acquire().await?.execute(
-        "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
-         VALUES ('owner','project','test','/','1',1,1)",
-        (),
-    ).await?;
-    let (host, live) = AutomationHost::new(db.clone(), Arc::new(GrantBook::default()), running);
+            "INSERT OR IGNORE INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+             VALUES ('owner','project','test','/','1',1,1)",
+            (),
+        )
+        .await?;
+    let (host, live, permissions) = AutomationHost::new(db.clone(), running);
     let config = Config {
         automations,
         ..Config::default()
@@ -260,6 +417,20 @@ async fn host_with_config(
         embedder: None,
     };
     live.get_or_init(|| Arc::new(Live::new(services)));
+    let permission_service = Arc::new(ox_engine::permission::PermissionService::new(
+        db.clone(),
+        ox_core::event_bus::EventBus::new(db.clone()),
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    let _ = permissions.set(Arc::clone(&permission_service));
+    for kind in ["prompt", "code", "shell"] {
+        let resource =
+            ox_engine::permission::extract::automation_resource("create", kind, Some("owner"));
+        permission_service
+            .saved()
+            .save("project", "automation_create", &[resource])
+            .await?;
+    }
     Ok((db, host))
 }
 
@@ -440,7 +611,51 @@ async fn update_follows_done_paused_and_revival_rules() -> Result<()> {
         .await?;
     assert_eq!(still_done["status"], "done");
 
-    let watch = host
+    let watch = automation_plan::create_info(
+        CreateFields {
+            name: "watch".to_owned(),
+            trigger: Trigger::Event {
+                server: "srv".to_owned(),
+                event: "evt".to_owned(),
+                args: None,
+            },
+            action: Action::Prompt {
+                prompt: "report".to_owned(),
+                to: Some(ox_automation::types::Target::Session {
+                    session: "owner".to_owned(),
+                }),
+            },
+            expires: None,
+            timeout: None,
+            state: None,
+        },
+        CreateScope {
+            project_id: "project",
+            session_id: Some("owner"),
+            directory: "/",
+            zone: "UTC",
+            now_ms: id::now_millis(),
+        },
+        automation_plan::parse_tool_expiry,
+        automation_plan::tool_interval,
+    )?;
+    let watch_id = watch.id.clone();
+    store.insert(&watch).await?;
+    let retained_watch = host
+        .update(
+            "owner",
+            &json!({"id": watch_id, "expires": "2100-01-01T00:00:00Z"}),
+        )
+        .await?;
+    assert_eq!(retained_watch["trigger"]["type"], "event");
+    assert!(retained_watch.get("nextDueAt").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_rejects_new_event_triggers_and_timer_to_event_updates() -> Result<()> {
+    let (_db, host) = host().await?;
+    let create_error = host
         .create(
             "owner",
             &json!({
@@ -449,17 +664,29 @@ async fn update_follows_done_paused_and_revival_rules() -> Result<()> {
                 "action": {"type":"prompt","prompt":"report"}
             }),
         )
-        .await?;
-    let watch_id = watch["id"].as_str().context("missing watch id")?.to_owned();
-    assert!(store.set_status(&watch_id, Status::Done, 3, 0).await?);
-    let revived_watch = host
+        .await
+        .expect_err("new event triggers must be tool-rejected");
+    assert_eq!(
+        create_error.to_string(),
+        "Create an event automation from a tool call in a local session"
+    );
+
+    let timer = host.create("owner", &request()).await?;
+    let timer_id = timer["id"].as_str().context("missing timer id")?;
+    let update_error = host
         .update(
             "owner",
-            &json!({"id": watch_id, "expires": "2100-01-01T00:00:00Z"}),
+            &json!({
+                "id": timer_id,
+                "trigger": {"type":"event","server":"srv","event":"evt"}
+            }),
         )
-        .await?;
-    assert_eq!(revived_watch["status"], "active");
-    assert!(revived_watch.get("nextDueAt").is_none());
+        .await
+        .expect_err("timer to event updates must be tool-rejected");
+    assert_eq!(
+        update_error.to_string(),
+        "Create or update an event automation from a tool call in a local session"
+    );
     Ok(())
 }
 
@@ -709,6 +936,7 @@ async fn update_during_run_preserves_new_schedule_and_state() -> Result<()> {
         trigger: &claimed_run.trigger,
         state_snapshot: claimed_run.state.as_ref(),
         expires_snapshot: claimed_run.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&completion).await?, FinishResult::Applied);
     let fresh = store.get(&id).await?.context("missing fresh row")?;

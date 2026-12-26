@@ -181,7 +181,7 @@ async fn finish_rejects_completed_and_stale_tickets_without_writing() -> Result<
     let db = Db::open_in_memory().await?;
     let store = AutomationStore::new(&db);
     store.insert(&info("a")?).await?;
-    assert!(store.claim("a", 100, 0).await?);
+    assert!(store.claim_manual("a", 100, 0).await?.is_some());
     let claimed = store.get("a").await?.expect("claimed row");
     let first = Completion {
         id: &claimed.id,
@@ -197,6 +197,7 @@ async fn finish_rejects_completed_and_stale_tickets_without_writing() -> Result<
         trigger: &claimed.trigger,
         state_snapshot: claimed.state.as_ref(),
         expires_snapshot: claimed.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&first).await?, FinishResult::Applied);
     let completed = store.get("a").await?.expect("row");
@@ -225,9 +226,9 @@ async fn finish_rejects_completed_and_stale_tickets_without_writing() -> Result<
     assert_eq!(raw_int(&db, "failures", "a").await?, Some(0));
 
     store.insert(&info("b")?).await?;
-    assert!(store.claim("b", 100, 0).await?);
+    assert!(store.claim_manual("b", 100, 0).await?.is_some());
     let old = store.get("b").await?.expect("first claim");
-    assert!(store.claim("b", 110, 1).await?);
+    assert!(store.claim_manual("b", 110, 1).await?.is_some());
     let stale = Completion {
         id: &old.id,
         run_count: old.run_count,
@@ -242,6 +243,7 @@ async fn finish_rejects_completed_and_stale_tickets_without_writing() -> Result<
         trigger: &old.trigger,
         state_snapshot: old.state.as_ref(),
         expires_snapshot: old.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&stale).await?, FinishResult::MissingTicket);
     let advanced = store.get("b").await?.expect("row");
@@ -252,7 +254,7 @@ async fn finish_rejects_completed_and_stale_tickets_without_writing() -> Result<
     assert_eq!(raw_text(&db, "last_output", "b").await?, None);
 
     store.insert(&info("c")?).await?;
-    assert!(store.claim("c", 100, 0).await?);
+    assert!(store.claim_manual("c", 100, 0).await?.is_some());
     let paused_run = store.get("c").await?.expect("claim");
     assert!(
         store
@@ -273,6 +275,7 @@ async fn finish_rejects_completed_and_stale_tickets_without_writing() -> Result<
         trigger: &paused_run.trigger,
         state_snapshot: paused_run.state.as_ref(),
         expires_snapshot: paused_run.expires_at,
+        fence: None,
     };
     assert_eq!(
         store.finish(&paused_finish).await?,
@@ -288,7 +291,7 @@ async fn finish_counts_failures_only_when_requested_and_keeps_output_on_none() -
     let db = Db::open_in_memory().await?;
     let store = AutomationStore::new(&db);
     store.insert(&info("diag")?).await?;
-    assert!(store.claim("diag", 100, 0).await?);
+    assert!(store.claim_manual("diag", 100, 0).await?.is_some());
     let claimed = store.get("diag").await?.expect("claim");
     let diagnostic = Completion {
         id: &claimed.id,
@@ -304,6 +307,7 @@ async fn finish_counts_failures_only_when_requested_and_keeps_output_on_none() -
         trigger: &claimed.trigger,
         state_snapshot: claimed.state.as_ref(),
         expires_snapshot: claimed.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&diagnostic).await?, FinishResult::Applied);
     assert_eq!(raw_int(&db, "failures", "diag").await?, Some(0));
@@ -314,7 +318,7 @@ async fn finish_counts_failures_only_when_requested_and_keeps_output_on_none() -
     );
 
     store.insert(&info("fail")?).await?;
-    assert!(store.claim("fail", 100, 0).await?);
+    assert!(store.claim_manual("fail", 100, 0).await?.is_some());
     let claimed = store.get("fail").await?.expect("claim");
     let failed = Completion {
         id: &claimed.id,
@@ -330,13 +334,14 @@ async fn finish_counts_failures_only_when_requested_and_keeps_output_on_none() -
         trigger: &claimed.trigger,
         state_snapshot: claimed.state.as_ref(),
         expires_snapshot: claimed.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&failed).await?, FinishResult::Applied);
     assert_eq!(raw_int(&db, "failures", "fail").await?, Some(1));
     assert_eq!(raw_int(&db, "retry_at", "fail").await?, Some(999));
 
     store.insert(&info("coalesce")?).await?;
-    assert!(store.claim("coalesce", 100, 0).await?);
+    assert!(store.claim_manual("coalesce", 100, 0).await?.is_some());
     db.acquire_write()
         .await?
         .execute(
@@ -359,6 +364,7 @@ async fn finish_counts_failures_only_when_requested_and_keeps_output_on_none() -
         trigger: &claimed.trigger,
         state_snapshot: claimed.state.as_ref(),
         expires_snapshot: claimed.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&no_output).await?, FinishResult::Applied);
     assert_eq!(
@@ -373,7 +379,7 @@ async fn finish_keeps_new_schedule_and_state_when_the_run_snapshot_is_old() -> R
     let db = Db::open_in_memory().await?;
     let store = AutomationStore::new(&db);
     store.insert(&info("a")?).await?;
-    assert!(store.claim("a", 100, 0).await?);
+    assert!(store.claim_manual("a", 100, 0).await?.is_some());
     let started = store.get("a").await?.expect("claim");
 
     let mut edit = started.clone();
@@ -401,6 +407,7 @@ async fn finish_keeps_new_schedule_and_state_when_the_run_snapshot_is_old() -> R
         trigger: &started.trigger,
         state_snapshot: started.state.as_ref(),
         expires_snapshot: started.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&old_result).await?, FinishResult::Applied);
     let row = store.get("a").await?.expect("row");
@@ -414,7 +421,7 @@ async fn finish_keeps_new_schedule_and_state_when_the_run_snapshot_is_old() -> R
     assert_eq!(raw_int(&db, "failures", "a").await?, Some(1));
 
     store.insert(&info("b")?).await?;
-    assert!(store.claim("b", 100, 0).await?);
+    assert!(store.claim_manual("b", 100, 0).await?.is_some());
     let matching = store.get("b").await?.expect("claim");
     let updated_state = Completion {
         id: &matching.id,
@@ -430,6 +437,7 @@ async fn finish_keeps_new_schedule_and_state_when_the_run_snapshot_is_old() -> R
         trigger: &matching.trigger,
         state_snapshot: matching.state.as_ref(),
         expires_snapshot: matching.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&updated_state).await?, FinishResult::Applied);
     assert_eq!(
@@ -438,7 +446,7 @@ async fn finish_keeps_new_schedule_and_state_when_the_run_snapshot_is_old() -> R
     );
 
     store.insert(&info("c")?).await?;
-    assert!(store.claim("c", 100, 0).await?);
+    assert!(store.claim_manual("c", 100, 0).await?.is_some());
     let keep_state = store.get("c").await?.expect("claim");
     let no_state = Completion {
         id: &keep_state.id,
@@ -454,6 +462,7 @@ async fn finish_keeps_new_schedule_and_state_when_the_run_snapshot_is_old() -> R
         trigger: &keep_state.trigger,
         state_snapshot: keep_state.state.as_ref(),
         expires_snapshot: keep_state.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&no_state).await?, FinishResult::Applied);
     let kept: Option<Value> = store.get("c").await?.expect("row").state;
@@ -466,7 +475,7 @@ async fn stale_save_is_rejected_after_finish_settlement_and_newer_edit() -> Resu
     let db = Db::open_in_memory().await?;
     let store = AutomationStore::new(&db);
     store.insert(&info("a")?).await?;
-    assert!(store.claim("a", 100, 0).await?);
+    assert!(store.claim_manual("a", 100, 0).await?.is_some());
     let snapshot = store.get("a").await?.expect("claimed row");
     let settled = Completion {
         id: &snapshot.id,
@@ -482,6 +491,7 @@ async fn stale_save_is_rejected_after_finish_settlement_and_newer_edit() -> Resu
         trigger: &snapshot.trigger,
         state_snapshot: snapshot.state.as_ref(),
         expires_snapshot: snapshot.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&settled).await?, FinishResult::Applied);
     let finished = store.get("a").await?.expect("finished row");
@@ -523,7 +533,7 @@ async fn stale_save_is_rejected_after_finish_settlement_and_newer_edit() -> Resu
     assert_eq!(store.get("a").await?.expect("row").name, "fresh-name");
 
     store.insert(&info("b")?).await?;
-    assert!(store.claim("b", 100, 0).await?);
+    assert!(store.claim_manual("b", 100, 0).await?.is_some());
     let before_fail = store.get("b").await?.expect("claimed row");
     let failed = Completion {
         id: &before_fail.id,
@@ -539,6 +549,7 @@ async fn stale_save_is_rejected_after_finish_settlement_and_newer_edit() -> Resu
         trigger: &before_fail.trigger,
         state_snapshot: before_fail.state.as_ref(),
         expires_snapshot: before_fail.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&failed).await?, FinishResult::Applied);
     let mut stale_failed_update = before_fail.clone();
@@ -565,7 +576,7 @@ async fn finish_requires_the_run_start_expiry_snapshot() -> Result<()> {
     let mut extended_initial = info("extend")?;
     extended_initial.expires_at = Some(1_000);
     store.insert(&extended_initial).await?;
-    assert!(store.claim("extend", 100, 0).await?);
+    assert!(store.claim_manual("extend", 100, 0).await?.is_some());
     let started = store.get("extend").await?.expect("claim");
     let mut extended = started.clone();
     extended.expires_at = Some(2_000);
@@ -586,6 +597,7 @@ async fn finish_requires_the_run_start_expiry_snapshot() -> Result<()> {
         trigger: &started.trigger,
         state_snapshot: started.state.as_ref(),
         expires_snapshot: started.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&stale).await?, FinishResult::Applied);
     let row = store.get("extend").await?.expect("row");
@@ -601,7 +613,7 @@ async fn finish_requires_the_run_start_expiry_snapshot() -> Result<()> {
     let mut cleared_initial = info("clear")?;
     cleared_initial.expires_at = Some(1_000);
     store.insert(&cleared_initial).await?;
-    assert!(store.claim("clear", 100, 0).await?);
+    assert!(store.claim_manual("clear", 100, 0).await?.is_some());
     let started = store.get("clear").await?.expect("claim");
     let mut cleared = started.clone();
     cleared.expires_at = None;
@@ -622,6 +634,7 @@ async fn finish_requires_the_run_start_expiry_snapshot() -> Result<()> {
         trigger: &started.trigger,
         state_snapshot: started.state.as_ref(),
         expires_snapshot: started.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&stale).await?, FinishResult::Applied);
     let row = store.get("clear").await?.expect("row");
@@ -634,7 +647,7 @@ async fn finish_requires_the_run_start_expiry_snapshot() -> Result<()> {
     assert_eq!(raw_int(&db, "retry_at", "clear").await?, None);
 
     store.insert(&info("same")?).await?;
-    assert!(store.claim("same", 100, 0).await?);
+    assert!(store.claim_manual("same", 100, 0).await?.is_some());
     let started = store.get("same").await?.expect("claim");
     let mut edited = started.clone();
     edited.name = "edited".to_owned();
@@ -655,6 +668,7 @@ async fn finish_requires_the_run_start_expiry_snapshot() -> Result<()> {
         trigger: &started.trigger,
         state_snapshot: started.state.as_ref(),
         expires_snapshot: started.expires_at,
+        fence: None,
     };
     assert_eq!(store.finish(&applied).await?, FinishResult::Applied);
     let row = store.get("same").await?.expect("row");
