@@ -52,10 +52,10 @@ pub fn scriptable_names(tools: &ToolRegistry) -> impl Iterator<Item = &str> {
     tools.names().filter(|name| !is_codemode_denied(name))
 }
 
-/// Unlike upstream freeform input, ox advertises an object with a code field.
+/// The model sends the JavaScript program as raw custom-tool text.
 const DESCRIPTION: &str = concat!(
     "Run JavaScript in Code Mode to compose tool calls and their results.\n",
-    "Pass a JSON object whose `code` string contains plain JavaScript, without code fences or a second JSON wrapper. Example: `{\"code\":\"return 42;\"}`.\n",
+    "Send the plain JavaScript program directly as custom text, without code fences, JSON wrapping, or a second wrapper.\n",
     "Each call is a fresh program; nothing carries over from earlier calls.\n",
     "Top-level `await` and async functions are supported. Tool calls return a Promise: await each call whose completion matters and run independent calls concurrently with `Promise.allSettled`.\n",
     "Always return an explicit result, e.g. `return { state: ... }`; omitting `return` does not make the final expression the result.\n",
@@ -72,7 +72,7 @@ impl Tool for ExecuteTool {
     }
 
     fn definition(&self) -> ToolDef {
-        ToolDef::function(
+        ToolDef::custom(
             "execute",
             DESCRIPTION,
             object_param(

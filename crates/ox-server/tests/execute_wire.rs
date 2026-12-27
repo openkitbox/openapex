@@ -50,8 +50,8 @@ fn tool_chunks(code: &str) -> String {
                 "tool_calls": [{
                     "index": 0,
                     "id": TOOL_CALL_ID,
-                    "type": "function",
-                    "function": { "name": "execute", "arguments": json!({ "code": code }).to_string() }
+                    "type": "custom",
+                    "custom": { "name": "execute", "input": code }
                 }]
             },
             "finish_reason": null
@@ -350,7 +350,13 @@ fn assert_tool_contract(body: &str) {
         let entry = tools.iter().find(|tool| tool["function"]["name"] == name);
         &entry.unwrap_or_else(|| panic!("missing direct tool: {name}"))["function"]
     };
-    for (name, field) in [("execute", "code"), ("read", "path"), ("shell", "command")] {
+    let custom = tools
+        .iter()
+        .find(|tool| tool["custom"]["name"] == "execute")
+        .expect("missing custom execute tool");
+    assert_eq!(custom["type"], "custom");
+    assert_eq!(custom["custom"]["format"], json!({"type": "text"}));
+    for (name, field) in [("read", "path"), ("shell", "command")] {
         let parameters = &function(name)["parameters"];
         assert_eq!(parameters["type"], "object", "{name}");
         assert_eq!(parameters["properties"][field]["type"], "string", "{name}");
@@ -358,19 +364,16 @@ fn assert_tool_contract(body: &str) {
             assert_eq!(parameters["required"], json!([field]), "{name}");
         }
     }
-    let execute = function("execute")["description"]
+    let execute = custom["custom"]["description"]
         .as_str()
         .expect("execute description");
-    for phrase in [
-        "JSON object",
-        "`code`",
-        "plain JavaScript",
-        "schema",
-        "Promise.allSettled",
-    ] {
+    for phrase in ["plain JavaScript", "schema", "Promise.allSettled"] {
         assert!(execute.contains(phrase), "missing {phrase}: {execute}");
     }
-    let read = function("read")["description"]
+    let read = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "read")
+        .expect("missing read tool")["function"]["description"]
         .as_str()
         .expect("read description");
     let prefix = read.lines().next().expect("read description");
@@ -420,6 +423,10 @@ fn scripted_code(requests: &[String]) -> String {
                 continue;
             };
             for call in calls {
+                if call["custom"]["name"] == json!("execute") {
+                    let input = call["custom"]["input"].as_str().expect("custom input");
+                    return input.to_owned();
+                }
                 if call["function"]["name"] == json!("execute") {
                     let arguments = call["function"]["arguments"]
                         .as_str()

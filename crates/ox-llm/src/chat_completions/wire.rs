@@ -253,8 +253,7 @@ impl<'de> Deserialize<'de> for IncludeUsage {
 }
 
 /// OpenAI `tool_choice` string forms; ox defaults to `"auto"`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ToolChoice {
     /// The model decides whether to call tools.
     #[default]
@@ -263,6 +262,62 @@ pub enum ToolChoice {
     None,
     /// The model must call at least one tool.
     Required,
+    /// Force a named function or custom text tool.
+    Named { name: String, custom: bool },
+}
+
+impl Serialize for ToolChoice {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::None => serializer.serialize_str("none"),
+            Self::Required => serializer.serialize_str("required"),
+            Self::Named { name, custom } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("type", if *custom { "custom" } else { "function" })?;
+                if *custom {
+                    map.serialize_entry("custom", &serde_json::json!({"name": name}))?;
+                } else {
+                    map.serialize_entry("function", &serde_json::json!({"name": name}))?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolChoice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(value) = value.as_str() {
+            return match value {
+                "auto" => Ok(Self::Auto),
+                "none" => Ok(Self::None),
+                "required" => Ok(Self::Required),
+                _ => Err(serde::de::Error::custom("unknown tool_choice")),
+            };
+        }
+        let name = value
+            .get("custom")
+            .and_then(|custom| custom.get("name"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(name) = name {
+            return Ok(Self::Named {
+                name: name.to_owned(),
+                custom: true,
+            });
+        }
+        let name = value
+            .get("function")
+            .and_then(|function| function.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| serde::de::Error::custom("invalid named tool_choice"))?;
+        Ok(Self::Named {
+            name: name.to_owned(),
+            custom: false,
+        })
+    }
 }
 
 /// One part of a user message that is not plain text. Endpoints forward

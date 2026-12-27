@@ -296,7 +296,7 @@ pub enum ImageSource {
     },
 }
 
-/// One tool definition: `{name, description?, input_schema}`.
+/// One tool definition: `{name, description?, input_schema}` or a custom text tool.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct WireTool {
     /// Tool name.
@@ -304,8 +304,12 @@ pub struct WireTool {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Tool description.
     pub description: Option<String>,
-    /// JSON Schema for the arguments.
-    pub input_schema: Value,
+    /// JSON Schema for function arguments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    /// Custom text format marker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<Value>,
 }
 
 /// `tool_choice` in Messages form.
@@ -535,16 +539,18 @@ pub fn build_request(
             } else {
                 Some(tool.function.description.clone())
             },
-            input_schema: tool.function.parameters.clone(),
+            input_schema: Some(tool.function.parameters.clone()),
+            format: None,
         })
         .collect();
     let tool_choice = if tools.is_empty() {
         None
     } else {
-        Some(match request.tool_choice {
+        Some(match &request.tool_choice {
             ToolChoice::Auto => WireToolChoice::Auto,
             ToolChoice::None => WireToolChoice::None,
             ToolChoice::Required => WireToolChoice::Any,
+            ToolChoice::Named { .. } => WireToolChoice::Any,
         })
     };
     let (thinking, output_config) =

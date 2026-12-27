@@ -62,6 +62,8 @@ pub struct ResponsesDecoder {
     sequence_number: Option<u64>,
     /// Response id seen on any event, used for chained state modes.
     response_id: Option<String>,
+    /// Raw input fragments seen for custom calls, keyed by dense call index.
+    custom_input: BTreeMap<u32, String>,
     /// Whether the terminal replay record has already been emitted.
     state_emitted: bool,
 }
@@ -186,7 +188,7 @@ impl ResponsesDecoder {
         self.output_items.insert(slot, item);
     }
 
-    fn on_output_item_done(&mut self, value: &mut Value) {
+    fn on_output_item_done(&mut self, value: &mut Value, out: &mut Vec<StreamEvent>) {
         let Some(item) = value
             .get_mut("item")
             .map(std::mem::take)
@@ -195,6 +197,28 @@ impl ResponsesDecoder {
             return;
         };
         let id = item.get("id").and_then(Value::as_str);
+        if matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("custom_tool_call")
+        ) && let Some(input) = item.get("input").and_then(Value::as_str)
+            && id.is_some()
+        {
+            let identity = id.map(|id| self.identity(id)).expect("custom call id");
+            identity.call_id = item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            identity.name = item.get("name").and_then(Value::as_str).map(str::to_owned);
+            let index = identity.index;
+            let call_id = identity.call_id.clone();
+            let name = identity.name.clone();
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.custom_input.entry(index)
+            {
+                entry.insert(String::new());
+                self.emit_custom_call(index, call_id, name, input, out);
+            }
+        }
         let slot = self.slot(value, id);
         if let Some(id) = id
             && !self.item_slots.contains_key(id)
@@ -204,7 +228,22 @@ impl ResponsesDecoder {
         self.output_items.insert(slot, item);
     }
 
-    /// Emit the replay record before usage/finish/done, exactly once per
+    fn emit_custom_call(
+        &self,
+        index: u32,
+        id: Option<String>,
+        name: Option<String>,
+        input: &str,
+        out: &mut Vec<StreamEvent>,
+    ) {
+        out.push(StreamEvent::ToolCallDelta {
+            index,
+            id,
+            name,
+            arguments: format!("{{\"code\":\"{}\"}}", json_string_fragment(input)),
+        });
+    }
+
     /// stream. The terminal `output` array wins over the accumulated items;
     /// endpoints that omit it still replay the items seen in the stream.
     fn record_state(&mut self, value: &mut Value, out: &mut Vec<StreamEvent>) {
@@ -262,11 +301,25 @@ impl SseDecoder for ResponsesDecoder {
                 reasoning_delta(&value, out);
             }
             "response.output_item.added" => self.on_output_item_added(&mut value),
-            "response.output_item.done" => self.on_output_item_done(&mut value),
+            "response.output_item.done" => self.on_output_item_done(&mut value, out),
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 self.tool_delta(&value, out);
             }
             "response.completed" | "response.incomplete" => {
+                if !self.custom_input.is_empty() {
+                    for index in self.custom_input.keys().copied() {
+                        if self.custom_input[&index].is_empty() {
+                            continue;
+                        }
+                        out.push(StreamEvent::ToolCallDelta {
+                            index,
+                            id: None,
+                            name: None,
+                            arguments: "\"}".to_owned(),
+                        });
+                    }
+                    self.custom_input.clear();
+                }
                 if !self.state_emitted {
                     self.record_state(&mut value, out);
                     self.state_emitted = true;
@@ -307,17 +360,41 @@ impl ResponsesDecoder {
         if delta.is_empty() {
             return;
         }
-        let identity = self.identity(item_id);
+        let index = self.identity(item_id).index;
+        let custom = value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.contains("custom_tool_call"));
+        let arguments = if custom {
+            let input = self.custom_input.entry(index).or_default();
+            input.push_str(delta);
+            if input.len() == delta.len() {
+                format!("{{\"code\":\"{}", json_string_fragment(delta))
+            } else {
+                json_string_fragment(delta)
+            }
+        } else {
+            delta.to_owned()
+        };
+        let (id, name) = self
+            .tools
+            .get(item_id)
+            .map(|identity| (identity.call_id.clone(), identity.name.clone()))
+            .unwrap_or((None, None));
         out.push(StreamEvent::ToolCallDelta {
-            index: identity.index,
-            id: identity.call_id.clone(),
-            name: identity.name.clone(),
-            arguments: delta.to_owned(),
+            index,
+            id,
+            name,
+            arguments,
         });
     }
 }
 
-/// Text and refusal deltas share the engine's text event.
+fn json_string_fragment(value: &str) -> String {
+    let serialized = serde_json::to_string(value).expect("a string always serializes");
+    serialized[1..serialized.len() - 1].to_owned()
+}
+
 fn text_delta(value: &Value, out: &mut Vec<StreamEvent>) {
     if let Some(delta) = value.get("delta").and_then(Value::as_str)
         && !delta.is_empty()

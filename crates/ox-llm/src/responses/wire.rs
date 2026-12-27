@@ -42,9 +42,9 @@ pub struct ResponsesRequest<'a> {
     /// Function tools followed by any verbatim protocol tools.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ResponsesTool<'a>>,
-    /// `none` / `auto` / `required`; omitted without tools.
+    /// `none` / `auto` / `required`; named choices use Responses' flat shape.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<ToolChoice>,
+    pub tool_choice: Option<ResponsesToolChoice>,
     /// Sampling temperature, when the turn set one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
@@ -229,17 +229,56 @@ pub enum InputContent<'a> {
     },
 }
 
-/// A translated function tool or a verbatim protocol tool from the options.
+/// Responses `tool_choice` uses a flat named-tool shape, unlike Chat Completions.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ResponsesToolChoice {
+    /// A string policy.
+    Policy(ToolChoicePolicy),
+    /// A named function or custom tool.
+    Named {
+        name: String,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    },
+}
+
+/// String-valued Responses tool policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolChoicePolicy {
+    /// Let the model decide.
+    Auto,
+    /// Disable tools.
+    None,
+    /// Require a tool call.
+    Required,
+}
+
+fn responses_tool_choice(choice: &ToolChoice) -> ResponsesToolChoice {
+    match choice {
+        ToolChoice::Auto => ResponsesToolChoice::Policy(ToolChoicePolicy::Auto),
+        ToolChoice::None => ResponsesToolChoice::Policy(ToolChoicePolicy::None),
+        ToolChoice::Required => ResponsesToolChoice::Policy(ToolChoicePolicy::Required),
+        ToolChoice::Named { name, custom } => ResponsesToolChoice::Named {
+            name: name.clone(),
+            kind: if *custom { "custom" } else { "function" },
+        },
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResponsesTool<'a> {
-    /// A tool translated from ox's normalized tool registry.
+    /// A tool translated from ox's normalized function registry.
     Function {
-        /// Function name.
         name: &'a str,
-        /// Function description, omitted when empty.
         description: Option<&'a str>,
-        /// JSON Schema for the arguments.
         parameters: &'a Value,
+    },
+    /// A normalized custom text tool.
+    Custom {
+        name: &'a str,
+        description: Option<&'a str>,
     },
     /// An additional tool object forwarded unchanged.
     Raw(&'a Value),
@@ -269,8 +308,35 @@ impl Serialize for ResponsesTool<'_> {
                 parameters,
             }
             .serialize(serializer),
+            Self::Custom { name, description } => {
+                #[derive(Serialize)]
+                struct Custom<'a> {
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                    name: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    description: Option<&'a str>,
+                    format: TextFormat,
+                }
+                Custom {
+                    kind: "custom",
+                    name,
+                    description: *description,
+                    format: TextFormat,
+                }
+                .serialize(serializer)
+            }
             Self::Raw(value) => value.serialize(serializer),
         }
+    }
+}
+
+struct TextFormat;
+impl Serialize for TextFormat {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(1))?;
+        serde::ser::SerializeMap::serialize_entry(&mut map, "type", "text")?;
+        serde::ser::SerializeMap::end(map)
     }
 }
 
@@ -483,11 +549,22 @@ pub fn build_request<'a>(
     let mut tools = request
         .tools
         .iter()
-        .map(|tool| ResponsesTool::Function {
-            name: &tool.function.name,
-            description: (!tool.function.description.is_empty())
-                .then_some(tool.function.description.as_str()),
-            parameters: &tool.function.parameters,
+        .map(|tool| match tool.kind {
+            ox_schema::wire::FunctionType::Function => ResponsesTool::Function {
+                name: &tool.function.name,
+                description: (!tool.function.description.is_empty())
+                    .then_some(tool.function.description.as_str()),
+                parameters: &tool.function.parameters,
+            },
+            ox_schema::wire::FunctionType::Custom => ResponsesTool::Custom {
+                name: tool
+                    .custom
+                    .as_ref()
+                    .map_or(tool.function.name.as_str(), |custom| custom.name.as_str()),
+                description: tool.custom.as_ref().and_then(|custom| {
+                    (!custom.description.is_empty()).then_some(custom.description.as_str())
+                }),
+            },
         })
         .collect::<Vec<_>>();
     if let Some(extra) = &options.tools {
@@ -520,7 +597,7 @@ pub fn build_request<'a>(
                 .tools
                 .as_ref()
                 .is_some_and(|tools| !tools.is_empty()))
-        .then_some(request.tool_choice),
+        .then_some(responses_tool_choice(&request.tool_choice)),
         temperature: request.temperature,
         max_output_tokens: request.max_tokens,
         reasoning,

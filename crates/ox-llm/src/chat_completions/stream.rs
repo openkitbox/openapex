@@ -20,7 +20,7 @@
 //!    text, reasoning, and tool calls keyed by index with concatenated
 //!    argument fragments.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -77,6 +77,7 @@ pub enum StreamEvent {
 #[derive(Debug, Default)]
 pub struct ChunkDecoder {
     tool_index: u32,
+    custom_calls: BTreeSet<u32>,
 }
 
 #[cfg(test)]
@@ -161,6 +162,24 @@ impl ChunkDecoder {
                         .map_or(self.tool_index, |value| value as u32);
                     self.tool_index = self.tool_index.max(index);
                     let function = call.get("function");
+                    let custom = call.get("custom");
+                    let raw_input = custom
+                        .and_then(|custom| custom.get("input"))
+                        .and_then(serde_json::Value::as_str);
+                    let arguments = if let Some(function) = function
+                        .and_then(|function| function.get("arguments"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        function.to_owned()
+                    } else if let Some(raw_input) = raw_input {
+                        if self.custom_calls.insert(index) {
+                            format!("{{\"code\":\"{}", json_string_fragment(raw_input))
+                        } else {
+                            json_string_fragment(raw_input)
+                        }
+                    } else {
+                        String::new()
+                    };
                     out.push(StreamEvent::ToolCallDelta {
                         index,
                         id: call
@@ -169,13 +188,10 @@ impl ChunkDecoder {
                             .map(str::to_owned),
                         name: function
                             .and_then(|function| function.get("name"))
+                            .or_else(|| custom.and_then(|custom| custom.get("name")))
                             .and_then(serde_json::Value::as_str)
                             .map(str::to_owned),
-                        arguments: function
-                            .and_then(|function| function.get("arguments"))
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
+                        arguments,
                     });
                 }
             }
@@ -187,6 +203,15 @@ impl ChunkDecoder {
             if reason == "error" {
                 return Err(ChatError::Upstream("upstream stream failed".to_owned()));
             }
+            for index in self.custom_calls.iter().copied() {
+                out.push(StreamEvent::ToolCallDelta {
+                    index,
+                    id: None,
+                    name: None,
+                    arguments: "\"}".to_owned(),
+                });
+            }
+            self.custom_calls.clear();
             out.push(StreamEvent::Finish {
                 reason: reason.to_owned(),
             });
@@ -195,7 +220,11 @@ impl ChunkDecoder {
     }
 }
 
-/// Best-effort human-readable text for an in-band error object.
+fn json_string_fragment(value: &str) -> String {
+    let serialized = serde_json::to_string(value).expect("a string always serializes");
+    serialized[1..serialized.len() - 1].to_owned()
+}
+
 fn describe_error(error: &serde_json::Value) -> String {
     let message = if let Some(message) = error.get("message").and_then(serde_json::Value::as_str) {
         message.to_owned()
