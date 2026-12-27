@@ -7,12 +7,42 @@ description: Use when investigating ox.db contents, disk usage, missing subagent
 
 Use this project-only skill for read-only forensic analysis of an ox database. The database can contain provider credentials, so never inspect or modify the production file directly.
 
+## Run the bundled inspector
+
+The reusable Rust inspector is `skills/ox-db-analysis/`. It depends on the current checkout's `crates/ox-db`, so it uses ox's actual Turso fork, FTS feature, schema migrations, and connection settings.
+
+From the repository root, run it against a disposable copy. Prefer the installed `ox-db-analysis-inspect` binary on `PATH`; if it is unavailable, build the bundled helper as shown:
+
+```sh
+set -e
+stamp=$(date +%Y%m%d-%H%M%S)
+copy="$HOME/.ox/tmp/ox-db-analysis-$stamp"
+mkdir -p "$copy"
+cp -p "$HOME/.ox/ox.db" "$copy/ox.db"
+for suffix in -wal -shm; do
+  test ! -e "$HOME/.ox/ox.db$suffix" || cp -p "$HOME/.ox/ox.db$suffix" "$copy/ox.db$suffix"
+done
+if command -v ox-db-analysis-inspect >/dev/null 2>&1; then
+  ox-db-analysis-inspect "$copy/ox.db" 'bob.eastwindresearch' 'persona_library' > "$copy/summary.tsv"
+else
+  checkout_root=$(pwd -P)
+  digest=$(printf '%s' "$checkout_root" | shasum -a 256 | awk '{print $1}')
+  target="/tmp/.cargo/ox/$digest/target"
+  CARGO_TARGET_DIR="$target" CARGO_BUILD_BUILD_DIR="$target" \
+    cargo run --manifest-path skills/ox-db-analysis/Cargo.toml --quiet -- \
+    "$copy/ox.db" 'bob.eastwindresearch' 'persona_library' \
+    > "$copy/summary.tsv"
+fi
+```
+
+The PATH binary must be built from this bundled source and the current checkout's `crates/ox-db`; do not substitute an unrelated system sqlite/Turso tool. `Db::open(path).await?` may apply migrations, so it is allowed only on the disposable copy and must be reported. The inspector prints stable TSV records (`META`, `TABLE`, `PAYLOAD`, `SESSION`, `MESSAGE`, `JOB`, `CHILD`, `EVENT`, `DELIVERY`) and redacts credential-like JSON keys. Pass only bounded, relevant search terms; do not put secrets in command arguments because shell history may retain them.
+
 ## Safety boundary
 
 1. Copy `~/.ox/ox.db` to a private temporary directory. Copy `ox.db-wal` and `ox.db-shm` too when present.
 2. Open only the copy. Do not restart production ox.
 3. Use the repository's Rust `ox-db` crate, not system `sqlite3`; Turso FTS internals are not portable to the system CLI.
-4. Use `Db::open(path).await?` followed by `db.acquire().await?`; there is no `Db::connection()` API. `Db::open` may apply migrations, so this is allowed only on the disposable copy and must be reported.
+4. The inspector uses `Db::open(path).await?` followed by `db.acquire().await?`; it rejects paths that are not exactly `<parent>/ox-db-analysis-<timestamp>/ox.db` before opening, but this naming guard is not proof that a file was copied. There is no `Db::connection()` API. `Db::open` may apply migrations, so this is allowed only on the disposable copy and must be reported.
 5. After opening, keep queries read-only: `SELECT`/`PRAGMA` only. Never migrate production, `VACUUM`, delete, update, checkpoint, or change journal settings.
 6. Never enumerate or query `__turso_internal_fts_*`; these Turso implementation details are not ordinary queryable tables.
 7. Remove only temporary copies/helpers created for this investigation after extracting evidence.
