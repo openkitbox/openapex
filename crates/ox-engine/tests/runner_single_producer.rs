@@ -34,7 +34,7 @@ use ox_llm::config::{
 };
 use ox_llm::model_catalog::ModelCatalog;
 use ox_schema::event::SessionEventData;
-use ox_schema::inbox::{Delivery, Item, UserPayload};
+use ox_schema::inbox::{Delivery, Item, SyntheticPayload, UserPayload};
 #[cfg(unix)]
 use ox_schema::inbox::{UNATTENDED_KEY, UNATTENDED_RULES_KEY};
 #[cfg(unix)]
@@ -411,6 +411,32 @@ async fn enqueue_prompt(
     Ok(())
 }
 
+async fn inbox_ids(db: &Db, session_id: &str) -> anyhow::Result<Vec<String>> {
+    let conn = db.acquire().await?;
+    let mut stmt = conn
+        .prepare("SELECT id FROM session_inbox WHERE session_id = ?1 ORDER BY enqueued_seq")
+        .await?;
+    let mut rows = stmt.query([session_id]).await?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await? {
+        ids.push(row.get(0)?);
+    }
+    Ok(ids)
+}
+
+async fn synthetic_messages(db: &Db, session_id: &str) -> anyhow::Result<Vec<Value>> {
+    let conn = db.acquire().await?;
+    let mut stmt = conn
+        .prepare("SELECT data FROM session_message WHERE session_id = ?1 AND type = 'synthetic'")
+        .await?;
+    let mut rows = stmt.query([session_id]).await?;
+    let mut messages = Vec::new();
+    while let Some(row) = rows.next().await? {
+        messages.push(serde_json::from_str(&row.get::<String>(0)?)?);
+    }
+    Ok(messages)
+}
+
 async fn build_runner(
     config: Arc<Config>,
     work_dir: &Path,
@@ -433,6 +459,69 @@ async fn build_runner(
         Arc::new(ox_mcp::Hub::empty()),
         home_dir.to_path_buf(),
     ))
+}
+
+#[tokio::test]
+async fn runner_dispatch_consumes_durable_completion_row_once() -> anyhow::Result<()> {
+    let tmp = TempDir::new("completion-wake-retry");
+    let work_dir = tmp.path().join("work");
+    let home_dir = tmp.path().join("home");
+    std::fs::create_dir_all(&work_dir)?;
+    std::fs::create_dir_all(&home_dir)?;
+    let mock = MockLlm::spawn().await;
+    let config = Arc::new(base_config(mock.base_url.clone()));
+    let db = Db::open_in_memory().await?;
+    let bus = EventBus::new(db.clone());
+    let runner = build_runner(
+        config,
+        &work_dir,
+        &home_dir,
+        db.clone(),
+        bus.clone(),
+        ToolRegistry::with_builtins(),
+    )
+    .await?;
+    create_session(&bus, "ses-parent", &work_dir, None, Some("apex"), None).await?;
+
+    let inbox_id = "inb-completion";
+    bus.publish(SessionEventData::InboxEnqueued {
+        session_id: "ses-parent".to_owned(),
+        inbox_id: inbox_id.to_owned(),
+        item: Item::Synthetic {
+            payload: SyntheticPayload {
+                text: "child complete".to_owned(),
+                description: Some("child".to_owned()),
+                metadata: Some(
+                    [
+                        ("source".to_owned(), json!("subagent")),
+                        ("childID".to_owned(), json!("ses-child")),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            },
+            delivery: Delivery::Queue,
+        },
+    })
+    .await?;
+    assert_eq!(inbox_ids(&db, "ses-parent").await?, vec![inbox_id]);
+
+    runner.dispatch("ses-parent", inbox_id).await?;
+    timeout(Duration::from_secs(5), runner.wait_idle("ses-parent")).await?;
+
+    assert!(inbox_ids(&db, "ses-parent").await?.is_empty());
+    let synthetic = synthetic_messages(&db, "ses-parent").await?;
+    assert_eq!(
+        synthetic
+            .iter()
+            .filter(|message| message.pointer("/metadata/source") == Some(&json!("subagent")))
+            .count(),
+        1,
+        "runner drain must promote exactly one durable completion"
+    );
+
+    runner.join().await?;
+    Ok(())
 }
 
 #[tokio::test]

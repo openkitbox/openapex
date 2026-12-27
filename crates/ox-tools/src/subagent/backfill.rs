@@ -174,13 +174,19 @@ pub(super) struct LiveNotice<'a> {
     pub(super) cancelled: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompletionDelivery {
+    EnqueuedAndDispatched,
+    EnqueuedWakeFailed,
+}
+
 /// Check that `parent_id` exists, assemble the live completion notice, and
 /// enqueue + dispatch it into the parent's inbox.
 pub(super) async fn deliver_live_notice(
     handle: &SubagentHandle,
     spawner: &Arc<dyn SubagentSpawner>,
     notice: &LiveNotice<'_>,
-) -> Result<(), &'static str> {
+) -> Result<CompletionDelivery, &'static str> {
     match parent_exists(&handle.db, notice.parent_id).await {
         Ok(true) => {}
         Ok(false) => {
@@ -201,10 +207,18 @@ pub(super) async fn deliver_live_notice(
         notice.text,
         NoticeDelivery::Live(notice.registration),
     );
-    if enqueue_completion(handle, spawner, notice.parent_id, notice.child_id, item).await {
-        Ok(())
-    } else {
-        Err("subagent completion delivery failed")
+    match enqueue_completion(handle, spawner, notice.parent_id, notice.child_id, item).await {
+        Ok(delivery) => {
+            if delivery == CompletionDelivery::EnqueuedWakeFailed {
+                tracing::warn!(
+                    parent = %notice.parent_id,
+                    child = %notice.child_id,
+                    "subagent completion remains in the durable inbox after parent wake failure"
+                );
+            }
+            Ok(delivery)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -227,37 +241,40 @@ pub(super) async fn settle_live_notice(
         );
         return;
     }
-    if let Err(reason) = deliver_live_notice(handle, spawner, &notice).await {
-        if is_quiet() {
-            handle.jobs.complete_with_quiet(
-                notice.child_id,
-                generation,
-                JobStatus::Cancelled,
-                Some("subagent cancelled"),
-                true,
-            );
-        } else {
+    match deliver_live_notice(handle, spawner, &notice).await {
+        Ok(CompletionDelivery::EnqueuedWakeFailed | CompletionDelivery::EnqueuedAndDispatched) => {
+            let reason = if notice.state == STATUS_ERROR {
+                Some(notice.text)
+            } else if notice.cancelled {
+                Some("subagent cancelled")
+            } else {
+                None
+            };
+            let status = match notice.state {
+                STATUS_COMPLETED => JobStatus::Completed,
+                STATUS_CANCELLED => JobStatus::Cancelled,
+                _ => JobStatus::Error,
+            };
             handle
                 .jobs
-                .complete(notice.child_id, generation, JobStatus::Error, Some(reason));
+                .complete_with_quiet(notice.child_id, generation, status, reason, false);
         }
-        return;
+        Err(reason) => {
+            if is_quiet() {
+                handle.jobs.complete_with_quiet(
+                    notice.child_id,
+                    generation,
+                    JobStatus::Cancelled,
+                    Some("subagent cancelled"),
+                    true,
+                );
+            } else {
+                handle
+                    .jobs
+                    .complete(notice.child_id, generation, JobStatus::Error, Some(reason));
+            }
+        }
     }
-    let reason = if notice.state == STATUS_ERROR {
-        Some(notice.text)
-    } else if notice.cancelled {
-        Some("subagent cancelled")
-    } else {
-        None
-    };
-    let status = match notice.state {
-        STATUS_COMPLETED => JobStatus::Completed,
-        STATUS_CANCELLED => JobStatus::Cancelled,
-        _ => JobStatus::Error,
-    };
-    handle
-        .jobs
-        .complete_with_quiet(notice.child_id, generation, status, reason, false);
 }
 
 pub(super) fn build_notice(
@@ -289,7 +306,7 @@ pub(super) async fn enqueue_completion(
     parent_id: &str,
     child_id: &str,
     item: Item,
-) -> bool {
+) -> Result<CompletionDelivery, &'static str> {
     let inbox_id = ox_schema::id::id("msg");
     if let Err(error) = handle
         .bus
@@ -301,16 +318,16 @@ pub(super) async fn enqueue_completion(
         .await
     {
         tracing::warn!(parent = %parent_id, child = %child_id, error = %error, "unable to enqueue subagent completion");
-        return false;
+        return Err("unable to enqueue subagent completion");
     }
     if handle.stop.is_cancelled() || spawner.is_closing() {
-        return false;
+        return Ok(CompletionDelivery::EnqueuedWakeFailed);
     }
     if let Err(error) = spawner.dispatch(parent_id, &inbox_id).await {
-        tracing::warn!(parent = %parent_id, child = %child_id, error = %error, "unable to wake parent for subagent completion");
-        return false;
+        tracing::warn!(parent = %parent_id, child = %child_id, inbox = %inbox_id, error = %error, "unable to wake parent for subagent completion");
+        return Ok(CompletionDelivery::EnqueuedWakeFailed);
     }
-    true
+    Ok(CompletionDelivery::EnqueuedAndDispatched)
 }
 
 impl SubagentHandle {
@@ -377,8 +394,24 @@ impl SubagentHandle {
                 &text,
                 NoticeDelivery::Backfilled,
             );
-            if enqueue_completion(self, &spawner, &child.parent_id, &child.child_id, item).await {
-                replayed += 1;
+            match enqueue_completion(self, &spawner, &child.parent_id, &child.child_id, item).await
+            {
+                Ok(CompletionDelivery::EnqueuedAndDispatched) => replayed += 1,
+                Ok(CompletionDelivery::EnqueuedWakeFailed) => {
+                    tracing::warn!(
+                        parent = %child.parent_id,
+                        child = %child.child_id,
+                        "backfilled completion enqueued but parent wake failed; leaving it durable"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        parent = %child.parent_id,
+                        child = %child.child_id,
+                        error,
+                        "unable to enqueue backfilled subagent completion"
+                    );
+                }
             }
         }
         if replayed > 0 {

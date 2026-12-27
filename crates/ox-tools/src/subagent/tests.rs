@@ -48,6 +48,7 @@ struct MockState {
     tails: HashMap<String, Vec<Message>>,
     dispatch_pause: Option<PauseGate>,
     reclaim_pause: Option<PauseGate>,
+    fail_dispatch_once: HashSet<String>,
     hold_active_on_interrupt: bool,
 }
 
@@ -108,6 +109,10 @@ impl MockSpawner {
             release: Arc::clone(&release),
         });
         (entered, release)
+    }
+
+    fn fail_dispatch_once(&self, target: &str) {
+        self.lock().fail_dispatch_once.insert(target.to_owned());
     }
 
     fn pause_reclaim_once(&self, target: &str) -> (Arc<Notify>, Arc<Notify>) {
@@ -201,6 +206,9 @@ impl SubagentSpawner for MockSpawner {
             let is_child = has_parent(&self.db, session_id).await?;
             {
                 let mut state = self.lock();
+                if state.fail_dispatch_once.remove(session_id) {
+                    return Err(anyhow::anyhow!("mock dispatch failed"));
+                }
                 state
                     .dispatched
                     .push((session_id.to_owned(), inbox_id.to_owned()));
@@ -375,6 +383,19 @@ async fn inbox_rows(db: &Db, session_id: &str) -> anyhow::Result<Vec<(String, St
     let mut out: Vec<(String, String)> = Vec::new();
     while let Some(row) = rows.next().await? {
         out.push((row.get(0)?, row.get(1)?));
+    }
+    Ok(out)
+}
+
+async fn inbox_ids(db: &Db, session_id: &str) -> anyhow::Result<Vec<String>> {
+    let conn = db.acquire().await?;
+    let mut stmt = conn
+        .prepare("SELECT id FROM session_inbox WHERE session_id = ?1 ORDER BY enqueued_seq")
+        .await?;
+    let mut rows = stmt.query((session_id,)).await?;
+    let mut out: Vec<String> = Vec::new();
+    while let Some(row) = rows.next().await? {
+        out.push(row.get(0)?);
     }
     Ok(out)
 }
@@ -979,6 +1000,73 @@ async fn pre_cancelled_tool_context_leaves_no_child_or_watcher() -> anyhow::Resu
     );
     assert!(harness.jobs.snapshot(JobFilter::default()).is_empty());
     assert!(!harness.handle.owes_wakeup("ses-root"));
+
+    harness.handle.join().await?;
+    harness.jobs.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn completion_delivery_failure_preserves_durable_inbox_and_job() -> anyhow::Result<()> {
+    let harness = setup_harness(2).await?;
+    seed_root_session(&harness.bus, "ses-root").await?;
+
+    let output = harness
+        .tool
+        .execute(
+            tool_ctx("ses-root", Arc::clone(&harness.registry)),
+            json!({
+                "agent": "explore",
+                "description": "wake failure",
+                "prompt": "finish once",
+            }),
+        )
+        .await;
+    let child_id = extract_child_id(&output);
+    harness.spawner.fail_dispatch_once("ses-root");
+    harness
+        .spawner
+        .finish_child(&child_id, Some("durable completion"))
+        .await?;
+
+    wait_until("completion inbox survives wake failure", || {
+        let db = harness.db.clone();
+        async move {
+            inbox_rows(&db, "ses-root")
+                .await
+                .is_ok_and(|rows| rows.len() == 1)
+        }
+    })
+    .await;
+
+    let snapshot = harness
+        .jobs
+        .snapshot(JobFilter::default())
+        .into_iter()
+        .find(|job| job.id == child_id)
+        .expect("child job snapshot");
+    assert_eq!(
+        snapshot.status,
+        JobStatus::Completed,
+        "durable completion must not become an execution error when wake fails"
+    );
+
+    let inbox_id = inbox_ids(&harness.db, "ses-root")
+        .await?
+        .into_iter()
+        .next()
+        .expect("durable completion inbox row");
+    harness.spawner.dispatch("ses-root", &inbox_id).await?;
+    assert_eq!(
+        harness.spawner.dispatches_for("ses-root"),
+        vec![inbox_id.clone()],
+        "a later dispatch receives the durable inbox id"
+    );
+    assert_eq!(
+        inbox_rows(&harness.db, "ses-root").await?.len(),
+        1,
+        "delivery-state test must leave consumption to the runner integration"
+    );
 
     harness.handle.join().await?;
     harness.jobs.shutdown().await?;
