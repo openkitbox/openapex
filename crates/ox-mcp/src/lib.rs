@@ -11,6 +11,7 @@ pub(crate) mod client;
 mod events;
 pub(crate) mod http;
 pub(crate) mod jsonrpc;
+pub(crate) mod prompt;
 pub(crate) mod stdio;
 mod sync;
 pub(crate) mod tool;
@@ -364,42 +365,8 @@ impl Hub {
     pub fn instructions_block(&self, visible: &ToolRegistry) -> Option<String> {
         let metadata = sync::read(&self.metadata);
         let registered = sync::read(&self.tool_names);
-        let mut block = String::new();
-        for (name, connection) in metadata.iter() {
-            let Some(text) = connection.instructions.as_deref() else {
-                continue;
-            };
-            let Some(names) = registered.get(name) else {
-                continue;
-            };
-            if !names.iter().any(|tool| visible.get(tool).is_some()) {
-                continue;
-            }
-            if block.is_empty() {
-                block.push_str("<mcp_instructions>");
-            }
-            block.push_str(&format!("\n  <server name=\"{}\">\n", escape(name)));
-            for line in text.lines() {
-                block.push_str("    ");
-                block.push_str(line);
-                block.push('\n');
-            }
-            block.push_str("  </server>");
-        }
-        if block.is_empty() {
-            return None;
-        }
-        block.push_str("\n</mcp_instructions>");
-        block.push('\n');
-        block.push_str(TOOL_NAMING_LINE);
-        Some(block)
+        prompt::McpPromptAssembler::assemble(&metadata, &registered, visible)
     }
-}
-
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 /// Move one connect outcome into the hub: status, instructions, catalog and

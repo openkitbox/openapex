@@ -42,6 +42,10 @@ pub struct Skill {
     pub path: PathBuf,
     /// The markdown body after frontmatter — what the `skill` tool returns.
     pub content: String,
+    /// Whether automatic catalog discovery may expose this skill. Explicit
+    /// loading still ignores this flag.
+    #[serde(skip)]
+    pub(crate) autoinvoke: bool,
 }
 
 /// Frontmatter-only view of a skill: what the catalog needs. The body is
@@ -268,6 +272,7 @@ fn load(file: &Path, id: String) -> Option<Skill> {
         description: parsed.description,
         path: file.to_path_buf(),
         content: parsed.body.to_owned(),
+        autoinvoke: parsed.autoinvoke,
     })
 }
 
@@ -492,26 +497,7 @@ fn boolean_value(frontmatter: &str, key: &str) -> Option<bool> {
 /// byte-identically.
 #[must_use]
 pub fn render_content(skill: &Skill, directory: &Path, files: &[PathBuf], home: &Path) -> String {
-    let directory = ox_core::home_paths::redact_home(directory, home);
-    let mut lines = vec![
-        format!("<skill_content name=\"{}\">", skill.name),
-        format!("# Skill: {}", skill.name),
-        String::new(),
-        ox_core::reminder_tags::neutralize_reminder_tags(skill.content.trim()).into_owned(),
-        String::new(),
-        format!("Base directory for this skill: {directory}"),
-        "Relative paths in this skill (e.g., scripts/, reference/) are relative to this base directory."
-            .to_owned(),
-        "Note: file list is sampled.".to_owned(),
-        String::new(),
-        "<skill_files>".to_owned(),
-    ];
-    for file in files {
-        lines.push(format!("<file>{}</file>", file.display()));
-    }
-    lines.push("</skill_files>".to_owned());
-    lines.push("</skill_content>".to_owned());
-    lines.join("\n")
+    crate::skill_prompt::render_skill_content(skill, directory, files, home)
 }
 
 /// Whether `skill` is a directory skill (`<dir>/SKILL.md`). Upstream `prepare`
@@ -611,6 +597,20 @@ pub struct PreparedSkill {
     pub text: String,
 }
 
+/// Return ids eligible for automatic display from an already-discovered set.
+///
+/// This is deliberately the catalog filter's single producer: callers that
+/// already paid for `discover` can derive the same available ids without a
+/// second filesystem scan.
+#[must_use]
+pub fn listed_ids_from_discovered(skills: &[Skill]) -> Vec<String> {
+    skills
+        .iter()
+        .filter(|skill| skill.autoinvoke && skill.description.is_some())
+        .map(|skill| skill.id.clone())
+        .collect()
+}
+
 /// Load `id` from an already-discovered skill set and render it.
 ///
 /// This is the pure half of [`prepare`]: deciding which skill `id` names and
@@ -642,4 +642,34 @@ pub fn prepare_from(skills: &[Skill], id: &str, home: &Path) -> Option<PreparedS
 #[must_use]
 pub fn prepare(directory: &Path, id: &str, home: &Path) -> Option<PreparedSkill> {
     prepare_from(&discover(directory), id, home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skill(id: &str, description: Option<&str>, autoinvoke: bool) -> Skill {
+        Skill {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            description: description.map(str::to_owned),
+            path: PathBuf::from(format!("/tmp/{id}/SKILL.md")),
+            content: String::new(),
+            autoinvoke,
+        }
+    }
+
+    #[test]
+    fn listed_ids_reuses_discovered_skills_and_applies_catalog_filter() {
+        let discovered = vec![
+            skill("hidden", Some("not automatic"), false),
+            skill("undocumented", None, true),
+            skill("visible", Some("automatic"), true),
+        ];
+
+        assert_eq!(listed_ids_from_discovered(&discovered), vec!["visible"]);
+        // The helper consumes only the supplied discovery result; callers can
+        // use the same slice for lookup and error reporting without rescanning.
+        assert!(prepare_from(&discovered, "missing", Path::new("/tmp")).is_none());
+    }
 }

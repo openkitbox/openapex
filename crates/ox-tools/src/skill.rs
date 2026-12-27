@@ -69,12 +69,10 @@ fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
             input,
         );
     };
-    let Some(prepared) = super::skills::prepare(&ctx.directory, id, &ox_core::config::user_home())
+    let skills = super::skills::discover(&ctx.directory);
+    let Some(prepared) = super::skills::prepare_from(&skills, id, &ox_core::config::user_home())
     else {
-        let available: Vec<String> = super::skills::list(&ctx.directory)
-            .into_iter()
-            .map(|skill| skill.id)
-            .collect();
+        let available = super::skills::listed_ids_from_discovered(&skills);
         return fail(format!(
             "Unknown skill `{id}`. Available skills: {}",
             if available.is_empty() {

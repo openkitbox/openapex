@@ -42,6 +42,7 @@ pub mod read;
 pub mod session_ops;
 pub mod shell;
 pub mod skill;
+pub mod skill_prompt;
 pub mod skills;
 pub mod subagent;
 pub mod todowrite;
