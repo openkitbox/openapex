@@ -23,19 +23,24 @@ for suffix in -wal -shm; do
   test ! -e "$HOME/.ox/ox.db$suffix" || cp -p "$HOME/.ox/ox.db$suffix" "$copy/ox.db$suffix"
 done
 if command -v ox-db-analysis-inspect >/dev/null 2>&1; then
-  ox-db-analysis-inspect "$copy/ox.db" 'bob.eastwindresearch' 'persona_library' > "$copy/summary.tsv"
+  ox-db-analysis-inspect "$copy/ox.db" \
+    --session-id 'session-id' \
+    --from-ms 1760000000000 --to-ms 1760003600000 \
+    'relevant-term' > "$copy/summary.tsv"
 else
   checkout_root=$(pwd -P)
   digest=$(printf '%s' "$checkout_root" | shasum -a 256 | awk '{print $1}')
   target="/tmp/.cargo/ox/$digest/target"
   CARGO_TARGET_DIR="$target" CARGO_BUILD_BUILD_DIR="$target" \
     cargo run --manifest-path skills/ox-db-analysis/Cargo.toml --quiet -- \
-    "$copy/ox.db" 'bob.eastwindresearch' 'persona_library' \
-    > "$copy/summary.tsv"
+    "$copy/ox.db" \
+    --session-id 'session-id' \
+    --from-ms 1760000000000 --to-ms 1760003600000 \
+    'relevant-term' > "$copy/summary.tsv"
 fi
 ```
 
-The PATH binary must be built from this bundled source and the current checkout's `crates/ox-db`; do not substitute an unrelated system sqlite/Turso tool. `Db::open(path).await?` may apply migrations, so it is allowed only on the disposable copy and must be reported. The inspector prints stable TSV records (`META`, `TABLE`, `PAYLOAD`, `SESSION`, `MESSAGE`, `JOB`, `CHILD`, `EVENT`, `DELIVERY`) and redacts credential-like JSON keys. Pass only bounded, relevant search terms; do not put secrets in command arguments because shell history may retain them.
+The PATH binary must be built from this bundled source and the current checkout's `crates/ox-db`; do not substitute an unrelated system sqlite/Turso tool. `Db::open(path).await?` may apply migrations, so it is allowed only on the disposable copy and must be reported. The inspector prints stable TSV records (`META`, `TABLE`, `PAYLOAD`, `SESSION`, `MESSAGE`, `JOB`, `CHILD`, `EVENT`, `DELIVERY`) and redacts credential-like JSON keys. Payload searches require `--session-id <id>` or a closed time range using `--from-ms <milliseconds>` and `--to-ms <milliseconds>`; combine them when useful. An unscoped payload search is rejected. The helper scans only the selected indexed range, applies keyword matching on the Rust side, and stops after 1,000 total matching messages across all keywords; fixed inventory queries have their own output limits. Each range query has a Turso query timeout and fails closed on timeout or database errors rather than reporting partial success. Pass only bounded, relevant search terms; do not put secrets in command arguments because shell history may retain them.
 
 ## Safety boundary
 
@@ -44,7 +49,7 @@ The PATH binary must be built from this bundled source and the current checkout'
 3. Use the repository's Rust `ox-db` crate, not system `sqlite3`; Turso FTS internals are not portable to the system CLI.
 4. The inspector uses `Db::open(path).await?` followed by `db.acquire().await?`; it rejects paths that are not exactly `<parent>/ox-db-analysis-<timestamp>/ox.db` before opening, but this naming guard is not proof that a file was copied. There is no `Db::connection()` API. `Db::open` may apply migrations, so this is allowed only on the disposable copy and must be reported.
 5. After opening, keep queries read-only: `SELECT`/`PRAGMA` only. Never migrate production, `VACUUM`, delete, update, checkpoint, or change journal settings.
-6. Never enumerate or query `__turso_internal_fts_*`; these Turso implementation details are not ordinary queryable tables.
+6. Never enumerate or query `__turso_internal_fts_*`; these Turso implementation details are not ordinary queryable tables. Do not add or use database FTS indexes for payload searches, and do not change the production schema.
 7. Remove only temporary copies/helpers created for this investigation after extracting evidence.
 
 ## Minimum investigation
@@ -59,7 +64,7 @@ Text-byte sums are not exact page allocation: indexes, FTS segments, free pages,
 
 ## Missing child / shell diagnosis
 
-Find the session by ID, time, title, directory, or bound text in `session_message.data`. Correlate:
+Find the session by ID or time first; payload keyword searches must use the bounded helper invocation above and cannot run without a session or time range. Correlate:
 
 1. `session_v2`: parent and `parent_id` children.
 2. `session_message`: chronological types, seq, and redacted payloads.
