@@ -188,7 +188,47 @@ async fn mctx_head_with(
         Execution::Preview => crate::mctx::pass::preview(request).await,
     };
     match result {
-        Ok((result, applied_drops)) => {
+        Ok((mut result, applied_drops)) => {
+            // A background fold may commit after the pass read its snapshot.
+            // The persisted checkpoint is then the authoritative boundary: do
+            // not let an older mctx head hide that checkpoint or the raw rows
+            // between its covered-through marker and its physical seq.
+            let previous_floor = result.floor;
+            match checkpoint_boundary(&ctx.db, &ctx.session_id, last_seq, previous_floor).await {
+                Ok((floor, checkpoint_advanced)) => {
+                    if checkpoint_advanced {
+                        // The frozen head came from before the checkpoint. It
+                        // is not a second source of history: reload the durable
+                        // checkpoint row plus its uncovered seq tail on the
+                        // next assembly. Keep the fresh memory snapshot, but
+                        // discard the stale pass outcome and its local drops.
+                        return MctxHead {
+                            m0: None,
+                            m1: None,
+                            context_snapshot: result.context_snapshot,
+                            floor,
+                            applied_drops: Vec::new(),
+                            diagnostic: mctx_diagnostic(None, None, "checkpoint_reloaded", None),
+                        };
+                    }
+                    result.floor = floor;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        session = %ctx.session_id,
+                        error = %error,
+                        "mctx checkpoint boundary read failed; continuing without a head"
+                    );
+                    return MctxHead {
+                        m0: None,
+                        m1: None,
+                        context_snapshot: None,
+                        floor: 0,
+                        applied_drops: Vec::new(),
+                        diagnostic: mctx_diagnostic(None, None, "failed", None),
+                    };
+                }
+            }
             let bust = match &result.outcome {
                 PassOutcome::DeferReplayed { .. } => None,
                 PassOutcome::BustApplied { hard, reason, .. } => Some((*reason, *hard)),
@@ -293,6 +333,32 @@ impl DrainCtx {
                 .await?;
         Ok((m0, m1, context_snapshot, rows))
     }
+}
+
+/// Reconcile an mctx pass with a checkpoint that landed while it was reading.
+/// The checkpoint's covered-through marker is the logical floor; its physical
+/// session-message seq is retained by the history loader as the checkpoint row
+/// and must not be mistaken for the covered boundary.
+async fn checkpoint_boundary(
+    db: &ox_db::Db,
+    session_id: &str,
+    last_seq: i64,
+    previous_floor: i64,
+) -> Result<(i64, bool)> {
+    let conn = db.acquire().await?;
+    let checkpoint = crate::mctx::budget::latest_checkpoint(&conn, session_id).await?;
+    let Some(checkpoint) = checkpoint else {
+        return Ok((previous_floor, false));
+    };
+    if checkpoint.physical > last_seq || checkpoint.covered > last_seq {
+        return Err(anyhow::anyhow!(
+            "checkpoint boundary exceeds the request snapshot"
+        ));
+    }
+    if checkpoint.physical > previous_floor || checkpoint.covered > previous_floor {
+        return Ok((previous_floor, true));
+    }
+    Ok((previous_floor, false))
 }
 
 /// The highest transcript ordinal in a session.

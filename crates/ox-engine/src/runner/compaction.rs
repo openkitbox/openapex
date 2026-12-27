@@ -588,7 +588,7 @@ pub(crate) async fn compact(
     };
     let (result, _) = guard.execute(ctx, job).await;
     if result == BudgetFold::Failed && !token.is_cancelled() {
-        guard.spawn(
+        let _ = guard.spawn(
             ctx,
             FoldTrigger::Recovery(session_model),
             Some(token.clone()),
@@ -2623,7 +2623,7 @@ pub(super) fn spawn_admitted_fold(
     floor: i64,
     checkpoint: Option<&str>,
     pressure: i64,
-) {
+) -> bool {
     spawn_fold(
         ctx,
         FoldTrigger::Admitted {
@@ -2633,16 +2633,23 @@ pub(super) fn spawn_admitted_fold(
             pressure,
         },
         None,
-    );
+    )
 }
 
 pub(super) fn spawn_turn_end_fold(ctx: &DrainCtx) {
-    spawn_fold(ctx, FoldTrigger::TurnEnd, None);
+    let _ = spawn_fold(ctx, FoldTrigger::TurnEnd, None);
 }
 
-fn spawn_fold(ctx: &DrainCtx, trigger: FoldTrigger, cancel: Option<CancellationToken>) {
-    if let Some(guard) = FoldGuard::claim(ctx) {
-        guard.spawn(ctx, trigger, cancel);
+fn spawn_fold(ctx: &DrainCtx, trigger: FoldTrigger, cancel: Option<CancellationToken>) -> bool {
+    let Some(guard) = FoldGuard::claim(ctx) else {
+        return false;
+    };
+    match guard.spawn(ctx, trigger, cancel) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::debug!(%error, "fold registration closed");
+            false
+        }
     }
 }
 
@@ -2669,10 +2676,15 @@ impl FoldGuard {
         })
     }
 
-    fn spawn(self, ctx: &DrainCtx, trigger: FoldTrigger, cancel: Option<CancellationToken>) {
+    fn spawn(
+        self,
+        ctx: &DrainCtx,
+        trigger: FoldTrigger,
+        cancel: Option<CancellationToken>,
+    ) -> anyhow::Result<()> {
         let tasks = ctx.tasks.clone();
         let ctx = ctx.clone();
-        if let Err(error) = tasks.spawn_auxiliary(async move {
+        tasks.spawn_auxiliary(async move {
             let (_, backlog) = self
                 .execute(&ctx, Job::Quiet(trigger, cancel.as_ref()))
                 .await;
@@ -2690,9 +2702,7 @@ impl FoldGuard {
                 )
                 .await;
             }
-        }) {
-            tracing::debug!(%error, "fold registration closed");
-        }
+        })
     }
 
     async fn execute(

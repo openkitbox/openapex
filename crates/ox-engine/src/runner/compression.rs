@@ -12,7 +12,6 @@ use super::compaction::BudgetFold;
 pub(super) enum Pressure {
     Send,
     Background(i64),
-    Pause,
 }
 
 #[must_use]
@@ -25,14 +24,7 @@ pub(super) fn before_send(
     let Some(input) = fold_pressure(budget, reported, estimated).filter(|_| foldable) else {
         return Pressure::Send;
     };
-    if budget
-        .window()
-        .is_some_and(|window| input as u64 >= (u64::from(window) * 90).div_ceil(100))
-    {
-        Pressure::Pause
-    } else {
-        Pressure::Background(input)
-    }
+    Pressure::Background(input)
 }
 
 /// Shared by the high-water guard and overflow recovery. Only finishing a
@@ -130,12 +122,18 @@ mod tests {
             before_send(&budget, Some(89), 80, true),
             Pressure::Background(89)
         );
-        assert_eq!(before_send(&budget, Some(90), 20, true), Pressure::Pause);
-        assert_eq!(before_send(&budget, Some(79), 90, true), Pressure::Pause);
+        assert_eq!(
+            before_send(&budget, Some(90), 20, true),
+            Pressure::Background(90)
+        );
+        assert_eq!(
+            before_send(&budget, Some(79), 90, true),
+            Pressure::Background(90)
+        );
         assert_eq!(before_send(&budget, None, 90, false), Pressure::Send);
         let odd = Budget::derive(BudgetConfig::default(), Some(101), None);
         assert_eq!(before_send(&odd, None, 90, true), Pressure::Background(90));
-        assert_eq!(before_send(&odd, None, 91, true), Pressure::Pause);
+        assert_eq!(before_send(&odd, None, 91, true), Pressure::Background(91));
         let unknown = Budget::derive(BudgetConfig::default(), None, None);
         assert_eq!(
             before_send(&unknown, Some(100), u64::MAX, true),

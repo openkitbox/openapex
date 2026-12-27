@@ -97,10 +97,9 @@ impl PreparedRequest {
         ctx: &DrainCtx,
         params: &StepParams<'_>,
         schedule: &mut bool,
-        prior: &mut Option<RequestBoundary>,
     ) -> Result<Option<Self>> {
         let budget = ctx.budget_for(params.model, self.layers.system_static);
-        self.admit(ctx, params, budget, schedule, prior).await
+        self.admit(ctx, params, budget, schedule).await
     }
 
     /// Initial and retry admissions share the same proactive Relief sweep and
@@ -112,7 +111,6 @@ impl PreparedRequest {
         params: &StepParams<'_>,
         budget: crate::mctx::budget::Budget,
         schedule: &mut bool,
-        prior: &mut Option<RequestBoundary>,
     ) -> Result<Option<Self>> {
         self.request.max_tokens = None;
         let ratio = crate::mctx::calibration::ratio_for(
@@ -154,19 +152,17 @@ impl PreparedRequest {
             self.foldable,
         );
         match admitted_pressure(pressure, schedule) {
-            Pressure::Pause => {
-                *prior = Some(self.origin);
-                return Ok(None);
-            }
             Pressure::Background(input) => {
                 self.refresh_on_retry = true;
-                super::super::compaction::spawn_admitted_fold(
+                if !super::super::compaction::spawn_admitted_fold(
                     ctx,
                     params.model,
                     self.origin.floor,
                     self.origin.checkpoint.as_deref(),
                     input,
-                );
+                ) {
+                    self.refresh_on_retry = true;
+                }
             }
             Pressure::Send => {}
         }
@@ -174,8 +170,8 @@ impl PreparedRequest {
     }
 }
 
-/// Sending below threshold leaves a retry free to cross it for the first
-/// time. Neither a retry nor a pressure rebuild can start a second fold.
+/// Pressure-triggered background work is advisory: a request that is already
+/// admitted remains sendable, including at the high-water pressure band.
 #[must_use]
 fn admitted_pressure(pressure: Pressure, schedule: &mut bool) -> Pressure {
     match pressure {
@@ -432,7 +428,7 @@ pub(super) async fn build_request(
             reported,
         },
     }
-    .admit(ctx, params, budget, schedule, retry)
+    .admit(ctx, params, budget, schedule)
     .await?;
     if *schedule && retry.is_none() && budget.window().is_none() && ctx.config.magic_context.enabled
     {
@@ -546,8 +542,8 @@ fn retry_can_cross_the_background_threshold_once() {
         );
         assert_eq!(admitted_pressure(retry(), &mut schedule), Pressure::Send);
         assert_eq!(
-            admitted_pressure(Pressure::Pause, &mut schedule),
-            Pressure::Pause
+            admitted_pressure(Pressure::Background(estimate as i64), &mut schedule),
+            Pressure::Send
         );
     }
 }

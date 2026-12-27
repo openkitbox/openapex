@@ -256,7 +256,7 @@ pub(crate) async fn run(
         // snapshot and any in-memory no-output continuation.
         let admitted = match prepared.take() {
             Some(retry) if !retry.refresh_on_retry => {
-                retry.readmit(ctx, params, &mut schedule, &mut prior).await
+                retry.readmit(ctx, params, &mut schedule).await
             }
             stale => {
                 if let Some(request) = stale {

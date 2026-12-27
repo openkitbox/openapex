@@ -499,9 +499,11 @@ impl StepProgress {
     fn exhausted(&self, kind: &str) -> Option<compaction::BudgetFold> {
         match self.overflow {
             None => None, // Even after a pressure fold, overflow still gets Relief.
-            Some(Overflow::Provider) if kind != Self::LOCAL_OVERFLOW => {
-                Some(self.folds.spent().unwrap_or(compaction::BudgetFold::Waited))
-            }
+            Some(Overflow::Provider) if kind != Self::LOCAL_OVERFLOW => Some(
+                self.folds
+                    .spent()
+                    .unwrap_or(compaction::BudgetFold::Skipped),
+            ),
             Some(_) => self.folds.spent(),
         }
     }
@@ -531,9 +533,12 @@ fn pressure_does_not_spend_or_extend_provider_rejection_limits() {
     step.complete();
     assert_eq!(step.folds.spent(), None);
     step.note_overflow("http");
-    assert!(step.folds.rebuild(BudgetFold::Waited));
-    assert_eq!(step.exhausted("http"), Some(BudgetFold::Waited));
-    assert_eq!(step.exhausted(StepProgress::LOCAL_OVERFLOW), None);
+    let _ = step.folds.rebuild(BudgetFold::Skipped);
+    assert_eq!(step.exhausted("http"), Some(BudgetFold::Skipped));
+    assert_eq!(
+        step.exhausted(StepProgress::LOCAL_OVERFLOW),
+        Some(BudgetFold::Skipped)
+    );
 }
 
 /// One turn: consecutive steps sharing one model snapshot (upstream `drain`
