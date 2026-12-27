@@ -8,8 +8,6 @@ agent-client-protocol.workspace = true
 anyhow.workspace = true
 dashmap.workspace = true
 ox-llm.workspace = true
-ox-schema.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["full"] }

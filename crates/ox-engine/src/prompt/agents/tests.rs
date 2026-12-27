@@ -10,11 +10,11 @@ fn engineering_rules_once_per_role_and_only_the_assigned_workflow() {
         println!("{id}: {} B", text.len());
         assert_eq!(
             text.matches(super::ENGINEERING_RULES).count(),
-            1,
-            "{id}: shared engineering rules must be assembled once",
+            usize::from(agent.system != SystemLayer::Designer),
+            "{id}: shared engineering rules must be assembled only for engineering roles",
         );
         for rule in [
-            "Single producer (highest priority)",
+            "Single producer (highest priority within the approved scope)",
             "low-coupling and high-cohesion",
             "Use the smallest design that works.",
             "Define boundaries before editing",
@@ -25,18 +25,18 @@ fn engineering_rules_once_per_role_and_only_the_assigned_workflow() {
             "mechanical gate",
             "Keep tests, mocks, fixtures, and helpers separate",
         ] {
-            assert_eq!(text.matches(rule).count(), 1, "{id}: {rule}");
+            if agent.system != SystemLayer::Designer {
+                assert_eq!(text.matches(rule).count(), 1, "{id}: {rule}");
+            }
         }
         for obsolete in ["all seven Engineering standards", "501-800", "801-1000"] {
             assert!(!text.contains(obsolete), "{id} still contains: {obsolete}");
         }
         for (heading, expected) in [
             ("# Development workflow", id == "apex"),
-            (
-                "# Review scope",
-                matches!(id, "apex" | "review" | "rust-expert"),
-            ),
-            ("Self-check your diff", agent.system == SystemLayer::Default),
+            ("# Review scope", matches!(id, "review" | "rust-expert")),
+            ("# Scope lock", agent.system == SystemLayer::Default),
+            ("Self-check your diff", id == "apex"),
             ("# Subagent workflow", id == "general"),
             ("# Rust expert lens", id == "rust-expert"),
             (
@@ -62,9 +62,15 @@ fn engineering_rules_once_per_role_and_only_the_assigned_workflow() {
         ] {
             assert!(!text.contains(obsolete), "{id} still instructs: {obsolete}");
         }
+        if id == "general" {
+            assert!(
+                !text.contains("Review findings are not authorization"),
+                "{id}"
+            );
+        }
         if id == "apex" {
             assert!(
-                text.len() < 14_513,
+                text.len() < 15_800,
                 "apex baseline exceeded: {} B",
                 text.len()
             );
@@ -97,10 +103,10 @@ fn apex_routes_reviews_by_behavioral_risk() {
 
 #[test]
 fn review_scope_applies_to_dispatch_and_both_reviewers() {
-    for id in ["apex", "review", "rust-expert"] {
+    for id in ["review", "rust-expert"] {
         let text = prompt::system_static(&[], agent::get(id).unwrap());
         for rule in [
-            "current approved design",
+            "The current approved design and its acceptance criteria are closed",
             "in-scope defects",
             "original reviewer rechecks only original findings and direct effects",
             "affected callers and necessary regression tests",
@@ -110,16 +116,29 @@ fn review_scope_applies_to_dispatch_and_both_reviewers() {
             "stop automatic retries",
             "Apex for root-cause analysis",
             "Never switch reviewers or approve unresolved blockers",
-            "only exception is a proven P0",
-            "Report it separately with location, impact",
-            "confirmed single-producer conflicts",
-            "P0 basis; block approval",
-            "No added design, unrelated refactors or optional suggestions",
+            "A proven P0 may block approval",
+            "including a confirmed single-producer conflict",
+            "in-scope failure",
+            "approved-contract violation",
+            "approved contract or constraint",
+            "`OUT_OF_SCOPE` finding never blocks",
+            "BLOCKED: criteria unavailable",
+            "A proven P0 may block approval",
         ] {
             assert!(text.contains(rule), "{id} missing {rule}");
         }
-        assert!(!text.contains("even when no criterion mentions"), "{id}");
+        assert!(
+            !text.contains("# Engineering standards"),
+            "{id} must not get engineering rules"
+        );
     }
+}
+
+#[test]
+fn designer_does_not_receive_engineering_rules() {
+    let text = prompt::system_static(&[], agent::get("designer").unwrap());
+    assert!(!text.contains("# Engineering standards"));
+    assert!(!text.contains("Single producer"));
 }
 
 #[test]
@@ -127,16 +146,19 @@ fn reviewers_inspect_the_requested_revision_without_running_builds() {
     for id in ["review", "rust-expert"] {
         let text = prompt::system_static(&[], agent::get(id).unwrap());
         for rule in [
+            "Open with `APPROVED`, `NEEDS_FIX`, or `BLOCKED: criteria unavailable`",
+            "do not classify missing input as an implementation defect",
             "read-only",
-            "Stay within your assigned lens",
             "no writes, commits, worktrees, delegation, builds, tests or artifacts",
             "commit or range",
             "reviewed SHA(s) and current HEAD separately",
             "implementer's verification",
             "never claim",
             "UNVERIFIED",
-            "insufficient evidence blocks approval: return `NEEDS_FIX`",
-            "implementer to verify",
+            "Only an in-scope failure, approved-contract violation, or direct regression can block approval",
+            "An in-scope evidence gap is `UNVERIFIED` unless it prevents judging the criterion",
+            "An `OUT_OF_SCOPE` finding never blocks approval",
+            "Return `NEEDS_FIX` only for those blocking findings",
         ] {
             assert!(text.contains(rule), "{id} missing {rule}");
         }
