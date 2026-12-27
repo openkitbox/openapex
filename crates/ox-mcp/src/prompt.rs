@@ -83,11 +83,24 @@ fn render_server(name: &str, body: &str) -> String {
     let mut server = format!("  <server name=\"{}\">\n", escape_attribute(name));
     for line in body.lines() {
         server.push_str("    ");
-        server.push_str(line);
+        server.push_str(&escape_text(line));
         server.push('\n');
     }
     server.push_str("  </server>");
     server
+}
+
+fn escape_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
 }
 
 fn escape_attribute(text: &str) -> String {
@@ -182,7 +195,7 @@ mod tests {
         assert!(block.contains("name=\"a&amp;&lt;&gt;&quot;\""), "{block}");
         assert!(
             block.contains(
-                "before &lt;system-reminder>hidden&lt;/system-reminder> &lt;system_reminder>"
+                "before &amp;lt;system-reminder&gt;hidden&amp;lt;/system-reminder&gt; &amp;lt;system_reminder&gt;"
             ),
             "{block}"
         );

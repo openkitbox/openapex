@@ -132,6 +132,10 @@ pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<Skill> {
     )
 }
 
+fn is_automatically_listed(description: Option<&str>, autoinvoke: bool) -> bool {
+    autoinvoke && description.is_some()
+}
+
 /// [`discover_in`] restricted to frontmatter metadata, filtered to what the
 /// catalog may show: upstream `skill/instructions.ts:81-84` skips skills
 /// whose `description` is unset or whose `autoinvoke` is `false`. Loading is
@@ -151,7 +155,9 @@ pub(crate) fn list_in(roots: &[PathBuf]) -> Vec<SkillMeta> {
     // better-documented twin of the same id.
     listed
         .into_iter()
-        .filter(|(meta, autoinvoke)| *autoinvoke && meta.description.is_some())
+        .filter(|(meta, autoinvoke)| {
+            is_automatically_listed(meta.description.as_deref(), *autoinvoke)
+        })
         .map(|(meta, _)| meta)
         .collect()
 }
@@ -606,7 +612,7 @@ pub struct PreparedSkill {
 pub fn listed_ids_from_discovered(skills: &[Skill]) -> Vec<String> {
     skills
         .iter()
-        .filter(|skill| skill.autoinvoke && skill.description.is_some())
+        .filter(|skill| is_automatically_listed(skill.description.as_deref(), skill.autoinvoke))
         .map(|skill| skill.id.clone())
         .collect()
 }
