@@ -350,12 +350,11 @@ fn assert_tool_contract(body: &str) {
         let entry = tools.iter().find(|tool| tool["function"]["name"] == name);
         &entry.unwrap_or_else(|| panic!("missing direct tool: {name}"))["function"]
     };
-    let custom = tools
+    let execute = tools
         .iter()
-        .find(|tool| tool["custom"]["name"] == "execute")
-        .expect("missing custom execute tool");
-    assert_eq!(custom["type"], "custom");
-    assert_eq!(custom["custom"]["format"], json!({"type": "text"}));
+        .find(|tool| tool["function"]["name"] == "execute")
+        .expect("missing function execute tool");
+    assert_eq!(execute["type"], "function");
     for (name, field) in [("read", "path"), ("shell", "command")] {
         let parameters = &function(name)["parameters"];
         assert_eq!(parameters["type"], "object", "{name}");
@@ -364,7 +363,7 @@ fn assert_tool_contract(body: &str) {
             assert_eq!(parameters["required"], json!([field]), "{name}");
         }
     }
-    let execute = custom["custom"]["description"]
+    let execute = execute["function"]["description"]
         .as_str()
         .expect("execute description");
     for phrase in ["plain JavaScript", "schema", "Promise.allSettled"] {

@@ -136,7 +136,7 @@ impl Serialize for ChatRequest {
         state.serialize_field("model", &self.model)?;
         state.serialize_field("messages", &self.messages)?;
         if !self.tools.is_empty() {
-            state.serialize_field("tools", self.tools.as_slice())?;
+            state.serialize_field("tools", &ChatTools(self.tools.as_slice()))?;
             state.serialize_field("tool_choice", &self.tool_choice)?;
         }
         if let Some(temperature) = &self.temperature {
@@ -153,6 +153,60 @@ impl Serialize for ChatRequest {
         state.end()
     }
 }
+
+/// Chat Completions accepts function tools only. Custom text tools keep their
+/// JSON argument schema on this protocol's compatibility path.
+struct ChatTools<'a>(&'a [ToolDef]);
+
+impl Serialize for ChatTools<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
+        for tool in self.0 {
+            sequence.serialize_element(&ChatTool(tool))?;
+        }
+        sequence.end()
+    }
+}
+
+struct ChatTool<'a>(&'a ToolDef);
+
+impl Serialize for ChatTool<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let tool = self.0;
+        let (name, description) = match &tool.custom {
+            Some(custom) if matches!(tool.kind, FunctionType::Custom) => {
+                (custom.name.as_str(), custom.description.as_str())
+            }
+            _ => (
+                tool.function.name.as_str(),
+                tool.function.description.as_str(),
+            ),
+        };
+        let mut state = serializer.serialize_struct("ToolDef", 2)?;
+        state.serialize_field("type", "function")?;
+        state.serialize_field(
+            "function",
+            &ChatFunction {
+                name,
+                description,
+                parameters: &tool.function.parameters,
+            },
+        )?;
+        state.end()
+    }
+}
+
+#[derive(Serialize)]
+struct ChatFunction<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests;
 
 /// The byte length of the request's serialized body, without building it.
 ///
