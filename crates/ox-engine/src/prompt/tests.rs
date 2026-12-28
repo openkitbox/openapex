@@ -1,10 +1,8 @@
 use super::*;
-use crate::runner::instructions;
 
 #[test]
-fn workflow_assembler_preserves_source_order_and_keys() {
+fn workflow_assembler_omits_code_mode_and_preserves_remaining_source_order() {
     let observed = WorkflowPromptAssembler::assemble(
-        Some("- read"),
         Some("mcp"),
         Some((
             vec![SkillSummary {
@@ -22,7 +20,6 @@ fn workflow_assembler_preserves_source_order_and_keys() {
     assert_eq!(
         observed.iter().map(|source| source.key).collect::<Vec<_>>(),
         vec![
-            KEY_CODEMODE,
             KEY_MCP,
             KEY_SKILLS,
             KEY_INSTRUCTIONS,
@@ -31,41 +28,23 @@ fn workflow_assembler_preserves_source_order_and_keys() {
         ]
     );
     assert!(matches!(
-        &observed[2].value,
+        &observed[1].value,
         ObservedValue::Present(SourceValue::Skills { .. })
     ));
 }
 
 #[test]
-fn code_mode_updates_replace_the_script_subset_without_changing_direct_calls() {
-    let observed = |catalog: &str| Observed {
-        key: KEY_CODEMODE,
-        value: ObservedValue::Present(SourceValue::CodeMode {
-            catalog: catalog.into(),
-        }),
-    };
-    let baseline = instructions::baseline(&[observed("- edit\n- read")]);
-    let current = [observed("- read")];
-    let initial = render_initial(&current);
-    assert!(initial.contains("called directly"), "{initial}");
-    assert!(initial.contains("`execute` scripts"), "{initial}");
-    assert!(!initial.contains("cannot be called directly"), "{initial}");
-    assert!(!initial.contains("Promise.allSettled"), "{initial}");
-
-    let update = instructions::preview(&current, &[], Some(&baseline)).unwrap();
-    let text = instructions::render_updates(&update.deltas);
-    assert!(text.contains("supersedes"), "{text}");
-    assert!(text.ends_with(&initial), "{text}");
-    assert!(!text.contains("- edit"), "{text}");
-    let removed = [Observed {
-        key: KEY_CODEMODE,
-        value: ObservedValue::Removed,
-    }];
-    assert!(render_initial(&removed).is_empty());
-    let update = instructions::preview(&removed, &[], Some(&baseline)).unwrap();
-    let text = instructions::render_updates(&update.deltas);
-    assert!(text.contains("no longer available"), "{text}");
-    assert!(text.contains("direct tool calls"), "{text}");
+fn prompt_rendering_contains_no_code_mode_text() {
+    let observed = WorkflowPromptAssembler::assemble(
+        None,
+        None,
+        ObservedValue::Removed,
+        "2026-12-27",
+        "environment",
+    );
+    let text = render_initial(&observed);
+    assert!(!text.contains("Code Mode"), "{text}");
+    assert!(!text.contains("execute scripts"), "{text}");
 }
 
 #[test]

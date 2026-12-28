@@ -6,9 +6,8 @@
 //! Admission belongs here: raw reads are cap+1 bounded, rendered AGENTS and
 //! skills have independent limits, and errors stop assembly before delivery.
 //! Reads own one byte buffer moved into UTF-8 text; measurements borrow source
-//! strings. Code Mode guidance is rendered before MCP, matching upstream order;
-//! MCP instructions and tool schemas are neither trimmed nor charged against
-//! AGENTS limits.
+//! strings. MCP instructions and tool schemas are neither trimmed nor charged
+//! against AGENTS limits.
 //!
 //! Every user-facing agent carries the engineering rules in `system[0]`.
 //! Hidden, role-scoped calls such as title generation, dreamer, checkpoint
@@ -33,7 +32,6 @@ pub(crate) struct WorkflowPromptAssembler;
 
 impl WorkflowPromptAssembler {
     pub(crate) fn assemble(
-        codemode_catalog: Option<&str>,
         mcp_instructions: Option<&str>,
         skills: Option<(Vec<SkillSummary>, CatalogPolicy)>,
         instructions: ObservedValue,
@@ -41,15 +39,6 @@ impl WorkflowPromptAssembler {
         environment: &str,
     ) -> Vec<Observed> {
         vec![
-            Observed {
-                key: KEY_CODEMODE,
-                value: match codemode_catalog.filter(|catalog| !catalog.trim().is_empty()) {
-                    Some(catalog) => ObservedValue::Present(SourceValue::CodeMode {
-                        catalog: catalog.to_owned(),
-                    }),
-                    None => ObservedValue::Removed,
-                },
-            },
             Observed {
                 key: KEY_MCP,
                 value: match mcp_instructions {
@@ -160,23 +149,13 @@ fn tool_guidance(tools: &[(&str, Option<&'static str>)]) -> String {
     rendered
 }
 
-/// Upstream `core/codemode` (`packages/core/src/codemode/instructions.ts`):
-/// first in combine order so catalog guidance stays a shared prompt-cache
-/// prefix ahead of MCP and skill guidance.
-pub(crate) const KEY_CODEMODE: &str = "core/codemode";
+/// Upstream `core/mcp-guidance` is the first dynamic source, followed by
+/// skills, project instructions, date, and environment.
 pub(crate) const KEY_MCP: &str = "core/mcp-guidance";
 pub(crate) const KEY_SKILLS: &str = "core/skill-guidance";
 pub(crate) const KEY_INSTRUCTIONS: &str = "core/instructions";
 pub(crate) const KEY_DATE: &str = "core/date";
 pub(crate) const KEY_ENVIRONMENT: &str = "core/environment";
-
-/// The execute definition owns the JSON/code boundary and sandbox rules.
-/// Here only the set of tools additionally available to scripts is dynamic.
-fn render_code_mode(catalog: &str, notice: &str) -> String {
-    format!(
-        "{notice}# Code Mode catalog\n\nAll advertised tools can be called directly. Only these tools are also available to `execute` scripts:\n{catalog}"
-    )
-}
 
 /// Catalog policy is owned by `ox_tools::skill_prompt::SkillsPromptAssembler`.
 /// Soft description target including the preamble, hints and wrapper: at
@@ -230,11 +209,6 @@ fn admit_rendered_bytes(key: &str, bytes: usize) -> Result<(), BudgetExceeded> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum SourceValue {
-    /// The default Code Mode catalog: invariant instructions plus one line per
-    /// scriptable tool, derived from the live registry on every observation.
-    CodeMode {
-        catalog: String,
-    },
     /// The instruction file list (global first, then project), upstream
     /// `instruction-discovery.ts`.
     Files {
@@ -295,10 +269,9 @@ pub(crate) struct Observed {
     pub value: ObservedValue,
 }
 
-/// Gather this step's sources in upstream combine order
-/// (`session/context.ts:211`): Code Mode, MCP, skills, AGENTS.md, date,
-/// environment. An empty or absent catalog means no tools are scriptable;
-/// a pure text source has no transient failure, so it is never `Unavailable`.
+/// Gather this step's sources in upstream combine order: MCP, skills,
+/// AGENTS.md, date, and environment. A pure text source has no transient
+/// failure, so it is never `Unavailable`.
 ///
 /// `project_root` bounds the AGENTS.md ancestor walk (global, then the
 /// session directory nearest → farthest up to the root); `None` degenerates
@@ -307,7 +280,6 @@ pub(crate) fn gather(
     directory: &Path,
     home: &Path,
     project_root: Option<&Path>,
-    codemode_catalog: Option<&str>,
     mcp_instructions: Option<&str>,
     discovery: bool,
 ) -> Result<Vec<Observed>, BudgetExceeded> {
@@ -331,14 +303,8 @@ pub(crate) fn gather(
     let skills = (!skills.is_empty()).then_some((skills, policy));
     let date = local_date(ox_schema::id::now_millis(), &jiff::tz::TimeZone::system());
     let environment = env_block(directory, &ox_core::config::user_home());
-    let sources = WorkflowPromptAssembler::assemble(
-        codemode_catalog,
-        mcp_instructions,
-        skills,
-        agents,
-        &date,
-        &environment,
-    );
+    let sources =
+        WorkflowPromptAssembler::assemble(mcp_instructions, skills, agents, &date, &environment);
     for source in &sources {
         if source.key == KEY_INSTRUCTIONS
             && let ObservedValue::Present(value) = &source.value
@@ -366,7 +332,6 @@ pub(crate) fn render_initial(sources: &[Observed]) -> String {
 /// Upstream per-source `initial` renderers.
 pub(crate) fn initial_text(value: &SourceValue) -> String {
     match value {
-        SourceValue::CodeMode { catalog } => render_code_mode(catalog, ""),
         SourceValue::Mcp { block } => block.clone(),
         SourceValue::Skills { skills, policy } => {
             SkillsPromptAssembler::render_catalog(skills, *policy)
@@ -386,7 +351,6 @@ pub(crate) fn initial_text(value: &SourceValue) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InjectionSizes {
     pub system0_bytes: usize,
-    pub codemode_bytes: usize,
     pub mcp_bytes: usize,
     pub skills_bytes: usize,
     pub instructions_bytes: usize,
@@ -407,7 +371,7 @@ pub(crate) struct InjectionSizes {
 /// Measure this step's injection surface. Each source is measured by the
 /// length of the bytes its own renderer emits ([`initial_text`]), i.e. exactly
 /// what system[1] shows for it; bytes are never re-serialized separately. The
-/// six named fields cover the six keyed sources; a source added later without
+/// five named fields cover the five keyed sources; a source added later without
 /// a field still counts toward `total_bytes`.
 pub(crate) fn injection_sizes(
     observed: &[Observed],
@@ -416,7 +380,6 @@ pub(crate) fn injection_sizes(
 ) -> InjectionSizes {
     let mut sizes = InjectionSizes {
         system0_bytes: system_static_len,
-        codemode_bytes: 0,
         mcp_bytes: 0,
         skills_bytes: 0,
         instructions_bytes: 0,
@@ -442,7 +405,6 @@ pub(crate) fn injection_sizes(
             ObservedValue::Removed | ObservedValue::Unavailable => 0,
         };
         match source.key {
-            KEY_CODEMODE => sizes.codemode_bytes = bytes,
             KEY_MCP => sizes.mcp_bytes = bytes,
             KEY_SKILLS => sizes.skills_bytes = bytes,
             KEY_INSTRUCTIONS => sizes.instructions_bytes = bytes,
@@ -490,10 +452,6 @@ pub(crate) fn changed_text(value: &SourceValue, previous: Option<&SourceValue>) 
             },
             Some(SourceValue::Skills { skills: before, .. }),
         ) => render_catalog_update(before, after, *policy),
-        (SourceValue::CodeMode { catalog }, _) => render_code_mode(
-            catalog,
-            "This catalog supersedes all previous Code Mode instructions.\n",
-        ),
         (SourceValue::Mcp { block }, Some(_)) => format!(
             "The available MCP server instructions have changed. This list supersedes the previous one.\n{block}"
         ),
@@ -505,10 +463,6 @@ pub(crate) fn changed_text(value: &SourceValue, previous: Option<&SourceValue>) 
 /// not deliverable (date/env are always present).
 pub(crate) fn removed_text(key: &str) -> Option<String> {
     match key {
-        KEY_CODEMODE => Some(
-            "The Code Mode catalog is no longer available. Ignore previous Code Mode instructions and use direct tool calls."
-                .to_owned(),
-        ),
         KEY_MCP => Some("MCP server instructions are no longer available.".to_owned()),
         KEY_SKILLS => Some(
             "No skills are currently listed for automatic use. Ignore previous skill listings."
@@ -659,7 +613,7 @@ fn render_external_dynamic(
     home: &Path,
     project_root: Option<&Path>,
 ) -> Result<String, BudgetExceeded> {
-    let observed: Vec<Observed> = gather(directory, home, project_root, None, None, false)?
+    let observed: Vec<Observed> = gather(directory, home, project_root, None, false)?
         .into_iter()
         .filter(|item| matches!(item.key, KEY_INSTRUCTIONS | KEY_DATE | KEY_ENVIRONMENT))
         .collect();

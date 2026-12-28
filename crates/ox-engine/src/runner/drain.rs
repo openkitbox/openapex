@@ -48,7 +48,6 @@ use ox_schema::message::{CompactionReason, Message};
 use ox_schema::permission::Rule;
 use ox_schema::support::{FinishReason, ModelRef, SessionError};
 use ox_tools::agent::Agent;
-use ox_tools::execute;
 
 use super::ToolRegistry;
 use super::compaction;
@@ -259,9 +258,9 @@ impl DrainCtx {
     /// large skills tree must stall this turn, not every actor sharing the
     /// worker thread. The MCP block is read first, on the executor: it is a
     /// memory snapshot, and the hub is not `'static`-movable.
-    /// The Code Mode catalog is read from the same registry that supplies this
-    /// step's tool definitions, before the blocking move, so it is one snapshot
-    /// and never a cached second list.
+    /// The Code Mode catalog is no longer injected into system instructions;
+    /// execute remains a separate tool definition for the later compatibility
+    /// decision.
     ///
     /// The gather runs on the anchor's canonical directory, not
     /// `self.directory`: the instruction chain and the repository root share
@@ -271,7 +270,6 @@ impl DrainCtx {
         let directory = self.directory.clone();
         let home = self.home.clone();
         let anchor = self.instruction_root.clone();
-        let catalog = code_mode_catalog(&self.tools);
         let mcp_instructions = self.mcp.instructions_block(&self.tools);
         let discovery = self.tools.get("capability_search").is_some();
         tokio::task::spawn_blocking(move || {
@@ -280,7 +278,6 @@ impl DrainCtx {
                 &directory,
                 &home,
                 project_root.as_deref(),
-                catalog.as_deref(),
                 mcp_instructions.as_deref(),
                 discovery,
             )
@@ -289,21 +286,6 @@ impl DrainCtx {
         .map_err(|error| anyhow::anyhow!("instruction observation task failed: {error}"))?
         .map_err(Into::into)
     }
-}
-
-/// Only the scriptable subset needs listing; the request already carries
-/// every visible tool's description and parameter schema.
-fn code_mode_catalog(tools: &ToolRegistry) -> Option<String> {
-    tools.get("execute")?;
-    let mut catalog = String::new();
-    for name in execute::scriptable_names(tools) {
-        if !catalog.is_empty() {
-            catalog.push('\n');
-        }
-        catalog.push_str("- ");
-        catalog.push_str(name);
-    }
-    (!catalog.is_empty()).then_some(catalog)
 }
 
 /// Run drains until the inbox is quiet, a control interrupts, or a turn

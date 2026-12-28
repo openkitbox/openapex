@@ -370,42 +370,17 @@ fn assert_tool_contract(body: &str) {
     for phrase in ["plain JavaScript", "schema", "Promise.allSettled"] {
         assert!(execute.contains(phrase), "missing {phrase}: {execute}");
     }
-    let read = tools
-        .iter()
-        .find(|tool| tool["function"]["name"] == "read")
-        .expect("missing read tool")["function"]["description"]
-        .as_str()
-        .expect("read description");
-    let prefix = read.lines().next().expect("read description");
-    assert_catalog(
-        request["messages"].as_array().expect("model messages"),
-        prefix,
-    );
+    assert_no_code_mode_catalog(request["messages"].as_array().expect("model messages"));
 }
 
-fn assert_catalog(messages: &[Value], read_description: &str) {
-    let catalog = messages
-        .iter()
-        .filter(|message| message["role"] == "system")
-        .filter_map(|message| message["content"].as_str())
-        .find_map(|content| content.strip_prefix("# Code Mode catalog\n\n"))
-        .expect("Code Mode catalog in system instructions");
-    let block = catalog.split("\n\n").next().expect("script subset");
+fn assert_no_code_mode_catalog(messages: &[Value]) {
     assert!(
-        !block.contains(read_description),
-        "duplicate read description"
-    );
-    assert!(
-        !block.contains("Promise.allSettled"),
-        "duplicate sandbox guidance"
-    );
-    assert!(block.contains("can be called directly"), "{block}");
-    assert!(block.lines().any(|line| line == "- read"), "{block}");
-    assert!(
-        !block
-            .lines()
-            .any(|line| matches!(line, "- shell" | "- execute")),
-        "{block}"
+        messages
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .filter_map(|message| message["content"].as_str())
+            .all(|content| !content.contains("# Code Mode catalog")),
+        "Code Mode catalog must not be injected into system instructions"
     );
 }
 

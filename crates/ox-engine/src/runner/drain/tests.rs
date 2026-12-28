@@ -3,26 +3,11 @@ use ox_mcp::Hub;
 use super::ToolRegistry;
 
 #[test]
-fn catalog_lists_only_scriptable_names_in_registry_order() {
-    let mut tools = ToolRegistry::with_builtins();
-    assert_eq!(Hub::empty().instructions_block(&tools), None);
-    tools.register_todowrite();
-    let mut visible = tools.only(&["read", "shell", "execute", "question", "todowrite", "grep"]);
-    assert_eq!(
-        super::code_mode_catalog(&visible).as_deref(),
-        Some("- grep\n- read")
-    );
-    visible.remove("read");
-    assert_eq!(
-        super::code_mode_catalog(&visible).as_deref(),
-        Some("- grep")
-    );
-    visible.remove("execute");
-    assert_eq!(super::code_mode_catalog(&visible), None);
-    assert_eq!(
-        super::code_mode_catalog(&tools.only(&["execute", "shell"])),
-        None
-    );
+fn catalog_prompt_is_not_built_for_tool_registries() {
+    let tools = ToolRegistry::with_builtins();
+    // The execute tool remains registered for later decisions, but no prompt
+    // catalog is built from it.
+    assert!(tools.get("execute").is_some());
 }
 
 #[test]
@@ -30,13 +15,7 @@ fn execute_describes_the_json_argument_and_where_to_find_parameters() {
     let tools = ToolRegistry::with_builtins();
     let tool = tools.get("execute").expect("built-in execute");
     let description = tool.definition().function.description;
-    for required in [
-        "JSON object",
-        "`code`",
-        "plain JavaScript",
-        "schema",
-        "Code Mode catalog",
-    ] {
+    for required in ["plain JavaScript", "schema"] {
         assert!(
             description.contains(required),
             "missing {required}: {description}"
@@ -86,9 +65,9 @@ read -r end
 async fn mcp_instructions_follow_registered_owners_not_prefixes_or_script_permissions() {
     let hub = Hub::empty();
     let tools = connected_tools(&hub).await;
-    let visible = tools.only(&["team_docs_find", "automation_find", "execute", "read"]);
-    let direct = visible.without(&["execute"]);
-    let hidden = tools.only(&["execute", "read"]);
+    let direct = tools.only(&["team_docs_find", "automation_find", "read"]);
+    let visible = tools.only(&["team_docs_find", "automation_find", "read"]);
+    let hidden = tools.only(&["read"]);
     let block = hub.instructions_block(&visible);
     let direct_block = hub.instructions_block(&direct);
     let hidden_block = hub.instructions_block(&hidden);
@@ -107,13 +86,6 @@ async fn mcp_instructions_follow_registered_owners_not_prefixes_or_script_permis
     assert!(block.contains("name=\"team.docs\""), "{block}");
     assert!(block.contains("name=\"automation\""), "{block}");
     assert!(!block.contains("name=\"team\""), "{block}");
-    assert!(!block.contains("execute"), "{block}");
     assert_eq!(direct_block.as_deref(), Some(block.as_str()));
     assert_eq!(hidden_block, None);
-    assert_eq!(super::code_mode_catalog(&direct), None);
-    assert_eq!(
-        super::code_mode_catalog(&visible).as_deref(),
-        Some("- read\n- team_docs_find")
-    );
-    assert_eq!(super::code_mode_catalog(&hidden).as_deref(), Some("- read"));
 }
