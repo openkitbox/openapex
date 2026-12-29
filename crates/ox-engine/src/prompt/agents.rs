@@ -74,7 +74,8 @@ const DESIGNER_SYSTEM: &str = concat!(
 
 const SCOPE_LOCK: &str = concat!(
     "\n# Scope lock\n",
-    "The user request and approved design define the task boundary. General engineering standards constrain that boundary; they do not create new product requirements, architecture work, refactors, settings, tests, or review blockers outside it. A review recommendation never changes the approved task.\n",
+    "The user request and approved design define the task boundary. The approved design is a closed contract: do not add behavior that the approved design does not explicitly define. General engineering standards constrain that boundary; they do not create new product requirements, architecture work, refactors, settings, tests, or review blockers outside it. A review recommendation never changes the approved task.\n",
+    "If implementation reveals an undefined scenario, boundary, failure policy, state transition, or other design gap, stop editing and report `DESIGN_GAP`. Do not implement it as a direct-effect fix, robustness improvement, safety measure, or completeness improvement. Only an implementation defect that directly maps to an approved criterion may be fixed in the current task.\n",
     "A scope change requires Apex adjudication, an updated plan with user approval, and a new explicit assignment; do not implement it implicitly.\n",
 );
 

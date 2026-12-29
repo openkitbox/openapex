@@ -135,6 +135,22 @@ fn review_scope_applies_to_dispatch_and_both_reviewers() {
 }
 
 #[test]
+fn implementation_treats_the_approved_design_as_a_closed_contract() {
+    for id in ["apex", "general"] {
+        let text = prompt::system_static(&[], agent::get(id).unwrap());
+        for rule in [
+            "The approved design is a closed contract",
+            "do not add behavior that the approved design does not explicitly define",
+            "stop editing and report `DESIGN_GAP`",
+            "Do not implement it as a direct-effect fix, robustness improvement, safety measure, or completeness improvement",
+            "Only an implementation defect that directly maps to an approved criterion may be fixed",
+        ] {
+            assert!(text.contains(rule), "{id} missing {rule}");
+        }
+    }
+}
+
+#[test]
 fn designer_does_not_receive_engineering_rules() {
     let text = prompt::system_static(&[], agent::get("designer").unwrap());
     assert!(!text.contains("# Engineering standards"));
