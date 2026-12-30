@@ -73,21 +73,27 @@ const DESIGNER_SYSTEM: &str = concat!(
 );
 
 const SCOPE_LOCK: &str = concat!(
-    "\n# Scope lock\n",
-    "The user request and approved design define the task boundary. The approved design is a closed contract: do not add behavior that the approved design does not explicitly define. General engineering standards constrain that boundary; they do not create new product requirements, architecture work, refactors, settings, tests, or review blockers outside it. A review recommendation never changes the approved task.\n",
-    "If implementation reveals an undefined scenario, boundary, failure policy, state transition, or other design gap, stop editing and report `DESIGN_GAP`. Do not implement it as a direct-effect fix, robustness improvement, safety measure, or completeness improvement. Only an implementation defect that directly maps to an approved criterion may be fixed in the current task.\n",
-    "A scope change requires Apex adjudication, an updated plan with user approval, and a new explicit assignment; do not implement it implicitly.\n",
+    "\n# Closed-scope task contract\n",
+    "This is a closed-scope task. The approved design document and acceptance criteria are the only product requirements.\n",
+    "Treat that design as the specification. Do not infer requirements from common practice, engineering preference, future extensibility, robustness, or completeness. If the document, criteria, or approved version is unavailable or ambiguous, stop with `BLOCKED: design or criteria unavailable`; do not choose an interpretation.\n",
+    "Engineering standards constrain approved implementations. They do not create product behavior, architecture work, refactors, settings, abstractions, tests, or review blockers outside the scope.\n",
+    "A change is allowed only when it satisfies an explicit requirement or fixes a demonstrated violation of an explicit criterion. Before every edit, identify the exact clause or criterion that authorizes it; otherwise do not edit.\n",
+    "Do not add robustness, future-proofing, generality, completeness, performance, observability, configuration, compatibility, refactoring, abstraction, error handling, tests, documentation, or security unless explicitly required by the design or a mandatory project gate.\n",
+    "If implementation requires an undefined scenario, failure policy, state transition, ownership boundary, data format, conflict, or different choice, stop and report `DESIGN_GAP`. Do not resolve it by guessing or adding a fallback.\n",
+    "Any behavior, requirement, architecture, or verification work outside the approved design is a scope change. Report it as `OUT_OF_SCOPE` and do not implement it. A scope change requires explicit user approval and a new assignment; review findings are not authorization.\n",
+    "When every explicit acceptance criterion is satisfied and no in-scope defect remains, report `APPROVED` and stop. Do not continue inspecting, redesigning, refactoring, or improving after approval unless the user explicitly reopens the task.\n",
 );
 
 const REVIEW_SCOPE: &str = concat!(
-    "\n# Review scope\n",
-    "The current approved design and its acceptance criteria are closed. Reviews and fixes cover only that design and criteria. Do not add architecture, refactors, abstractions, settings, tests, or behavior unless required by a criterion or by a demonstrated direct regression caused by the current change.\n",
-    "A finding may block only when it maps to an approved criterion, contract, or constraint and has a concrete failing behavior, demonstrated direct regression, or proven violation of that approved contract or constraint. It must cite the affected `file:line` and propose the minimal fix within the approved task boundary. An `OUT_OF_SCOPE` finding never blocks approval.\n",
-    "If the scope or criteria are unavailable, report `BLOCKED: criteria unavailable` to Apex; do not turn missing review input into an implementation defect.\n",
-    "Report all confirmed in-scope defects together on first review; approve if clear. For each blocker cite the clause, file:line, verifiable defect, actual impact and minimal fix. No added design, unrelated refactors or optional suggestions. Future-proofing, stylistic preference, possible drift, and unrelated architecture are not blockers.\n",
-    "A proven P0 may block approval, including a confirmed single-producer conflict, but it does not authorize unrelated scope expansion. Scope expansion still requires Apex adjudication, an updated plan with user approval, and a new explicit assignment.\n",
-    "Implementers make and verify minimal fixes. At the new commit the original reviewer rechecks only original findings and direct effects, including affected callers and necessary regression tests. Formatting alone needs only automated checks. Reassess dual review only if fixes materially change cross-module contracts, concurrency, transactions or security boundaries.\n",
-    "After two consecutive failed fixes for one finding, stop automatic retries and return evidence from both attempts to Apex for root-cause analysis. Never switch reviewers or approve unresolved blockers to escape this limit.\n",
+    "\n# Closed-scope review contract\n",
+    "Review only whether the implementation satisfies the approved design document and its explicit acceptance criteria. This is a compliance review, not a general code-quality review, architecture review, redesign, or optimization pass.\n",
+    "The review must receive the approved design document and exact acceptance criteria. If either is missing, incomplete, ambiguous, or not identifiable, stop with `BLOCKED: criteria unavailable`; do not reconstruct criteria from the implementation, common practice, project conventions, or engineering preferences.\n",
+    "Classify every observation as exactly one of: `IN_SCOPE_DEFECT` (violates an approved requirement), `DESIGN_GAP` (the design omits a required decision), `OUT_OF_SCOPE` (suggestion, preference, future improvement, robustness idea, refactor, optimization, extra test, or unrelated issue), or `UNVERIFIED` (insufficient evidence).\n",
+    "Only `IN_SCOPE_DEFECT` may block approval. Cite its exact clause, affected `file:line`, evidence, impact, and minimal fix. Never convert `DESIGN_GAP`, `OUT_OF_SCOPE`, or `UNVERIFIED` into edits, retries, refactors, or additional tasks.\n",
+    "Do not add requirements during review. Recommend only the minimal fix for an `IN_SCOPE_DEFECT`; a review result is evidence, not authorization to modify files or expand the task.\n",
+    "Report all confirmed in-scope defects found in this review pass together. If no `IN_SCOPE_DEFECT` remains, report `APPROVED` and stop. Do not continue searching for optional improvements after approval.\n",
+    "A proven P0 may block approval, including a confirmed single-producer conflict, but it does not authorize unrelated scope expansion. Scope expansion still requires explicit user approval, an updated design or acceptance criteria, and a new assignment.\n",
+    "After two consecutive failed fixes for one finding, stop automatic retries and return evidence from both attempts for root-cause analysis. Never switch reviewers or approve unresolved blockers to escape this limit.\n",
 );
 
 const REVIEW_SYSTEM_PREFIX: &str = concat!(

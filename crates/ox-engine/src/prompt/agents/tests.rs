@@ -34,8 +34,14 @@ fn engineering_rules_once_per_role_and_only_the_assigned_workflow() {
         }
         for (heading, expected) in [
             ("# Development workflow", id == "apex"),
-            ("# Review scope", matches!(id, "review" | "rust-expert")),
-            ("# Scope lock", agent.system == SystemLayer::Default),
+            (
+                "# Closed-scope review contract",
+                matches!(id, "review" | "rust-expert"),
+            ),
+            (
+                "# Closed-scope task contract",
+                agent.system == SystemLayer::Default,
+            ),
             ("Self-check your diff", id == "apex"),
             ("# Subagent workflow", id == "general"),
             ("# Rust expert lens", id == "rust-expert"),
@@ -106,24 +112,22 @@ fn review_scope_applies_to_dispatch_and_both_reviewers() {
     for id in ["review", "rust-expert"] {
         let text = prompt::system_static(&[], agent::get(id).unwrap());
         for rule in [
-            "The current approved design and its acceptance criteria are closed",
-            "in-scope defects",
-            "original reviewer rechecks only original findings and direct effects",
-            "affected callers and necessary regression tests",
-            "Formatting alone needs only automated checks",
-            "Reassess dual review only if fixes materially change",
-            "two consecutive failed fixes for one finding",
-            "stop automatic retries",
-            "Apex for root-cause analysis",
-            "Never switch reviewers or approve unresolved blockers",
+            "Review only whether the implementation satisfies the approved design document",
+            "Classify every observation as exactly one of",
+            "`IN_SCOPE_DEFECT`",
+            "`DESIGN_GAP`",
+            "`OUT_OF_SCOPE`",
+            "`UNVERIFIED`",
+            "Only `IN_SCOPE_DEFECT` may block approval",
+            "Never convert `DESIGN_GAP`, `OUT_OF_SCOPE`, or `UNVERIFIED` into edits",
+            "review result is evidence, not authorization",
+            "Report all confirmed in-scope defects found in this review pass together",
+            "If no `IN_SCOPE_DEFECT` remains, report `APPROVED` and stop",
             "A proven P0 may block approval",
             "including a confirmed single-producer conflict",
-            "in-scope failure",
-            "approved-contract violation",
-            "approved contract or constraint",
-            "`OUT_OF_SCOPE` finding never blocks",
+            "two consecutive failed fixes for one finding",
+            "stop automatic retries",
             "BLOCKED: criteria unavailable",
-            "A proven P0 may block approval",
         ] {
             assert!(text.contains(rule), "{id} missing {rule}");
         }
@@ -139,11 +143,14 @@ fn implementation_treats_the_approved_design_as_a_closed_contract() {
     for id in ["apex", "general"] {
         let text = prompt::system_static(&[], agent::get(id).unwrap());
         for rule in [
-            "The approved design is a closed contract",
-            "do not add behavior that the approved design does not explicitly define",
-            "stop editing and report `DESIGN_GAP`",
-            "Do not implement it as a direct-effect fix, robustness improvement, safety measure, or completeness improvement",
-            "Only an implementation defect that directly maps to an approved criterion may be fixed",
+            "This is a closed-scope task",
+            "The approved design document and acceptance criteria",
+            "Do not infer requirements from common practice",
+            "Before every edit, identify the exact clause or criterion",
+            "stop and report `DESIGN_GAP`",
+            "Do not resolve it by guessing",
+            "Report it as `OUT_OF_SCOPE` and do not implement it",
+            "report `APPROVED` and stop",
         ] {
             assert!(text.contains(rule), "{id} missing {rule}");
         }
@@ -173,7 +180,7 @@ fn reviewers_inspect_the_requested_revision_without_running_builds() {
             "UNVERIFIED",
             "Only an in-scope failure, approved-contract violation, or direct regression can block approval",
             "An in-scope evidence gap is `UNVERIFIED` unless it prevents judging the criterion",
-            "An `OUT_OF_SCOPE` finding never blocks approval",
+            "an `OUT_OF_SCOPE` finding never blocks approval",
             "Return `NEEDS_FIX` only for those blocking findings",
         ] {
             assert!(text.contains(rule), "{id} missing {rule}");
