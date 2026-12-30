@@ -221,7 +221,7 @@ pub(crate) fn authorize_scope(
 ) -> Result<(), ToolOutput> {
     let criterion = required_str(tool, input, "criterion")?;
     ctx.registry
-        .scope_gate()
+        .scope_gate_for(&ctx.session_id)
         .authorize(Some(criterion))
         .map_err(|error| fail(crate::scope::criterion_error(error)))
 }

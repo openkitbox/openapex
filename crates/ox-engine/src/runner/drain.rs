@@ -55,6 +55,7 @@ use super::empty_input::{EmptyInputGuard, EmptyInputVerdict};
 use super::loop_guard::{LoopGuard, Verdict};
 use super::output_budget::ReliefActive;
 use super::resolve_selection;
+use super::review_gate::{self, ReviewGateOutcome};
 use super::step::usage::CacheLedger;
 use super::unknown_error;
 
@@ -382,6 +383,19 @@ pub(crate) async fn drain(
                 });
             }
             Item::User { .. } | Item::Synthetic { .. } => {
+                if let Item::Synthetic { payload, .. } = &next.item {
+                    let gate_outcome = review_gate::consume(ctx, payload, token).await;
+                    match gate_outcome {
+                        ReviewGateOutcome::Closed => {
+                            if let Err(error) = deliver(ctx, &next.id).await {
+                                return DrainOutcome::Failed(unknown_error(error.to_string()));
+                            }
+                            return DrainOutcome::Complete;
+                        }
+                        ReviewGateOutcome::Interrupted => return DrainOutcome::Interrupted,
+                        ReviewGateOutcome::Approved | ReviewGateOutcome::NotApplicable => {}
+                    }
+                }
                 let promotable = if entering && !continuing {
                     scope
                 } else {

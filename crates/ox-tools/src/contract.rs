@@ -438,8 +438,8 @@ pub struct ToolRegistry {
     /// Optional host for nested `execute` calls, shared with every derived
     /// registry through the slot below.
     execute_host: ExecuteHostSlot,
-    /// One runtime scope authority shared by every derived registry.
-    scope_gate: crate::scope::ScopeGate,
+    /// Runtime scope authorities keyed by session and shared by derived registries.
+    scope_gates: Arc<std::sync::Mutex<std::collections::HashMap<String, crate::scope::ScopeGate>>>,
 }
 
 impl ToolRegistry {
@@ -455,10 +455,14 @@ impl ToolRegistry {
         self.execute_host.set(host);
     }
 
-    /// The one scope authority used by all workspace mutation tools.
+    /// The session scope authority used by workspace mutation tools.
     #[must_use]
-    pub fn scope_gate(&self) -> &crate::scope::ScopeGate {
-        &self.scope_gate
+    pub fn scope_gate_for(&self, session_id: &str) -> crate::scope::ScopeGate {
+        let mut gates = self
+            .scope_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates.entry(session_id.to_owned()).or_default().clone()
     }
 
     /// Read live owners before the caller reads durable pending completions.
@@ -524,7 +528,7 @@ impl ToolRegistry {
             files: Arc::clone(&self.files),
             live_tool_metadata: Arc::clone(&self.live_tool_metadata),
             execute_host: self.execute_host.clone(),
-            scope_gate: self.scope_gate.clone(),
+            scope_gates: Arc::clone(&self.scope_gates),
         }
     }
 
@@ -550,7 +554,7 @@ impl ToolRegistry {
             files: Arc::clone(&self.files),
             live_tool_metadata: Arc::clone(&self.live_tool_metadata),
             execute_host: self.execute_host.clone(),
-            scope_gate: self.scope_gate.clone(),
+            scope_gates: Arc::clone(&self.scope_gates),
         }
     }
 
