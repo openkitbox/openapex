@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::review::ReviewReport;
 use ox_core::text;
 use ox_schema::inbox::{Delivery, Item, SyntheticPayload};
 use ox_schema::message::{AssistantContent, IdleOutcome, Message};
@@ -269,6 +270,14 @@ pub(super) fn completion_item(spec: NoticeSpec<'_>) -> Item {
     ];
     if spec.backfilled {
         metadata.push(("backfilled", json!(true)));
+    }
+    if let Some(report) = ReviewReport::parse(spec.text) {
+        metadata.push(("reviewVerdict", json!(report.verdict)));
+        metadata.push(("reviewClassifications", json!(report.classifications)));
+        metadata.push((
+            "blocksImplementation",
+            json!(report.blocks_implementation()),
+        ));
     }
     let record_map: Record = metadata
         .into_iter()

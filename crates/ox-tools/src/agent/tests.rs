@@ -1,4 +1,4 @@
-use super::{Mode, get, get_ignore_ascii_case};
+use super::{Mode, REVIEW_TOOLS, Tools, get, get_ignore_ascii_case};
 
 #[test]
 fn get_ignore_ascii_case_normalizes_case_and_outer_whitespace() {
@@ -37,4 +37,13 @@ fn exact_get_remains_case_sensitive_and_untrimmed() {
         "exact get must stay case-sensitive"
     );
     assert!(get(" explore ").is_none(), "exact get must not trim");
+}
+
+#[test]
+fn review_agents_have_no_shell_tool() {
+    assert!(!REVIEW_TOOLS.contains(&"shell"));
+    let Tools::Only(names) = get("review").unwrap().tools else {
+        panic!("review must use an explicit allow-list");
+    };
+    assert!(!names.contains(&"shell"));
 }

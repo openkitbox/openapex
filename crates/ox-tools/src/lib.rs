@@ -39,6 +39,8 @@ pub mod live_tool_metadata;
 pub mod patch;
 pub mod question;
 pub mod read;
+pub mod review;
+pub mod scope;
 pub mod session_ops;
 pub mod shell;
 pub mod skill;
@@ -210,6 +212,19 @@ pub fn invalid_arguments(tool: &str, issues: &[(&str, String)], input: &Value) -
 // Input field extraction (missing/wrong-typed fields become the upstream
 // invalid-arguments failure)
 // ---------------------------------------------------------------------------
+
+/// A required string field.
+pub(crate) fn authorize_scope(
+    ctx: &crate::contract::ToolContext,
+    tool: &str,
+    input: &Value,
+) -> Result<(), ToolOutput> {
+    let criterion = required_str(tool, input, "criterion")?;
+    ctx.registry
+        .scope_gate()
+        .authorize(Some(criterion))
+        .map_err(|error| fail(crate::scope::criterion_error(error)))
+}
 
 /// A required string field.
 pub fn required_str<'a>(tool: &str, input: &'a Value, key: &str) -> Result<&'a str, ToolOutput> {

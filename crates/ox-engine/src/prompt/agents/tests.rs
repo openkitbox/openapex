@@ -169,7 +169,7 @@ fn reviewers_inspect_the_requested_revision_without_running_builds() {
     for id in ["review", "rust-expert"] {
         let text = prompt::system_static(&[], agent::get(id).unwrap());
         for rule in [
-            "Open with `APPROVED`, `NEEDS_FIX`, or `BLOCKED: criteria unavailable`",
+            "The first line must be exactly `REVIEW_VERDICT: APPROVED`, `REVIEW_VERDICT: NEEDS_FIX`, or `REVIEW_VERDICT: BLOCKED: criteria unavailable`",
             "do not classify missing input as an implementation defect",
             "read-only",
             "no writes, commits, worktrees, delegation, builds, tests or artifacts",

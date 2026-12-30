@@ -29,8 +29,15 @@ impl Tool for WriteTool {
                 vec![
                     ("path", param("string", "Path to the file to write to")),
                     ("content", param("string", "Content to write to the file")),
+                    (
+                        "criterion",
+                        param(
+                            "string",
+                            "The approved acceptance criterion authorizing this write",
+                        ),
+                    ),
                 ],
-                &["path", "content"],
+                &["path", "content", "criterion"],
             ),
         )
     }
@@ -45,6 +52,9 @@ impl Tool for WriteTool {
 }
 
 fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
+    if let Err(output) = super::authorize_scope(ctx, "write", input) {
+        return output;
+    }
     let path = match required_str("write", input, "path") {
         Ok(path) => path,
         Err(output) => return output,

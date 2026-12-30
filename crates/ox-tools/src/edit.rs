@@ -65,8 +65,15 @@ impl Tool for EditTool {
                             "Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false.",
                         ),
                     ),
+                    (
+                        "criterion",
+                        param(
+                            "string",
+                            "The approved acceptance criterion authorizing this edit",
+                        ),
+                    ),
                 ],
-                &["path", "oldString", "newString"],
+                &["path", "oldString", "newString", "criterion"],
             ),
         )
     }
@@ -81,6 +88,9 @@ impl Tool for EditTool {
 }
 
 fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
+    if let Err(output) = super::authorize_scope(ctx, "edit", input) {
+        return output;
+    }
     let path = match required_str("edit", input, "path") {
         Ok(path) => path,
         Err(output) => return output,

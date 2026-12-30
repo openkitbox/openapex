@@ -148,27 +148,11 @@ pub const AUTOMATION_TOOLS: Tools = Tools::Only(&[
 
 /// The toolset of the `review` and `rust-expert` agents.
 ///
-/// Rule: the read paths ([`READ_ONLY_TOOLS`] without the three `ctx_*` writers)
-/// plus `shell` for read-only inspection of the requested revision (`git show`,
-/// `git log`, `git diff`). Verification runs belong to the implementer.
-///
-/// Keeping `shell` is a **named gap, not a guarantee**. The prompt forbids
-/// writes and running the reviewed code, but enforcement would need a sandbox
-/// (`.ox/plans/2026-10-24-codex-sandboxing-port-analysis.md`). What this set
-/// does buy is a read constraint by instruction plus the absence of the
-/// structured writers: `write`, `edit`, and `patch` are not here, and neither
-/// are `ctx_memory`, `ctx_note`, `ctx_reduce` (the review agent must not write
-/// memories or notes), `todowrite` (parent-facing plan state), `subagent` (a
-/// reviewer must not dispatch the work it judges), `question` (no UI watches a
-/// child), or any MCP tool, whose side effects cannot be judged statically.
-///
-/// One side effect is left on purpose: `ctx_search` records `last_used_at` by
-/// calling `record_use`, the tool entry being
-/// `crates/ox-engine/src/mctx/search.rs` and the row UPDATE living in
-/// `crates/ox-engine/src/mctx/memory/memories.rs`, whose `last_used_at` field is
-/// documented as "a selection tiebreak only: recording a use is neither a write
-/// nor a verification". It cannot change fact text, so the memory read path
-/// stays.
+/// Reviewers receive only non-mutating search, read, and skill capabilities.
+/// Workspace shell access is intentionally absent: inspection must use the
+/// registered read tools, and the review prompt cannot grant a runtime tool.
+/// The structured writers, context writers, task state, subagent dispatch, and
+/// MCP tools are absent as well.
 ///
 /// Enforcement is registry membership: `ToolRegistry::only`
 /// (`crates/ox-tools/src/contract.rs`) filters by name, and calling a name
@@ -180,7 +164,6 @@ pub(crate) const REVIEW_TOOLS: &[&str] = &[
     "glob",
     "grep",
     "read",
-    "shell",
     "skill",
     "webfetch",
 ];
@@ -247,12 +230,11 @@ static GENERAL_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
 
 /// Read-only agents: upstream's explore rules (`plugin/agent.ts:74-93`), with
 /// `skill` added for ox's own read-only skill loader. `review`, `rust-expert`
-/// and `designer` use the same set: their toolsets are subsets of these
-/// capabilities plus `shell`, which upstream also allows for explore.
+/// and `designer` use the same permission set; their toolsets are non-mutating
+/// subsets of these capabilities.
 static READ_ONLY_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     rules(&[
         ("*", "*", Effect::Deny),
-        ("shell", "*", Effect::Allow),
         ("grep", "*", Effect::Allow),
         ("glob", "*", Effect::Allow),
         ("webfetch", "*", Effect::Allow),

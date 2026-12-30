@@ -438,6 +438,8 @@ pub struct ToolRegistry {
     /// Optional host for nested `execute` calls, shared with every derived
     /// registry through the slot below.
     execute_host: ExecuteHostSlot,
+    /// One runtime scope authority shared by every derived registry.
+    scope_gate: crate::scope::ScopeGate,
 }
 
 impl ToolRegistry {
@@ -451,6 +453,12 @@ impl ToolRegistry {
     /// Install (or replace) the one host every derived registry shares.
     pub fn set_execute_host(&self, host: Arc<dyn ExecuteHost>) {
         self.execute_host.set(host);
+    }
+
+    /// The one scope authority used by all workspace mutation tools.
+    #[must_use]
+    pub fn scope_gate(&self) -> &crate::scope::ScopeGate {
+        &self.scope_gate
     }
 
     /// Read live owners before the caller reads durable pending completions.
@@ -516,6 +524,7 @@ impl ToolRegistry {
             files: Arc::clone(&self.files),
             live_tool_metadata: Arc::clone(&self.live_tool_metadata),
             execute_host: self.execute_host.clone(),
+            scope_gate: self.scope_gate.clone(),
         }
     }
 
@@ -541,6 +550,7 @@ impl ToolRegistry {
             files: Arc::clone(&self.files),
             live_tool_metadata: Arc::clone(&self.live_tool_metadata),
             execute_host: self.execute_host.clone(),
+            scope_gate: self.scope_gate.clone(),
         }
     }
 

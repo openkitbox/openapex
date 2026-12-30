@@ -47,14 +47,23 @@ impl Tool for PatchTool {
              When NOT to use: edit existing file contents (use edit), create a file whose \
              full contents you already know (use write), or text you have not read.",
             object_param(
-                vec![(
-                    "patchText",
-                    param(
-                        "string",
-                        "The full patch text describing add, update, and delete operations",
+                vec![
+                    (
+                        "patchText",
+                        param(
+                            "string",
+                            "The full patch text describing add, update, and delete operations",
+                        ),
                     ),
-                )],
-                &["patchText"],
+                    (
+                        "criterion",
+                        param(
+                            "string",
+                            "The approved acceptance criterion authorizing this patch",
+                        ),
+                    ),
+                ],
+                &["patchText", "criterion"],
             ),
         )
     }
@@ -95,6 +104,9 @@ struct Chunk {
 }
 
 fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
+    if let Err(output) = super::authorize_scope(ctx, "patch", input) {
+        return output;
+    }
     let patch_text = match required_str("patch", input, "patchText") {
         Ok(text) => text,
         Err(output) => return output,
