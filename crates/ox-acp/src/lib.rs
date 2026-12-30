@@ -54,7 +54,7 @@ pub async fn serve(
     bridge: Bridge,
     transport: impl acp::ConnectTo<acp::Agent>,
 ) -> anyhow::Result<()> {
-    acp::Agent
+    let result = acp::Agent
         .v1()
         .name("ox")
         .on_receive_request(
@@ -73,11 +73,16 @@ pub async fn serve(
                 let bridge = bridge.clone();
                 async move |request: ListSessionsRequest,
                             responder: acp::v1::Responder<ListSessionsResponse>,
-                            _connection| {
-                    match bridge.list_sessions(request).await {
-                        Ok(response) => responder.respond(response),
-                        Err(error) => responder.respond_with_error(error),
-                    }
+                            connection: acp::v1::ConnectionTo<acp::Client>| {
+                    connection.spawn({
+                        let bridge = bridge.clone();
+                        async move {
+                            match bridge.list_sessions(request).await {
+                                Ok(response) => responder.respond(response),
+                                Err(error) => responder.respond_with_error(error),
+                            }
+                        }
+                    })
                 }
             },
             acp::on_receive_request!(),
@@ -87,11 +92,21 @@ pub async fn serve(
                 let bridge = bridge.clone();
                 async move |request: DeleteSessionRequest,
                             responder: acp::v1::Responder<DeleteSessionResponse>,
-                            _connection| {
-                    match bridge.delete_session(request).await {
-                        Ok(response) => responder.respond(response),
-                        Err(error) => responder.respond_with_error(error),
-                    }
+                            connection: acp::v1::ConnectionTo<acp::Client>| {
+                    let id = request.session_id.0;
+                    let link = match bridge.begin_detach(&id) {
+                        Ok(link) => link,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
+                    connection.spawn({
+                        let bridge = bridge.clone();
+                        async move {
+                            match bridge.finish_delete_session(&id, link).await {
+                                Ok(response) => responder.respond(response),
+                                Err(error) => responder.respond_with_error(error),
+                            }
+                        }
+                    })
                 }
             },
             acp::on_receive_request!(),
@@ -101,11 +116,20 @@ pub async fn serve(
                 let bridge = bridge.clone();
                 async move |request: CloseSessionRequest,
                             responder: acp::v1::Responder<CloseSessionResponse>,
-                            _connection| {
-                    match bridge.close_session(request).await {
-                        Ok(response) => responder.respond(response),
-                        Err(error) => responder.respond_with_error(error),
-                    }
+                            connection: acp::v1::ConnectionTo<acp::Client>| {
+                    let link = match bridge.begin_detach(&request.session_id.0) {
+                        Ok(link) => link,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
+                    connection.spawn({
+                        let bridge = bridge.clone();
+                        async move {
+                            match bridge.finish_close_session(link).await {
+                                Ok(response) => responder.respond(response),
+                                Err(error) => responder.respond_with_error(error),
+                            }
+                        }
+                    })
                 }
             },
             acp::on_receive_request!(),
@@ -115,11 +139,16 @@ pub async fn serve(
                 let bridge = bridge.clone();
                 async move |request: ResumeSessionRequest,
                             responder: acp::v1::Responder<ResumeSessionResponse>,
-                            _connection| {
-                    match bridge.resume_session(request).await {
-                        Ok(response) => responder.respond(response),
-                        Err(error) => responder.respond_with_error(error),
-                    }
+                            connection: acp::v1::ConnectionTo<acp::Client>| {
+                    connection.spawn({
+                        let bridge = bridge.clone();
+                        async move {
+                            match bridge.resume_session(request).await {
+                                Ok(response) => responder.respond(response),
+                                Err(error) => responder.respond_with_error(error),
+                            }
+                        }
+                    })
                 }
             },
             acp::on_receive_request!(),
@@ -129,11 +158,16 @@ pub async fn serve(
                 let bridge = bridge.clone();
                 async move |request: SetSessionConfigOptionRequest,
                             responder: acp::v1::Responder<SetSessionConfigOptionResponse>,
-                            _connection: acp::v1::ConnectionTo<acp::Client>| {
-                    match bridge.set_config_option(request).await {
-                        Ok(response) => responder.respond(response),
-                        Err(error) => responder.respond_with_error(error),
-                    }
+                            connection: acp::v1::ConnectionTo<acp::Client>| {
+                    connection.spawn({
+                        let bridge = bridge.clone();
+                        async move {
+                            match bridge.set_config_option(request).await {
+                                Ok(response) => responder.respond(response),
+                                Err(error) => responder.respond_with_error(error),
+                            }
+                        }
+                    })
                 }
             },
             acp::on_receive_request!(),
@@ -144,19 +178,49 @@ pub async fn serve(
                 async move |request: NewSessionRequest,
                             responder: acp::v1::Responder<NewSessionResponse>,
                             connection: acp::v1::ConnectionTo<acp::Client>| {
-                    match bridge.new_session(request).await {
-                        Ok(response) => {
-                            let session = response.session_id.clone();
-                            responder.respond(response)?;
-                            // Slash-command support lights up from the
-                            // catalogue push, even while ox's list is empty.
-                            bridge
-                                .send_available_commands(&session, &connection)
-                                .await?;
-                            Ok(())
+                    connection.spawn({
+                        let connection = connection.clone();
+                        let bridge = bridge.clone();
+                        async move {
+                            match bridge.new_session(request).await {
+                                Ok(response) => {
+                                    let session = response.session_id.clone();
+                                    let commands = match bridge
+                                        .fetch_available_commands(&session)
+                                        .await
+                                    {
+                                        Ok(commands) => commands,
+                                        Err(error) => {
+                                            tracing::warn!(
+                                                session = %session.0,
+                                                error = %error,
+                                                "failed to fetch available commands after session/new"
+                                            );
+                                            None
+                                        }
+                                    };
+                                    responder.respond(response)?;
+                                    // Slash-command support lights up from the
+                                    // catalogue push, even while ox's list is empty.
+                                    if let Some(commands) = commands
+                                        && let Err(error) = Bridge::notify_available_commands(
+                                            &session,
+                                            commands,
+                                            &connection,
+                                        )
+                                    {
+                                        tracing::warn!(
+                                            session = %session.0,
+                                            error = %error,
+                                            "failed to push available_commands_update after session/new"
+                                        );
+                                    }
+                                    Ok(())
+                                }
+                                Err(error) => responder.respond_with_error(error),
+                            }
                         }
-                        Err(error) => responder.respond_with_error(error),
-                    }
+                    })
                 }
             },
             acp::on_receive_request!(),
@@ -193,10 +257,16 @@ pub async fn serve(
                 async move |request: LoadSessionRequest,
                             responder: acp::v1::Responder<LoadSessionResponse>,
                             connection: acp::v1::ConnectionTo<acp::Client>| {
-                    match bridge.load_session(request, &connection).await {
-                        Ok(response) => responder.respond(response),
-                        Err(error) => responder.respond_with_error(error),
-                    }
+                    connection.spawn({
+                        let connection = connection.clone();
+                        let bridge = bridge.clone();
+                        async move {
+                            match bridge.load_session(request, &connection).await {
+                                Ok(response) => responder.respond(response),
+                                Err(error) => responder.respond_with_error(error),
+                            }
+                        }
+                    })
                 }
             },
             acp::on_receive_request!(),
@@ -206,11 +276,16 @@ pub async fn serve(
                 let bridge = bridge.clone();
                 async move |request: SetSessionModeRequest,
                             responder: acp::v1::Responder<SetSessionModeResponse>,
-                            _connection: acp::v1::ConnectionTo<acp::Client>| {
-                    match bridge.set_session_mode(request).await {
-                        Ok(response) => responder.respond(response),
-                        Err(error) => responder.respond_with_error(error),
-                    }
+                            connection: acp::v1::ConnectionTo<acp::Client>| {
+                    connection.spawn({
+                        let bridge = bridge.clone();
+                        async move {
+                            match bridge.set_session_mode(request).await {
+                                Ok(response) => responder.respond(response),
+                                Err(error) => responder.respond_with_error(error),
+                            }
+                        }
+                    })
                 }
             },
             acp::on_receive_request!(),
@@ -219,8 +294,15 @@ pub async fn serve(
             {
                 let bridge = bridge.clone();
                 async move |notification: acp::v1::schema::CancelNotification,
-                            _connection: acp::v1::ConnectionTo<acp::Client>| {
-                    bridge.cancel(&notification.session_id).await;
+                            connection: acp::v1::ConnectionTo<acp::Client>| {
+                    if let Some(directory) = bridge.begin_cancel(&notification.session_id) {
+                        let bridge = bridge.clone();
+                        let session = notification.session_id.0;
+                        connection.spawn(async move {
+                            bridge.post_interrupt_logged(&session, &directory).await;
+                            Ok(())
+                        })?;
+                    }
                     Ok(())
                 }
             },
@@ -228,8 +310,9 @@ pub async fn serve(
         )
         .connect_to(transport)
         .await
-        .map_err(|error| anyhow::anyhow!("ox acp: stdio connection failed: {error}"))?;
-    Ok(())
+        .map_err(|error| anyhow::anyhow!("ox acp: stdio connection failed: {error}"));
+    bridge.shutdown().await;
+    result
 }
 
 /// Build an ACP error from an ox HTTP failure, keeping ox's message verbatim.
@@ -237,7 +320,11 @@ pub(crate) fn wire_error(status: u16, body: &str) -> acp::Error {
     if status == 401 {
         return acp::Error::auth_required();
     }
-    if status == 400 || status == 404 {
+    if status == 404 {
+        return acp::Error::new(acp::ErrorCode::RESOURCE_NOT_FOUND, "Resource not found")
+            .data(body.to_string());
+    }
+    if status == 400 {
         return acp::Error::invalid_params().data(body.to_string());
     }
     acp::Error::internal_error().data(format!("ox returned {status}: {body}"))

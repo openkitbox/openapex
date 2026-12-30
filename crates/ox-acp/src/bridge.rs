@@ -6,6 +6,7 @@
 //! updates until a turn-level terminator arrives.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_client_protocol as acp;
 use agent_client_protocol::schema::ProtocolVersion;
@@ -21,6 +22,7 @@ use ox_schema::support::ModelRef;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::backend::CONTROL_REQUEST_TIMEOUT;
 use super::client_requests;
 use super::client_requests::PermissionCall;
 use super::config_options::{Catalog, Change};
@@ -31,6 +33,68 @@ use super::session::{
 use super::stream::{self, Frame};
 use super::translate;
 use super::wire_error;
+
+/// Total budget for best-effort `/interrupt` calls when the ACP client disconnects.
+const SHUTDOWN_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Reconnect backoff schedule after mid-turn SSE stream EOF (up to 3 reconnects).
+const SSE_RECONNECT_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_secs(1),
+];
+
+enum PromptPostError {
+    Rejected(acp::Error),
+    Uncertain(acp::Error),
+}
+
+struct PromptAdmissionGuard<'a> {
+    turn: &'a Turn,
+    armed: bool,
+}
+
+impl<'a> PromptAdmissionGuard<'a> {
+    fn arm(turn: &'a Turn) -> Self {
+        turn.set_state(TurnState::Admitting);
+        Self { turn, armed: true }
+    }
+
+    fn resolve(mut self, state: TurnState) {
+        self.turn.set_state(state);
+        self.armed = false;
+    }
+}
+
+impl Drop for PromptAdmissionGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.turn.set_state(TurnState::Admitted);
+        }
+    }
+}
+
+struct PermissionFinishGuard {
+    requests: client_requests::ClientRequests,
+    request_id: String,
+}
+
+impl Drop for PermissionFinishGuard {
+    fn drop(&mut self) {
+        self.requests.finish_permission(&self.request_id);
+    }
+}
+
+struct FormFinishGuard {
+    requests: client_requests::ClientRequests,
+    form_id: String,
+}
+
+impl Drop for FormFinishGuard {
+    fn drop(&mut self) {
+        self.requests.finish_form(&self.form_id);
+    }
+}
 
 #[derive(Deserialize)]
 struct Data<T> {
@@ -111,10 +175,12 @@ impl Bridge {
         validate_id(&info.id)?;
         let directory = info.directory_header()?;
         let (catalog, model) = self.configuration(&info, &directory).await?;
+        let context_window = catalog.context_window(model.as_ref());
         let response = NewSessionResponse::new(info.id.clone())
             .modes(catalog.modes(info.agent.as_deref()))
             .config_options(catalog.options(model.as_ref(), info.agent.as_deref()));
-        self.sessions.bind(info.id, directory)?;
+        self.sessions
+            .bind(info.id, directory, Some(0), context_window)?;
         Ok(response)
     }
 
@@ -202,6 +268,21 @@ impl Bridge {
         Self::checked(
             request
                 .header("x-opencode-directory", directory)
+                .timeout(CONTROL_REQUEST_TIMEOUT)
+                .send()
+                .await
+                .map_err(internal)?,
+        )
+        .await
+    }
+
+    pub(super) async fn send_unbounded(
+        request: reqwest::RequestBuilder,
+        directory: &str,
+    ) -> Result<reqwest::Response, acp::Error> {
+        Self::checked(
+            request
+                .header("x-opencode-directory", directory)
                 .send()
                 .await
                 .map_err(internal)?,
@@ -283,6 +364,42 @@ impl Bridge {
         Ok((catalog, model))
     }
 
+    /// Fetch ox's command catalogue for `session` (`GET /api/command`).
+    /// Returns `Ok(None)` if the session was concurrently detached.
+    pub(crate) async fn fetch_available_commands(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<Vec<AvailableCommand>>, acp::Error> {
+        let mut commands = Vec::new();
+        let Ok(directory) = self.sessions.directory(&session.0) else {
+            return Ok(None);
+        };
+        let request = self.http.get(format!("{}/api/command", self.base));
+        let data = Self::send_data::<Vec<Value>>(request, &directory).await?;
+        for command in &data {
+            if let (Some(name), Some(description)) = (
+                command.get("name").and_then(Value::as_str),
+                command.get("description").and_then(Value::as_str),
+            ) {
+                commands.push(AvailableCommand::new(name, description));
+            }
+        }
+        Ok(Some(commands))
+    }
+
+    pub(crate) fn notify_available_commands(
+        session: &SessionId,
+        commands: Vec<AvailableCommand>,
+        connection: &acp::v1::ConnectionTo<acp::Client>,
+    ) -> Result<(), acp::Error> {
+        let update = SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands));
+        let notification = SessionNotification::new(session.clone(), update);
+        connection
+            .send_notification(notification)
+            .map_err(internal)?;
+        Ok(())
+    }
+
     /// `available_commands_update`: push ox's command catalogue (currently
     /// empty — emitted anyway so slash-command support lights up when ox
     /// grows one).
@@ -291,29 +408,9 @@ impl Bridge {
         session: &SessionId,
         connection: &acp::v1::ConnectionTo<acp::Client>,
     ) -> Result<(), acp::Error> {
-        let mut commands = Vec::new();
-        let Ok(directory) = self.sessions.directory(&session.0) else {
-            return Ok(());
-        };
-        let request = self.http.get(format!("{}/api/command", self.base));
-        match Self::send_data::<Vec<Value>>(request, &directory).await {
-            Ok(data) => {
-                for command in &data {
-                    if let (Some(name), Some(description)) = (
-                        command.get("name").and_then(Value::as_str),
-                        command.get("description").and_then(Value::as_str),
-                    ) {
-                        commands.push(AvailableCommand::new(name, description));
-                    }
-                }
-            }
-            Err(error) => return Err(error),
+        if let Some(commands) = self.fetch_available_commands(session).await? {
+            Self::notify_available_commands(session, commands, connection)?;
         }
-        let update = SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands));
-        let notification = SessionNotification::new(session.clone(), update);
-        connection
-            .send_notification(notification)
-            .map_err(internal)?;
         Ok(())
     }
 
@@ -356,6 +453,8 @@ impl Bridge {
         self.apply_change(session, &directory, change).await?;
         let info = self.session_info(session, &directory).await?;
         let model = self.effective_model(&info, &directory).await?;
+        self.sessions
+            .set_context_window(session, catalog.context_window(model.as_ref()));
         Ok(SetSessionConfigOptionResponse::new(
             catalog.options(model.as_ref(), info.agent.as_deref()),
         ))
@@ -379,25 +478,77 @@ impl Bridge {
         Ok(())
     }
 
-    /// `session/cancel` — signal the in-flight turn (which owns the single
-    /// `/interrupt` POST once admitted), or send one out-of-band interrupt when
-    /// no ACP turn is active.
-    pub async fn cancel(&self, session_id: &SessionId) {
+    /// Synchronously coordinate `session/cancel` on the dispatch loop.
+    ///
+    /// Active turns are signalled in place with zero async I/O; idle sessions
+    /// return their directory header so the caller can post `/interrupt` off
+    /// the dispatch loop.
+    pub(crate) fn begin_cancel(&self, session_id: &SessionId) -> Option<String> {
         let session = &session_id.0;
         match self.sessions.cancel(session) {
             Ok(CancelTarget::ActiveTurn) => {
                 tracing::debug!(session = %session, "ACP cancel delegated to active turn");
+                None
             }
-            Ok(CancelTarget::Idle(directory)) => {
-                if let Err(error) = self.post_interrupt(session, &directory).await {
-                    tracing::warn!(
-                        session = %session,
-                        error = %error,
-                        "ACP cancel interrupt failed"
-                    );
-                }
+            Ok(CancelTarget::Idle(directory)) => Some(directory),
+            Err(_) => None,
+        }
+    }
+
+    pub(crate) async fn post_interrupt_logged(&self, session: &str, directory: &str) {
+        if let Err(error) = self.post_interrupt(session, directory).await {
+            tracing::warn!(
+                session = %session,
+                error = %error,
+                "ACP cancel interrupt failed"
+            );
+        }
+    }
+
+    /// `session/cancel` — signal the in-flight turn (which owns the single
+    /// `/interrupt` POST once admitted), or send one out-of-band interrupt when
+    /// no ACP turn is active.
+    pub async fn cancel(&self, session_id: &SessionId) {
+        if let Some(directory) = self.begin_cancel(session_id) {
+            self.post_interrupt_logged(&session_id.0, &directory).await;
+        }
+    }
+
+    /// Best-effort cleanup when the ACP client disconnects: signal every active
+    /// turn and interrupt any remote session whose turn may still be running.
+    pub async fn shutdown(&self) {
+        let targets: Vec<(String, String)> = self
+            .sessions
+            .active_turns_for_shutdown()
+            .into_iter()
+            .filter(|(_, _, turn)| {
+                matches!(
+                    turn.state(),
+                    TurnState::Admitting | TurnState::Admitted | TurnState::InterruptFailed(_)
+                )
+            })
+            .map(|(session, directory, _)| (session, directory))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let interrupts = targets.into_iter().map(|(session, directory)| async move {
+            if let Err(error) = self.post_interrupt(&session, &directory).await {
+                tracing::warn!(
+                    session = %session,
+                    error = %error,
+                    "ACP disconnect interrupt failed"
+                );
             }
-            Err(_) => {}
+        });
+        if tokio::time::timeout(
+            SHUTDOWN_INTERRUPT_TIMEOUT,
+            futures_util::future::join_all(interrupts),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("ACP disconnect interrupt cleanup timed out");
         }
     }
 
@@ -463,189 +614,295 @@ impl Bridge {
         if turn.is_cancelled() {
             return Ok(StopReason::Cancelled);
         }
-        self.post_prompt(session, directory, request).await?;
-        turn.set_state(TurnState::Admitted);
+        let body = prompt_body(request)?;
+        let admission = PromptAdmissionGuard::arm(turn);
+        let post_result = tokio::select! {
+            biased;
+            () = turn.detached.cancelled() => {
+                admission.resolve(TurnState::Admitted);
+                return match self.post_interrupt(session, directory).await {
+                    Ok(()) => {
+                        turn.set_state(TurnState::Interrupted);
+                        Ok(StopReason::Cancelled)
+                    }
+                    Err(error) => {
+                        turn.set_state(TurnState::InterruptFailed(error.to_string()));
+                        Err(error)
+                    }
+                };
+            }
+            result = self.post_prompt(session, directory, &body) => result,
+        };
+        match post_result {
+            Ok(()) => admission.resolve(TurnState::Admitted),
+            Err(PromptPostError::Rejected(error)) => {
+                admission.resolve(TurnState::PreAdmission);
+                return Err(error);
+            }
+            Err(PromptPostError::Uncertain(error)) => {
+                admission.resolve(TurnState::Admitted);
+                if turn.cancelled.is_cancelled() {
+                    match self.post_interrupt(session, directory).await {
+                        Ok(()) => turn.set_state(TurnState::Interrupted),
+                        Err(interrupt_error) => {
+                            turn.set_state(TurnState::InterruptFailed(interrupt_error.to_string()));
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        }
 
         let mut tool_names = translate::ToolNames::new();
         let mut compaction_ids = translate::CompactionIds::new();
-        let mut last_seq: Option<i64> = None;
+        let mut usage = translate::UsageTracker::new(self.sessions.context_window(session));
+        let mut last_seq = self.sessions.last_seq(session);
         let mut reconnects = 0usize;
         let mut interrupt_requested = false;
 
         loop {
             tokio::select! {
-                biased;
-                () = turn.wait_cancel(), if !interrupt_requested => {
-                    interrupt_requested = true;
-                    match self.post_interrupt(session, directory).await {
-                        Ok(()) => turn.set_state(TurnState::Interrupted),
-                        Err(error) => {
-                            turn.set_state(TurnState::InterruptFailed(error.to_string()));
-                            return Err(error);
-                        }
+            biased;
+            () = turn.wait_cancel(), if !interrupt_requested => {
+                interrupt_requested = true;
+                match self.post_interrupt(session, directory).await {
+                    Ok(()) => turn.set_state(TurnState::Interrupted),
+                    Err(error) => {
+                        turn.set_state(TurnState::InterruptFailed(error.to_string()));
+                        return Err(error);
                     }
                 }
-                frame = stream.next() => match frame {
-                        Err(error) => {
-                            return Err(internal(format!("event stream frame failed: {error}")));
-                        }
-                        Ok(None) => {
-                            reconnects += 1;
-                            if reconnects > 2 {
-                                tracing::warn!(session, "event stream ended twice mid-turn");
-                                return Err(internal("event stream ended before a terminal turn event"));
+            }
+            frame = stream.next() => match frame {
+                    Err(error) => {
+                        return Err(internal(format!("event stream frame failed: {error}")));
+                    }
+                    Ok(None) => {
+                        let Some(&backoff) = SSE_RECONNECT_BACKOFFS.get(reconnects) else {
+                            tracing::warn!(
+                                session,
+                                reconnects,
+                                "event stream ended repeatedly mid-turn"
+                            );
+                            return Err(internal("event stream ended before a terminal turn event"));
+                        };
+                        reconnects += 1;
+                        tracing::info!(
+                            session,
+                            reconnects,
+                            backoff_ms = backoff.as_millis(),
+                            after = ?last_seq,
+                            "event stream ended; reconnecting"
+                        );
+                        let sleep = tokio::time::sleep(backoff);
+                        tokio::pin!(sleep);
+                        tokio::select! {
+                            biased;
+                            () = turn.detached.cancelled() => {
+                                return Err(internal("event stream reconnect interrupted by session close"));
                             }
-                            tracing::info!(session, reconnects, "event stream ended; reconnecting");
-                            // Reconnect through the documented replay path when a
-                            // durable cursor is known; otherwise fall back to the
-                            // live-only global stream.
-                            stream = stream::open(&self.http, &self.base, Some(session), last_seq).await?;
-                        }
-                        Ok(Some(frame)) => {
-                            // A reply settled elsewhere (including a 300s server
-                            // timeout) withdraws the matching ACP dialog. Handle
-                            // it before `accept_frame`: child replies carry only
-                            // their own session ID, not the parent's.
-                            if frame.kind == "permission.replied" {
-                                if let Some(request_id) = frame
-                                    .data
-                                    .get("requestID")
-                                    .and_then(Value::as_str)
-                                {
-                                    self.client_requests.cancel_permission(request_id);
-                                }
-                                continue;
-                            }
-                            if !accept_frame(&mut last_seq, &frame, session) {
-                                continue;
-                            }
-                            if frame.kind == "permission.asked" {
-                                match serde_json::from_value::<Asked>(frame.data.clone()) {
-                                    Ok(asked) => {
-                                        let Some(settled) =
-                                            self.client_requests.begin_permission(&asked.id)
-                                        else {
-                                            continue;
-                                        };
-                                        let requests = self.client_requests.clone();
-                                        let http = self.http.clone();
-                                        let base = self.base.clone();
-                                        let connection_for_task = connection.clone();
-                                        let directory_for_task = directory.to_owned();
-                                        let cancellation = turn_token.clone();
-                                        let requested = asked.clone();
-                                        let client_session = session.to_owned();
-                                        // Use a runtime task, not `ConnectionTo::spawn`:
-                                        // an editor disconnect must not abort the
-                                        // fail-closed rejection POST.
-                                        tokio::spawn(async move {
-                                            let result = requests
-                                                .request_permission(
-                                                    &http,
-                                                    &base,
-                                                    PermissionCall {
-                                                        asked: &requested,
-                                                        client_session: &client_session,
-                                                        connection: &connection_for_task,
-                                                        cancellation: &cancellation,
-                                                        directory: &directory_for_task,
-                                                        settled: &settled,
-                                                    },
-                                                )
-                                                .await;
-                                            requests.finish_permission(&requested.id);
-                                            if let Err(error) = result {
-                                                tracing::debug!(error = %error, "ACP permission request failed closed");
-                                            }
-                                            Ok::<(), acp::Error>(())
-                                        });
-                                    }
+                            () = turn.cancelled.cancelled(), if !interrupt_requested => {
+                                interrupt_requested = true;
+                                match self.post_interrupt(session, directory).await {
+                                    Ok(()) => turn.set_state(TurnState::Interrupted),
                                     Err(error) => {
-                                        tracing::warn!(error = %error, "invalid permission.asked event");
+                                        turn.set_state(TurnState::InterruptFailed(error.to_string()));
+                                        return Err(error);
                                     }
                                 }
                             }
-                            if frame.kind == "form.created"
-                                && frame.data.pointer("/form/fields").is_none()
-                            {
-                                let form = frame.data.get("form").cloned().unwrap_or(Value::Null);
-                                if !self.client_requests.supports_form_elicitation() {
-                                    if let Err(error) = client_requests::ClientRequests::settle_form_for_task(
-                                        &self.http,
-                                        &self.base,
-                                        &form,
-                                        directory,
-                                    ).await {
-                                        tracing::warn!(error = %error, "unsupported elicitation form cleanup failed");
-                                    }
-                                    continue;
+                            () = &mut sleep => {}
+                        }
+                        // Reconnect through the documented replay path when a
+                        // durable cursor is known; otherwise fall back to the
+                        // live-only global stream.
+                        let reopen = stream::open(&self.http, &self.base, Some(session), last_seq);
+                        tokio::pin!(reopen);
+                        stream = loop {
+                            tokio::select! {
+                                biased;
+                                () = turn.detached.cancelled() => {
+                                    return Err(internal("event stream reconnect interrupted by session close"));
                                 }
-                                let requests = self.client_requests.clone();
-                                let http = self.http.clone();
-                                let base = self.base.clone();
-                                let connection_for_task = connection.clone();
-                                let directory = directory.to_owned();
-                                let cancellation = turn_token.clone();
-                                let form_for_cleanup = form.clone();
-                                let http_for_cleanup = http.clone();
-                                let base_for_cleanup = base.clone();
-                                let directory_for_cleanup = directory.clone();
-                                let spawn_result = connection.clone().spawn(async move {
-                                    let result = requests
-                                        .request_elicitation(
-                                            &http,
-                                            &base,
-                                            &form,
-                                            &connection_for_task,
-                                            &cancellation,
-                                            &directory,
-                                        )
-                                        .await;
-                                    if let Err(error) = result {
-                                        cleanup_failed_form(
-                                            &http,
-                                            &base,
-                                            &form,
-                                            &directory,
-                                            &error,
-                                            "ACP elicitation request failed closed",
-                                        )
-                                        .await;
+                                () = turn.cancelled.cancelled(), if !interrupt_requested => {
+                                    interrupt_requested = true;
+                                    match self.post_interrupt(session, directory).await {
+                                        Ok(()) => turn.set_state(TurnState::Interrupted),
+                                        Err(error) => {
+                                            turn.set_state(TurnState::InterruptFailed(error.to_string()));
+                                            return Err(error);
+                                        }
                                     }
-                                    Ok(())
-                                });
-                                if let Err(error) = spawn_result {
+                                }
+                                result = &mut reopen => break result?,
+                            }
+                        };
+                    }
+                    Ok(Some(frame)) => {
+                        // A reply settled elsewhere (including a 300s server
+                        // timeout) withdraws the matching ACP dialog. Handle
+                        // it before `accept_frame`: child replies carry only
+                        // their own session ID, not the parent's.
+                        if frame.kind == "permission.replied" {
+                            if let Some(request_id) = frame
+                                .data
+                                .get("requestID")
+                                .and_then(Value::as_str)
+                            {
+                                self.client_requests.cancel_permission(request_id);
+                            }
+                            continue;
+                        }
+                        if matches!(frame.kind.as_str(), "form.replied" | "form.cancelled") {
+                            if let Some(form_id) = frame
+                                .data
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .or_else(|| frame.data.pointer("/form/id").and_then(Value::as_str))
+                            {
+                                self.client_requests.cancel_form(form_id);
+                            }
+                            continue;
+                        }
+                        let prev_seq = last_seq;
+                        if !accept_frame(&mut last_seq, &frame, session) {
+                            continue;
+                        }
+                        if last_seq != prev_seq
+                            && let Some(seq) = last_seq
+                        {
+                            self.sessions.set_last_seq(session, seq);
+                        }
+                        if frame.kind == "permission.asked" {
+                            match serde_json::from_value::<Asked>(frame.data.clone()) {
+                                Ok(asked) => {
+                                    let Some(settled) =
+                                        self.client_requests.begin_permission(&asked.id)
+                                    else {
+                                        continue;
+                                    };
+                                    let requests = self.client_requests.clone();
+                                    let http = self.http.clone();
+                                    let base = self.base.clone();
+                                    let connection_for_task = connection.clone();
+                                    let directory_for_task = directory.to_owned();
+                                    let cancellation = turn_token.clone();
+                                    let requested = asked.clone();
+                                    let client_session = session.to_owned();
+                                    // Use a runtime task, not `ConnectionTo::spawn`:
+                                    // an editor disconnect must not abort the
+                                    // fail-closed rejection POST.
+                                    tokio::spawn(async move {
+                                        let _finish = PermissionFinishGuard {
+                                            requests: requests.clone(),
+                                            request_id: requested.id.clone(),
+                                        };
+                                        let result = requests
+                                            .request_permission(
+                                                &http,
+                                                &base,
+                                                PermissionCall {
+                                                    asked: &requested,
+                                                    client_session: &client_session,
+                                                    connection: &connection_for_task,
+                                                    cancellation: &cancellation,
+                                                    directory: &directory_for_task,
+                                                    settled: &settled,
+                                                },
+                                            )
+                                            .await;
+                                        if let Err(error) = result {
+                                            tracing::debug!(error = %error, "ACP permission request failed closed");
+                                        }
+                                    });
+                                }
+                                Err(error) => {
+                                    tracing::warn!(error = %error, "invalid permission.asked event");
+                                }
+                            }
+                        }
+                        if frame.kind == "form.created" {
+                            let form = frame.data.get("form").cloned().unwrap_or(Value::Null);
+                            if !self.client_requests.supports_form_elicitation() {
+                                if let Err(error) = client_requests::ClientRequests::settle_form_for_task(
+                                    &self.http,
+                                    &self.base,
+                                    &form,
+                                    directory,
+                                ).await {
+                                    tracing::warn!(error = %error, "unsupported elicitation form cleanup failed");
+                                }
+                                continue;
+                            }
+                            let Some(form_id) = form
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                            else {
+                                tracing::warn!("invalid form.created event: missing form id");
+                                continue;
+                            };
+                            if !self.client_requests.begin_form(&form_id) {
+                                continue;
+                            }
+                            let requests = self.client_requests.clone();
+                            let http = self.http.clone();
+                            let base = self.base.clone();
+                            let connection_for_task = connection.clone();
+                            let directory_for_task = directory.to_owned();
+                            let cancellation = turn_token.clone();
+                            // Use a runtime task, not `ConnectionTo::spawn`:
+                            // an editor disconnect must not abort the
+                            // fail-closed form cancellation DELETE.
+                            tokio::spawn(async move {
+                                let _finish = FormFinishGuard {
+                                    requests: requests.clone(),
+                                    form_id,
+                                };
+                                let result = requests
+                                    .request_elicitation(
+                                        &http,
+                                        &base,
+                                        &form,
+                                        &connection_for_task,
+                                        &cancellation,
+                                        &directory_for_task,
+                                    )
+                                    .await;
+                                if let Err(error) = result {
                                     cleanup_failed_form(
-                                        &http_for_cleanup,
-                                        &base_for_cleanup,
-                                        &form_for_cleanup,
-                                        &directory_for_cleanup,
+                                        &http,
+                                        &base,
+                                        &form,
+                                        &directory_for_task,
                                         &error,
-                                        "ACP elicitation task failed to spawn",
+                                        "ACP elicitation request failed closed",
                                     )
                                     .await;
                                 }
+                            });
+                        }
+                        match self.consume(
+                            &frame,
+                            &mut tool_names,
+                            &mut compaction_ids,
+                            &mut usage,
+                            request,
+                            connection,
+                        )? {
+                            Some(TurnEnd::Settle(stop)) => {
+                                turn.set_state(TurnState::Settled);
+                                return Ok(stop);
                             }
-            match self.consume(
-                                &frame,
-                                &mut tool_names,
-                                &mut compaction_ids,
-                                request,
-                                connection,
-                            )? {
-                                Some(TurnEnd::Settle(stop)) => {
-                                    turn.set_state(TurnState::Settled);
-                                    return Ok(stop);
-                                }
-                                Some(TurnEnd::Failed(message)) => {
-                                    turn.set_state(TurnState::Settled);
-                                    return Err(acp::Error::internal_error().data(message));
-                                }
-                                None => {}
+                            Some(TurnEnd::Failed(message)) => {
+                                turn.set_state(TurnState::Settled);
+                                return Err(acp::Error::internal_error().data(message));
                             }
+                            None => {}
                         }
                     }
                 }
+            }
         }
     }
 
@@ -655,17 +912,19 @@ impl Bridge {
         frame: &Frame,
         tool_names: &mut translate::ToolNames,
         compaction_ids: &mut translate::CompactionIds,
+        usage: &mut translate::UsageTracker,
         request: &PromptRequest,
         connection: &acp::v1::ConnectionTo<acp::Client>,
     ) -> Result<Option<TurnEnd>, acp::Error> {
         if frame.kind == "session.tool.input.started" {
             translate::learn_tool_name(tool_names, &frame.data);
         }
-        for update in translate::translate_with_compactions(
+        for update in translate::translate_with_state(
             &frame.kind,
             &frame.data,
             tool_names,
             compaction_ids,
+            usage,
         ) {
             if !self.client_requests.allows_update(&update) {
                 continue;
@@ -696,21 +955,29 @@ impl Bridge {
         &self,
         session: &str,
         directory: &str,
-        request: &PromptRequest,
-    ) -> Result<(), acp::Error> {
-        let body = prompt_body(request)?;
+        body: &Value,
+    ) -> Result<(), PromptPostError> {
         let response = self
             .http
             .post(format!("{}/api/session/{}/prompt", self.base, session))
             .header("x-opencode-directory", directory)
-            .json(&body)
+            .timeout(CONTROL_REQUEST_TIMEOUT)
+            .json(body)
             .send()
             .await
-            .map_err(internal)?;
+            .map_err(|error| PromptPostError::Uncertain(internal(error)))?;
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.map_err(internal)?;
-            return Err(wire_error(status.as_u16(), &text));
+            let text = response
+                .text()
+                .await
+                .map_err(|error| PromptPostError::Uncertain(internal(error)))?;
+            let error = wire_error(status.as_u16(), &text);
+            return Err(if status.is_client_error() {
+                PromptPostError::Rejected(error)
+            } else {
+                PromptPostError::Uncertain(error)
+            });
         }
         Ok(())
     }
@@ -795,7 +1062,9 @@ fn accept_frame(last_seq: &mut Option<i64>, frame: &Frame, session: &str) -> boo
         return false;
     }
     match (frame.seq, frame.aggregate_id.as_deref()) {
-        (Some(seq), Some(aggregate_id)) if aggregate_id == session => *last_seq = Some(seq),
+        (Some(seq), Some(aggregate_id)) if aggregate_id == session => {
+            *last_seq = Some(last_seq.map_or(seq, |prev| prev.max(seq)));
+        }
         (Some(_), _) | (None, Some(_)) => return false,
         (None, None) => {}
     }

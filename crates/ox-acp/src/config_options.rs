@@ -14,6 +14,12 @@ use ox_tools::agent::DEFAULT_AGENT;
 const DEFAULT_VARIANT: &str = "default";
 const PROVIDER_ESCAPE: &AsciiSet = &CONTROLS.add(b'/').add(b'%');
 
+#[derive(Deserialize, Default)]
+struct ModelLimit {
+    #[serde(default)]
+    context: i64,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Model {
     #[serde(flatten)]
@@ -21,6 +27,8 @@ pub(crate) struct Model {
     name: String,
     variants: Vec<Variant>,
     enabled: bool,
+    #[serde(default)]
+    limit: Option<ModelLimit>,
 }
 
 #[derive(Deserialize)]
@@ -53,22 +61,22 @@ impl Catalog {
         agent: Option<&str>,
     ) -> Vec<SessionConfigOption> {
         let mut options = Vec::with_capacity(3);
-        if let Some(current) = model {
-            let choices: Vec<_> = self
-                .selectable_models()
-                .map(|model| {
-                    SessionConfigSelectOption::new(
-                        model_value(&model.reference),
-                        format!("{}/{}", model.reference.provider_id, model.name),
-                    )
-                })
-                .collect();
-            if !choices.is_empty() {
-                options.push(
-                    SessionConfigOption::select("model", "Model", model_value(current), choices)
-                        .category(SessionConfigOptionCategory::Model),
-                );
-            }
+        let choices: Vec<_> = self
+            .selectable_models()
+            .map(|model| {
+                SessionConfigSelectOption::new(
+                    model_value(&model.reference),
+                    format!("{}/{}", model.reference.provider_id, model.name),
+                )
+            })
+            .collect();
+        if !choices.is_empty()
+            && let Some(current) = self.selected_model(model)
+        {
+            options.push(
+                SessionConfigOption::select("model", "Model", model_value(current), choices)
+                    .category(SessionConfigOptionCategory::Model),
+            );
             if let Some(effort) = self.effort_option(current) {
                 options.push(effort);
             }
@@ -89,6 +97,19 @@ impl Catalog {
             );
         }
         options
+    }
+
+    pub(crate) fn context_window(&self, model: Option<&ModelRef>) -> Option<u64> {
+        let current = model?;
+        let context = self
+            .selectable_models()
+            .find(|item| {
+                item.reference.provider_id == current.provider_id && item.reference.id == current.id
+            })?
+            .limit
+            .as_ref()?
+            .context;
+        u64::try_from(context).ok().filter(|&tokens| tokens > 0)
     }
 
     pub(crate) fn modes(&self, agent: Option<&str>) -> SessionModeState {
@@ -127,7 +148,9 @@ impl Catalog {
             }
             "mode" => Ok(Change::Agent(self.agent(value)?)),
             "effort" => {
-                let current = model.ok_or_else(|| invalid("no current model"))?;
+                let current = self
+                    .selected_model(model)
+                    .ok_or_else(|| invalid("no current model"))?;
                 let definition = self
                     .reasoning_model(current)
                     .ok_or_else(|| invalid("model has no reasoning options"))?;
@@ -190,6 +213,10 @@ impl Catalog {
         })
     }
 
+    fn selected_model<'a>(&'a self, model: Option<&'a ModelRef>) -> Option<&'a ModelRef> {
+        model.or_else(|| self.selectable_models().next().map(|item| &item.reference))
+    }
+
     fn selectable_models(&self) -> impl Iterator<Item = &Model> {
         self.models.iter().filter(|model| {
             let reference = &model.reference;
@@ -215,3 +242,7 @@ fn model_value(model: &ModelRef) -> String {
 fn invalid(message: &'static str) -> Error {
     Error::invalid_params().data(message)
 }
+
+#[cfg(test)]
+#[path = "config_options_tests.rs"]
+mod tests;

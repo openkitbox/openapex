@@ -10,6 +10,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+/// Timeout for control-plane HTTP requests and SSE response headers.
+pub(crate) const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const SOCKET_ORIGIN: &str = "http://localhost";
 
@@ -19,9 +23,45 @@ pub(super) struct Backend {
     pub(super) lifetime: Lifetime,
 }
 
+/// Background drain for a `/ox/lease` SSE response body.
+///
+/// Consumes periodic server heartbeats so the socket buffer never stalls, and
+/// aborts the task on drop or shutdown so the HTTP connection closes promptly
+/// and releases the server's lease guard.
+pub(super) struct LeaseDrain {
+    task: Option<JoinHandle<()>>,
+}
+
+impl LeaseDrain {
+    pub(super) fn spawn(lease: Response) -> Self {
+        Self {
+            task: Some(spawn_lease_drain(lease)),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for LeaseDrain {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+pub(super) fn spawn_lease_drain(mut lease: Response) -> JoinHandle<()> {
+    tokio::spawn(async move { while let Ok(Some(_)) = lease.chunk().await {} })
+}
+
 pub(super) enum Lifetime {
     Attached,
-    Leased(Response),
+    Leased(LeaseDrain),
     Owned {
         stop: CancellationToken,
         served: JoinHandle<Result<()>>,
@@ -33,6 +73,7 @@ impl Backend {
         if let Some(base) = explicit_base {
             let (base, headers) = explicit_endpoint(&base)?;
             let http = Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .default_headers(headers)
                 .build()?;
@@ -53,7 +94,7 @@ impl Backend {
             return Ok(backend);
         }
         let base = format!("http://{}", config.listen);
-        let http = Client::builder().build()?;
+        let http = Client::builder().connect_timeout(CONNECT_TIMEOUT).build()?;
         if probe(&http, &base)
             .await
             .is_ok_and(|status| status.is_success())
@@ -70,6 +111,7 @@ impl Backend {
     async fn local_socket() -> Result<Option<Self>> {
         let socket = ox_schema::paths::socket_path();
         let http = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
             .unix_socket(socket.as_path())
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -84,7 +126,7 @@ impl Backend {
                 return Ok(Some(Self {
                     http,
                     base: SOCKET_ORIGIN.to_owned(),
-                    lifetime: Lifetime::Leased(lease),
+                    lifetime: Lifetime::Leased(LeaseDrain::spawn(lease)),
                 }));
             }
             Ok(Ok(response)) => {
@@ -131,7 +173,7 @@ impl Lifetime {
     pub(super) async fn shutdown(self) {
         match self {
             Self::Attached => {}
-            Self::Leased(lease) => drop(lease),
+            Self::Leased(drain) => drain.shutdown().await,
             Self::Owned { stop, served } => {
                 stop.cancel();
                 match served.await {

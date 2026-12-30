@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema::{McpServer, SystemPrompt};
+use agent_client_protocol::{Error, ErrorCode};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -36,11 +36,29 @@ impl SessionInfo {
 
 #[derive(Default, Clone)]
 pub(crate) struct Sessions {
-    links: Arc<Mutex<HashMap<String, Link>>>,
+    state: Arc<Mutex<SessionsState>>,
+}
+
+#[derive(Default)]
+struct SessionsState {
+    links: HashMap<String, Link>,
+    next_restore_generation: u64,
+}
+
+impl SessionsState {
+    fn alloc_restore_generation(&mut self) -> u64 {
+        self.next_restore_generation = self.next_restore_generation.wrapping_add(1);
+        if self.next_restore_generation == 0 {
+            self.next_restore_generation = 1;
+        }
+        self.next_restore_generation
+    }
 }
 
 struct Link {
     directory_header: String,
+    last_seq: Option<i64>,
+    context_window: Option<u64>,
     turn: Option<Arc<Turn>>,
     restoring: bool,
     restore_generation: u64,
@@ -51,6 +69,7 @@ struct Link {
 pub(super) enum TurnState {
     #[default]
     PreAdmission,
+    Admitting,
     Admitted,
     Interrupted,
     Settled,
@@ -100,28 +119,34 @@ pub(crate) enum CancelTarget {
 
 /// Reserves a link while its backend work is being settled. An error leaves
 /// the link available for retry rather than losing track of live work.
-pub(super) struct Detach<'a> {
-    pub(super) sessions: &'a Sessions,
-    pub(super) id: &'a str,
+pub(crate) struct Detach {
+    pub(super) sessions: Sessions,
+    pub(super) id: String,
     pub(super) directory: String,
     pub(super) turn: Option<Arc<Turn>>,
+    armed: bool,
 }
 
-impl Detach<'_> {
-    pub(super) async fn finish(self) -> Result<(), Error> {
+impl Detach {
+    pub(super) async fn finish(mut self) -> Result<(), Error> {
         if let Some(turn) = &self.turn {
             turn.detached.cancel();
             turn.finished.cancelled().await;
         }
-        self.sessions.lock()?.remove(self.id);
+        let mut state = self.sessions.lock()?;
+        state.links.remove(&self.id);
+        self.armed = false;
         Ok(())
     }
 }
 
-impl Drop for Detach<'_> {
+impl Drop for Detach {
     fn drop(&mut self) {
-        if let Ok(mut links) = self.sessions.lock()
-            && let Some(link) = links.get_mut(self.id)
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut state) = self.sessions.lock()
+            && let Some(link) = state.links.get_mut(&self.id)
         {
             link.detaching = false;
         }
@@ -133,32 +158,43 @@ pub(super) struct Restore<'a> {
     id: String,
     created: bool,
     generation: u64,
+    armed: bool,
 }
 
 impl Restore<'_> {
-    pub(super) fn commit(self, directory_header: String) -> Result<(), Error> {
-        let mut links = self.sessions.lock()?;
-        let Some(link) = links.get_mut(&self.id) else {
+    pub(super) fn commit(
+        mut self,
+        directory_header: String,
+        context_window: Option<u64>,
+    ) -> Result<(), Error> {
+        let mut state = self.sessions.lock()?;
+        let Some(link) = state.links.get_mut(&self.id) else {
             return Err(internal("ACP session restore was cancelled"));
         };
-        if link.detaching || link.restore_generation != self.generation {
+        if link.detaching || !link.restoring || link.restore_generation != self.generation {
             return Err(internal("ACP session restore was cancelled"));
         }
         link.directory_header = directory_header;
+        link.context_window = context_window;
         link.restoring = false;
         link.restore_generation = 0;
+        self.armed = false;
         Ok(())
     }
 }
 
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
-        if let Ok(mut links) = self.sessions.lock()
-            && let Some(link) = links.get_mut(&self.id)
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut state) = self.sessions.lock()
+            && let Some(link) = state.links.get_mut(&self.id)
             && link.restoring
+            && link.restore_generation == self.generation
         {
-            if self.created {
-                links.remove(&self.id);
+            if self.created && !link.detaching {
+                state.links.remove(&self.id);
             } else {
                 link.restoring = false;
                 link.restore_generation = 0;
@@ -168,13 +204,28 @@ impl Drop for Restore<'_> {
 }
 
 impl Sessions {
-    pub(crate) fn bind(&self, id: String, directory_header: String) -> Result<(), Error> {
-        let mut links = self.lock()?;
-        links
+    pub(crate) fn bind(
+        &self,
+        id: String,
+        directory_header: String,
+        initial_seq: Option<i64>,
+        context_window: Option<u64>,
+    ) -> Result<(), Error> {
+        let mut state = self.lock()?;
+        state
+            .links
             .entry(id)
-            .and_modify(|link| link.directory_header.clone_from(&directory_header))
+            .and_modify(|link| {
+                link.directory_header.clone_from(&directory_header);
+                if let Some(seq) = initial_seq {
+                    link.last_seq = Some(link.last_seq.map_or(seq, |prev| prev.max(seq)));
+                }
+                link.context_window = context_window;
+            })
             .or_insert_with(|| Link {
                 directory_header,
+                last_seq: initial_seq,
+                context_window,
                 turn: None,
                 restoring: false,
                 restore_generation: 0,
@@ -188,22 +239,34 @@ impl Sessions {
         id: &str,
         directory_header: String,
     ) -> Result<Restore<'_>, Error> {
-        let mut links = self.lock()?;
-        let created = if let Some(link) = links.get_mut(id) {
+        let mut state = self.lock()?;
+        if let Some(link) = state.links.get(id) {
             if link.detaching || link.restoring {
                 return Err(internal("ACP session is already closing or restoring"));
             }
+            if link
+                .turn
+                .as_ref()
+                .is_some_and(|turn| !turn.finished.is_cancelled())
+            {
+                return Err(internal("ACP session already has an active turn"));
+            }
+        }
+        let generation = state.alloc_restore_generation();
+        let created = if let Some(link) = state.links.get_mut(id) {
             link.restoring = true;
-            link.restore_generation = link.restore_generation.wrapping_add(1);
+            link.restore_generation = generation;
             false
         } else {
-            links.insert(
+            state.links.insert(
                 id.to_owned(),
                 Link {
                     directory_header,
+                    last_seq: None,
+                    context_window: None,
                     turn: None,
                     restoring: true,
-                    restore_generation: 1,
+                    restore_generation: generation,
                     detaching: false,
                 },
             );
@@ -213,15 +276,45 @@ impl Sessions {
             sessions: self,
             id: id.to_owned(),
             created,
-            generation: links
-                .get(id)
-                .map(|link| link.restore_generation)
-                .unwrap_or(0),
+            generation,
+            armed: true,
         })
     }
 
     pub(crate) fn directory(&self, id: &str) -> Result<String, Error> {
         self.with_link(id, |link| link.directory_header.clone())
+    }
+
+    pub(crate) fn last_seq(&self, id: &str) -> Option<i64> {
+        self.lock()
+            .ok()?
+            .links
+            .get(id)
+            .and_then(|link| link.last_seq)
+    }
+
+    pub(crate) fn set_last_seq(&self, id: &str, seq: i64) {
+        if let Ok(mut state) = self.lock()
+            && let Some(link) = state.links.get_mut(id)
+        {
+            link.last_seq = Some(link.last_seq.map_or(seq, |prev| prev.max(seq)));
+        }
+    }
+
+    pub(crate) fn context_window(&self, id: &str) -> Option<u64> {
+        self.lock()
+            .ok()?
+            .links
+            .get(id)
+            .and_then(|link| link.context_window)
+    }
+
+    pub(crate) fn set_context_window(&self, id: &str, context_window: Option<u64>) {
+        if let Ok(mut state) = self.lock()
+            && let Some(link) = state.links.get_mut(id)
+        {
+            link.context_window = context_window;
+        }
     }
 
     pub(super) fn begin_turn(&self, id: &str) -> Result<(String, Arc<Turn>), Error> {
@@ -239,9 +332,9 @@ impl Sessions {
         })?
     }
 
-    pub(super) fn detach<'a>(&'a self, id: &'a str) -> Result<Option<Detach<'a>>, Error> {
-        let mut links = self.lock()?;
-        let Some(link) = links.get_mut(id) else {
+    pub(super) fn detach(&self, id: &str) -> Result<Option<Detach>, Error> {
+        let mut state = self.lock()?;
+        let Some(link) = state.links.get_mut(id) else {
             return Ok(None);
         };
         if link.detaching {
@@ -249,14 +342,15 @@ impl Sessions {
         }
         link.detaching = true;
         Ok(Some(Detach {
-            sessions: self,
-            id,
+            sessions: self.clone(),
+            id: id.to_owned(),
             directory: link.directory_header.clone(),
             turn: link
                 .turn
                 .as_ref()
                 .filter(|turn| !turn.finished.is_cancelled())
                 .cloned(),
+            armed: true,
         }))
     }
 
@@ -275,19 +369,37 @@ impl Sessions {
         })
     }
 
+    pub(crate) fn active_turns_for_shutdown(&self) -> Vec<(String, String, Arc<Turn>)> {
+        let Ok(state) = self.lock() else {
+            return Vec::new();
+        };
+        let mut turns = Vec::new();
+        for (id, link) in &state.links {
+            if let Some(turn) = &link.turn {
+                turn.detached.cancel();
+                turns.push((id.clone(), link.directory_header.clone(), Arc::clone(turn)));
+            }
+        }
+        turns
+    }
+
     fn with_link<T>(&self, id: &str, f: impl FnOnce(&mut Link) -> T) -> Result<T, Error> {
-        let mut links = self.lock()?;
-        let link = links
-            .get_mut(id)
-            .ok_or_else(|| Error::invalid_params().data("unknown ACP session"))?;
+        let mut state = self.lock()?;
+        let link = state.links.get_mut(id).ok_or_else(|| {
+            Error::new(ErrorCode::RESOURCE_NOT_FOUND, "Resource not found")
+                .data("unknown ACP session")
+        })?;
         if link.detaching {
             return Err(internal("ACP session is closing"));
+        }
+        if link.restoring {
+            return Err(internal("ACP session is restoring"));
         }
         Ok(f(link))
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Link>>, Error> {
-        self.links
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, SessionsState>, Error> {
+        self.state
             .lock()
             .map_err(|_| internal("ACP session state is unavailable"))
     }
@@ -364,3 +476,7 @@ pub(super) fn validate_directory(path: &Path) -> Result<&str, Error> {
     }
     Ok(raw)
 }
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

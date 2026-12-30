@@ -2,21 +2,23 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CreateElicitationRequest, ElicitationAcceptAction, ElicitationAction, ElicitationContentValue,
-    ElicitationFormMode, ElicitationSchema, ElicitationSessionScope, PermissionOption,
-    PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest, SessionId,
-    ToolCallId, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    BooleanPropertySchema, ClientCapabilities, CreateElicitationRequest, ElicitationAcceptAction,
+    ElicitationAction, ElicitationContentValue, ElicitationFormMode, ElicitationPropertySchema,
+    ElicitationSchema, ElicitationSessionScope, EnumOption, MultiSelectPropertySchema,
+    PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+    SessionId, SessionUpdate, StringPropertySchema, ToolCallId, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::{Client, Error};
 use ox_schema::permission::Asked;
 use serde_json::{Value, json};
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use super::backend::CONTROL_REQUEST_TIMEOUT;
 use super::internal;
 
 pub(crate) struct PermissionCall<'a> {
@@ -25,66 +27,62 @@ pub(crate) struct PermissionCall<'a> {
     pub(crate) connection: &'a ConnectionTo<Client>,
     pub(crate) cancellation: &'a CancellationToken,
     pub(crate) directory: &'a str,
-    pub(crate) settled: &'a Notify,
+    pub(crate) settled: &'a CancellationToken,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct ClientRequests {
-    capabilities: Arc<Mutex<agent_client_protocol::v1::schema::ClientCapabilities>>,
-    pending_permissions: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    capabilities: Arc<Mutex<ClientCapabilities>>,
+    pending_permissions: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    pending_forms: Arc<Mutex<HashMap<String, CancellationToken>>>,
 }
 
 impl ClientRequests {
-    pub(crate) fn set_capabilities(
-        &self,
-        capabilities: agent_client_protocol::v1::schema::ClientCapabilities,
-    ) {
-        if let Ok(mut stored) = self.capabilities.lock() {
-            *stored = capabilities;
-        }
+    pub(crate) fn set_capabilities(&self, capabilities: ClientCapabilities) {
+        let mut stored = self
+            .capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *stored = capabilities;
     }
 
     pub(crate) fn supports_form_elicitation(&self) -> bool {
         self.capabilities
             .lock()
-            .ok()
-            .and_then(|stored| stored.elicitation.clone())
+            .unwrap_or_else(PoisonError::into_inner)
+            .elicitation
+            .as_ref()
             .is_some_and(|capabilities| capabilities.supports_form())
     }
 
     pub(crate) fn supports_compaction_updates(&self) -> bool {
         self.capabilities
             .lock()
-            .ok()
-            .and_then(|stored| stored.session.clone())
-            .and_then(|session| session.compaction)
+            .unwrap_or_else(PoisonError::into_inner)
+            .session
+            .as_ref()
+            .and_then(|session| session.compaction.as_ref())
             .is_some()
     }
 
     pub(crate) fn supports_notices(&self) -> bool {
         self.capabilities
             .lock()
-            .ok()
-            .and_then(|stored| stored.session.clone())
-            .and_then(|session| session.notices)
+            .unwrap_or_else(PoisonError::into_inner)
+            .session
+            .as_ref()
+            .and_then(|session| session.notices.as_ref())
             .is_some()
     }
 
-    pub(crate) fn allows_update(
-        &self,
-        update: &agent_client_protocol::v1::schema::SessionUpdate,
-    ) -> bool {
+    pub(crate) fn allows_update(&self, update: &SessionUpdate) -> bool {
         if matches!(
             update,
-            agent_client_protocol::v1::schema::SessionUpdate::CompactionUpdate(_)
-                | agent_client_protocol::v1::schema::SessionUpdate::CompactionSummaryChunk(_)
+            SessionUpdate::CompactionUpdate(_) | SessionUpdate::CompactionSummaryChunk(_)
         ) {
             return self.supports_compaction_updates();
         }
-        if matches!(
-            update,
-            agent_client_protocol::v1::schema::SessionUpdate::Notice(_)
-        ) {
+        if matches!(update, SessionUpdate::Notice(_)) {
             return self.supports_notices();
         }
         true
@@ -94,37 +92,80 @@ impl ClientRequests {
         CancellationToken::new()
     }
 
-    pub(crate) fn begin_permission(&self, request_id: &str) -> Option<Arc<Notify>> {
+    pub(crate) fn begin_permission(&self, request_id: &str) -> Option<CancellationToken> {
         let mut pending = self
             .pending_permissions
             .lock()
-            .expect("permission registry poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         if pending.contains_key(request_id) {
             return None;
         }
-        let notification = Arc::new(Notify::new());
-        pending.insert(request_id.to_owned(), notification.clone());
-        Some(notification)
+        let token = CancellationToken::new();
+        pending.insert(request_id.to_owned(), token.clone());
+        Some(token)
     }
 
     pub(crate) fn finish_permission(&self, request_id: &str) {
         self.pending_permissions
             .lock()
-            .expect("permission registry poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(request_id);
     }
 
     pub(crate) fn cancel_permission(&self, request_id: &str) -> bool {
-        let notification = self
+        let token = self
             .pending_permissions
             .lock()
-            .expect("permission registry poisoned")
-            .remove(request_id);
-        let Some(notification) = notification else {
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(request_id)
+            .cloned();
+        let Some(token) = token else {
             return false;
         };
-        notification.notify_one();
+        token.cancel();
         true
+    }
+
+    pub(crate) fn begin_form(&self, form_id: &str) -> bool {
+        let mut pending = self
+            .pending_forms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pending.contains_key(form_id) {
+            return false;
+        }
+        pending.insert(form_id.to_owned(), CancellationToken::new());
+        true
+    }
+
+    pub(crate) fn cancel_form(&self, form_id: &str) -> bool {
+        let token = self
+            .pending_forms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(form_id)
+            .cloned();
+        let Some(token) = token else {
+            return false;
+        };
+        token.cancel();
+        true
+    }
+
+    pub(crate) fn finish_form(&self, form_id: &str) {
+        self.pending_forms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(form_id);
+    }
+
+    fn form_token(&self, form_id: &str) -> CancellationToken {
+        self.pending_forms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(form_id)
+            .cloned()
+            .unwrap_or_else(CancellationToken::new)
     }
 
     pub(crate) async fn request_permission(
@@ -141,6 +182,9 @@ impl ClientRequests {
             directory,
             settled,
         } = call;
+        if settled.is_cancelled() {
+            return Ok(PermissionResult::Cancelled);
+        }
         let tool_call_id = asked
             .source
             .as_ref()
@@ -162,6 +206,11 @@ impl ClientRequests {
         let sent = connection.send_request(request);
         let cancellation_handle = sent.cancellation_handle();
         let response = tokio::select! {
+            biased;
+            () = settled.cancelled() => {
+                let _ = cancellation_handle.cancel();
+                return Ok(PermissionResult::Cancelled);
+            }
             result = sent.block_task() => {
                 match result {
                     Ok(response) => response,
@@ -173,11 +222,6 @@ impl ClientRequests {
                 }
             }
             () = cancellation.cancelled() => {
-                let _ = cancellation_handle.cancel();
-                reply_permission(http, base, asked, directory, "reject", None).await?;
-                return Ok(PermissionResult::Cancelled);
-            }
-            () = settled.notified() => {
                 let _ = cancellation_handle.cancel();
                 reply_permission(http, base, asked, directory, "reject", None).await?;
                 return Ok(PermissionResult::Cancelled);
@@ -226,16 +270,16 @@ impl ClientRequests {
         directory: &str,
     ) -> Result<ElicitationResult, Error> {
         let (session_id, form_id) = form_identity(form)?;
+        let settled = self.form_token(&form_id);
+        if settled.is_cancelled() {
+            return Ok(ElicitationResult::Cancelled);
+        }
         if !self.supports_form_elicitation() {
             settle_form_cancel(http, base, &session_id, &form_id, directory).await?;
             return Err(internal("client does not support elicitation"));
         }
         let scope = ElicitationSessionScope::new(SessionId::new(session_id.clone()));
-        let schema = ElicitationSchema::new().property(
-            "answer",
-            agent_client_protocol::v1::schema::StringPropertySchema::new(),
-            true,
-        );
+        let schema = build_elicitation_schema(form);
         let request = CreateElicitationRequest::new(
             ElicitationFormMode::new(scope, schema),
             form.pointer("/title")
@@ -245,7 +289,21 @@ impl ClientRequests {
         let sent = connection.send_request(request);
         let cancellation_handle = sent.cancellation_handle();
         let response = tokio::select! {
-            result = sent.block_task() => result?,
+            biased;
+            () = settled.cancelled() => {
+                let _ = cancellation_handle.cancel();
+                return Ok(ElicitationResult::Cancelled);
+            }
+            result = sent.block_task() => {
+                match result {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let _ = cancellation_handle.cancel();
+                        settle_form_cancel(http, base, &session_id, &form_id, directory).await?;
+                        return Err(error);
+                    }
+                }
+            }
             () = cancellation.cancelled() => {
                 let _ = cancellation_handle.cancel();
                 settle_form_cancel(http, base, &session_id, &form_id, directory).await?;
@@ -301,6 +359,177 @@ pub(crate) enum ElicitationResult {
     Cancelled,
 }
 
+struct FormOption<'a> {
+    value: &'a str,
+    label: &'a str,
+    description: Option<&'a str>,
+}
+
+fn default_elicitation_schema() -> ElicitationSchema {
+    ElicitationSchema::new().property("answer", StringPropertySchema::new(), true)
+}
+
+fn build_elicitation_schema(form: &Value) -> ElicitationSchema {
+    let Some(fields) = form.get("fields").and_then(Value::as_array) else {
+        return default_elicitation_schema();
+    };
+    let mut schema = ElicitationSchema::new();
+    for field in fields {
+        let Some(key) = field
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+        else {
+            continue;
+        };
+        let required = field
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        schema = schema.property(key, field_property(field), required);
+    }
+    if schema.properties.is_empty() {
+        return default_elicitation_schema();
+    }
+    schema
+}
+
+fn field_property(field: &Value) -> ElicitationPropertySchema {
+    let title = field.get("title").and_then(Value::as_str);
+    let description = field.get("description").and_then(Value::as_str);
+    let custom = field
+        .get("custom")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let options = parse_form_options(field);
+
+    match field.get("type").and_then(Value::as_str) {
+        Some("string") => {
+            if !options.is_empty() && !custom {
+                string_property(
+                    title,
+                    description.map(str::to_owned),
+                    Some(to_enum_options(&options)),
+                )
+            } else {
+                let full_description = if custom {
+                    description_with_option_hints(description, &options)
+                } else {
+                    description.map(str::to_owned)
+                };
+                string_property(title, full_description, None)
+            }
+        }
+        Some("multiselect") => {
+            if !options.is_empty() && !custom {
+                let mut property = MultiSelectPropertySchema::titled(to_enum_options(&options));
+                if let Some(title) = title {
+                    property = property.title(title);
+                }
+                if let Some(description) = description {
+                    property = property.description(description);
+                }
+                ElicitationPropertySchema::Array(property)
+            } else {
+                let full_description = description_with_option_hints(description, &options);
+                string_property(title, full_description, None)
+            }
+        }
+        Some("boolean") => {
+            let mut property = BooleanPropertySchema::new();
+            if let Some(title) = title {
+                property = property.title(title);
+            }
+            if let Some(description) = description {
+                property = property.description(description);
+            }
+            if let Some(default) = field.get("default").and_then(Value::as_bool) {
+                property = property.default_value(default);
+            }
+            ElicitationPropertySchema::Boolean(property)
+        }
+        _ => string_property(title, description.map(str::to_owned), None),
+    }
+}
+
+fn parse_form_options(field: &Value) -> Vec<FormOption<'_>> {
+    let Some(options) = field.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    options
+        .iter()
+        .filter_map(|option| {
+            let value = option.get("value").and_then(Value::as_str)?;
+            let label = option.get("label").and_then(Value::as_str).unwrap_or(value);
+            let description = option
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty());
+            Some(FormOption {
+                value,
+                label,
+                description,
+            })
+        })
+        .collect()
+}
+
+fn to_enum_options(options: &[FormOption<'_>]) -> Vec<EnumOption> {
+    options
+        .iter()
+        .map(|option| {
+            let mut item = EnumOption::new(option.value, option.label);
+            if let Some(description) = option.description {
+                item = item.description(description);
+            }
+            item
+        })
+        .collect()
+}
+
+fn description_with_option_hints(
+    description: Option<&str>,
+    options: &[FormOption<'_>],
+) -> Option<String> {
+    if options.is_empty() {
+        return description.map(str::to_owned);
+    }
+    let formatted: Vec<String> = options
+        .iter()
+        .map(
+            |option| match (option.label == option.value, option.description) {
+                (true, Some(desc)) => format!("{} ({desc})", option.label),
+                (true, None) => option.label.to_owned(),
+                (false, Some(desc)) => format!("{} [{}] ({desc})", option.label, option.value),
+                (false, None) => format!("{} [{}]", option.label, option.value),
+            },
+        )
+        .collect();
+    let hints = format!("Options: {}", formatted.join(", "));
+    match description.filter(|text| !text.is_empty()) {
+        Some(existing) => Some(format!("{existing}\n{hints}")),
+        None => Some(hints),
+    }
+}
+
+fn string_property(
+    title: Option<&str>,
+    description: Option<String>,
+    one_of: Option<Vec<EnumOption>>,
+) -> ElicitationPropertySchema {
+    let mut property = StringPropertySchema::new();
+    if let Some(title) = title {
+        property = property.title(title);
+    }
+    if let Some(description) = description {
+        property = property.description(description);
+    }
+    if let Some(options) = one_of {
+        property = property.one_of(options);
+    }
+    ElicitationPropertySchema::String(property)
+}
+
 fn permission_locations(resources: &[String]) -> Vec<ToolCallLocation> {
     resources
         .iter()
@@ -348,6 +577,7 @@ async fn reply_permission(
             asked.session_id, asked.id
         ))
         .header("x-opencode-directory", directory)
+        .timeout(CONTROL_REQUEST_TIMEOUT)
         .json(&body)
         .send()
         .await
@@ -422,10 +652,12 @@ async fn settle_form(
     answer: Option<Value>,
 ) -> Result<(), Error> {
     let url = format!("{base}/api/session/{session_id}/form/{form_id}");
+    let is_cancel = answer.is_none();
     let response = match answer {
         Some(answer) => {
             http.post(format!("{url}/reply"))
                 .header("x-opencode-directory", directory)
+                .timeout(CONTROL_REQUEST_TIMEOUT)
                 .json(&json!({"answer": answer}))
                 .send()
                 .await
@@ -433,16 +665,25 @@ async fn settle_form(
         None => {
             http.delete(format!("{url}?message=cancelled"))
                 .header("x-opencode-directory", directory)
+                .timeout(CONTROL_REQUEST_TIMEOUT)
                 .send()
                 .await
         }
     }
     .map_err(internal)?;
-    if !response.status().is_success() {
-        return Err(internal(format!(
-            "form settlement returned {}",
-            response.status()
-        )));
+    let status = response.status();
+    if status.is_success()
+        || (is_cancel
+            && matches!(
+                status,
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::CONFLICT
+            ))
+    {
+        return Ok(());
     }
-    Ok(())
+    Err(internal(format!("form settlement returned {status}")))
 }
+
+#[cfg(test)]
+#[path = "client_requests_tests.rs"]
+mod tests;

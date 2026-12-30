@@ -17,9 +17,9 @@
 
 use agent_client_protocol::v1::schema::{
     CompactionStatus, CompactionSummaryChunk, CompactionUpdate, Content, ContentBlock,
-    ContentChunk, Notice, NoticeSeverity, SessionInfoUpdate, SessionUpdate, TextContent, ToolCall,
-    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    ToolKind,
+    ContentChunk, ImageContent, Notice, NoticeSeverity, SessionInfoUpdate, SessionUpdate,
+    TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use serde_json::Value;
 
@@ -36,11 +36,30 @@ impl CompactionIds {
     }
 }
 
-pub fn translate_with_compactions(
+#[derive(Debug, Default)]
+pub struct UsageTracker {
+    context_window: Option<u64>,
+    last_step_used: Option<u64>,
+    cumulative_cost: Option<f64>,
+}
+
+impl UsageTracker {
+    #[must_use]
+    pub fn new(context_window: Option<u64>) -> Self {
+        Self {
+            context_window: context_window.filter(|&size| size > 0),
+            last_step_used: None,
+            cumulative_cost: None,
+        }
+    }
+}
+
+pub fn translate_with_state(
     kind: &str,
     data: &Value,
     tool_names: &ToolNames,
     compactions: &mut CompactionIds,
+    usage: &mut UsageTracker,
 ) -> Vec<SessionUpdate> {
     match kind {
         "session.text.delta" => data
@@ -94,8 +113,9 @@ pub fn translate_with_compactions(
                 ))]
             })
             .unwrap_or_default(),
+        "session.step.ended" => step_ended_usage(data, usage).into_iter().collect(),
         "session.usage.updated" | "session.usage.recorded" => {
-            super::updates::usage(data).into_iter().collect()
+            session_usage(data, usage).into_iter().collect()
         }
         "session.compaction.started" => compaction_started(data, compactions).into_iter().collect(),
         "session.compaction.delta" => compaction_delta(data, compactions).into_iter().collect(),
@@ -137,6 +157,28 @@ pub fn learn_tool_name(tool_names: &mut ToolNames, data: &Value) {
 
 fn chunk(update: SessionUpdate) -> Vec<SessionUpdate> {
     vec![update]
+}
+
+fn step_ended_usage(data: &Value, usage: &mut UsageTracker) -> Option<SessionUpdate> {
+    let used = super::updates::step_context_used(data)?;
+    usage.last_step_used = Some(used);
+    if usage.cumulative_cost.is_none() {
+        usage.cumulative_cost = super::updates::cost_usd(data);
+    }
+    let size = usage.context_window?;
+    super::updates::build_usage_update(used, size, usage.cumulative_cost)
+}
+
+fn session_usage(data: &Value, usage: &mut UsageTracker) -> Option<SessionUpdate> {
+    if let Some(update) = super::updates::usage(data) {
+        return Some(update);
+    }
+    if let Some(cost) = super::updates::cost_usd(data) {
+        usage.cumulative_cost = Some(cost);
+    }
+    let used = usage.last_step_used?;
+    let size = usage.context_window?;
+    super::updates::build_usage_update(used, size, usage.cumulative_cost)
 }
 
 /// `session.tool.called` → an ACP tool card in `in_progress`.
@@ -390,14 +432,27 @@ fn replay_user(message: &Value) -> Vec<SessionUpdate> {
     }
     if let Some(files) = message.get("files").and_then(Value::as_array) {
         for file in files {
-            let (Some(data), Some(mime)) = (file.string("data"), file.string("mime")) else {
+            let Some(mime) = file.string("mime").filter(|mime| !mime.is_empty()) else {
                 continue;
             };
-            updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(
-                ContentBlock::Image(agent_client_protocol::v1::schema::ImageContent::new(
-                    data, mime,
-                )),
-            )));
+            let name = file.string("name").filter(|name| !name.is_empty());
+            let block = if mime.starts_with("image/")
+                && let Some(data) = file.string("data").filter(|data| !data.is_empty())
+            {
+                ContentBlock::Image(ImageContent::new(data, mime))
+            } else if let Some(uri) = file
+                .pointer("/source/uri")
+                .and_then(Value::as_str)
+                .filter(|uri| !uri.is_empty())
+            {
+                super::content::resource_link(uri, name, Some(mime))
+            } else {
+                ContentBlock::Text(TextContent::new(format!(
+                    "[attached file: {} ({mime})]",
+                    name.unwrap_or("file")
+                )))
+            };
+            updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(block)));
         }
     }
     updates
@@ -463,3 +518,7 @@ fn content_blocks(content: Option<&Value>) -> Option<Vec<ToolCallContent>> {
         .collect::<Vec<_>>();
     (!blocks.is_empty()).then_some(blocks)
 }
+
+#[cfg(test)]
+#[path = "translate_tests.rs"]
+mod tests;

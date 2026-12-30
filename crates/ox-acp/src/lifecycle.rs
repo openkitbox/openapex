@@ -12,8 +12,9 @@ use agent_client_protocol::v1::schema::{
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::backend::CONTROL_REQUEST_TIMEOUT;
 use super::bridge::Bridge;
-use super::session::{TurnState, setup_directory, validate_directory, validate_id};
+use super::session::{Detach, TurnState, setup_directory, validate_directory, validate_id};
 
 pub(super) fn capabilities() -> SessionCapabilities {
     SessionCapabilities::new()
@@ -55,11 +56,12 @@ impl Bridge {
         if let Some(connection) = replay {
             self.replay(id, &directory, connection).await?;
         }
+        let context_window = catalog.context_window(model.as_ref());
         let response = Restored {
             modes: catalog.modes(info.agent.as_deref()),
             options: catalog.options(model.as_ref(), info.agent.as_deref()),
         };
-        restore.commit(directory)?;
+        restore.commit(directory, context_window)?;
         if let Some(connection) = replay {
             self.send_available_commands(id, connection).await?;
         }
@@ -118,6 +120,7 @@ impl Bridge {
                 .http
                 .get(url)
                 .header("x-opencode-directory", &directory)
+                .timeout(CONTROL_REQUEST_TIMEOUT)
                 .send()
                 .await
                 .map_err(super::internal)?;
@@ -140,46 +143,59 @@ impl Bridge {
         Ok(ListSessionsResponse::new(sessions).next_cursor(next_cursor))
     }
 
-    pub async fn close_session(
+    pub(crate) fn begin_detach(&self, id: &str) -> Result<Option<Detach>, Error> {
+        validate_id(id)?;
+        self.sessions.detach(id)
+    }
+
+    pub(crate) async fn finish_close_session(
         &self,
-        request: CloseSessionRequest,
+        link: Option<Detach>,
     ) -> Result<CloseSessionResponse, Error> {
-        let id = request.session_id.0;
-        validate_id(&id)?;
-        if let Some(link) = self.sessions.detach(&id)? {
+        if let Some(link) = link {
             close_link(&self.http, &self.base, &link).await?;
             link.finish().await?;
         }
         Ok(CloseSessionResponse::new())
     }
 
-    pub async fn delete_session(
+    pub async fn close_session(
         &self,
-        request: DeleteSessionRequest,
+        request: CloseSessionRequest,
+    ) -> Result<CloseSessionResponse, Error> {
+        let link = self.begin_detach(&request.session_id.0)?;
+        self.finish_close_session(link).await
+    }
+
+    pub(crate) async fn finish_delete_session(
+        &self,
+        id: &str,
+        link: Option<Detach>,
     ) -> Result<DeleteSessionResponse, Error> {
-        let id = request.session_id.0;
-        validate_id(&id)?;
-        let link = self.sessions.detach(&id)?;
         if let Some(link) = &link {
             close_link(&self.http, &self.base, link).await?;
         }
         let url = format!("{}/api/session/{id}", self.base);
-        let response = self
-            .http
-            .delete(url)
-            .send()
-            .await
-            .map_err(super::internal)?;
+        let mut request = self.http.delete(url).timeout(CONTROL_REQUEST_TIMEOUT);
+        if let Some(link) = &link {
+            request = request.header("x-opencode-directory", &link.directory);
+        }
+        let response = request.send().await.map_err(super::internal)?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             let body = response.text().await.map_err(super::internal)?;
-            let body: Value = serde_json::from_str(&body).map_err(super::internal)?;
-            if body.get("_tag").and_then(Value::as_str) == Some("SessionNotFoundError") {
+            let is_session_not_found =
+                serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .is_some_and(|value| {
+                        value.get("_tag").and_then(Value::as_str) == Some("SessionNotFoundError")
+                    });
+            if is_session_not_found {
                 if let Some(link) = link {
                     link.finish().await?;
                 }
                 return Ok(DeleteSessionResponse::new());
             }
-            return Err(super::wire_error(404, &body.to_string()));
+            return Err(super::wire_error(404, &body));
         }
         Self::checked(response).await?;
         if let Some(link) = link {
@@ -187,14 +203,19 @@ impl Bridge {
         }
         Ok(DeleteSessionResponse::new())
     }
+
+    pub async fn delete_session(
+        &self,
+        request: DeleteSessionRequest,
+    ) -> Result<DeleteSessionResponse, Error> {
+        let id = &request.session_id.0;
+        let link = self.begin_detach(id)?;
+        self.finish_delete_session(id, link).await
+    }
 }
 
-async fn close_link(
-    http: &reqwest::Client,
-    base: &str,
-    link: &super::session::Detach<'_>,
-) -> Result<(), Error> {
-    let id = link.id;
+async fn close_link(http: &reqwest::Client, base: &str, link: &Detach) -> Result<(), Error> {
+    let id = &link.id;
     let needs_interrupt = if let Some(turn) = &link.turn {
         // Delegate interruption to the active turn so it either exits
         // pre-admission or sends the single post-admission `/interrupt`.
@@ -202,7 +223,7 @@ async fn close_link(
         turn.finished.cancelled().await;
         match turn.state() {
             TurnState::PreAdmission | TurnState::Interrupted | TurnState::Settled => false,
-            TurnState::Admitted => true,
+            TurnState::Admitting | TurnState::Admitted => true,
             TurnState::InterruptFailed(message) => {
                 return Err(Error::internal_error().data(message));
             }
@@ -214,7 +235,7 @@ async fn close_link(
         let request = http.post(format!("{base}/api/session/{id}/interrupt"));
         Bridge::send(request, &link.directory).await?;
     }
-    Bridge::send(
+    Bridge::send_unbounded(
         http.post(format!("{base}/api/experimental/session/{id}/wait")),
         &link.directory,
     )
