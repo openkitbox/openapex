@@ -1,6 +1,8 @@
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -36,6 +38,45 @@ impl ModelDiscovery for BlockingDiscovery {
             started.notify_one();
             release.notified().await;
             res.map_err(|msg| anyhow::anyhow!("{msg}"))
+        })
+    }
+}
+
+struct DiscoveryStep {
+    delay: Duration,
+    result: Result<Vec<ModelEntry>, String>,
+}
+
+struct SequenceDiscovery {
+    calls: Arc<AtomicUsize>,
+    responses: Mutex<VecDeque<DiscoveryStep>>,
+}
+
+impl SequenceDiscovery {
+    fn new(calls: Arc<AtomicUsize>, responses: Vec<DiscoveryStep>) -> Self {
+        Self {
+            calls,
+            responses: Mutex::new(responses.into_iter().collect()),
+        }
+    }
+}
+
+impl ModelDiscovery for SequenceDiscovery {
+    fn discover<'a>(&'a self, _provider: &'a str) -> ModelDiscoveryFuture<'a> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let next = self
+            .responses
+            .lock()
+            .expect("sequence discovery lock")
+            .pop_front();
+        Box::pin(async move {
+            let Some(step) = next else {
+                anyhow::bail!("unexpected ACP model discovery call #{call}");
+            };
+            if !step.delay.is_zero() {
+                tokio::time::sleep(step.delay).await;
+            }
+            step.result.map_err(|msg| anyhow::anyhow!("{msg}"))
         })
     }
 }
@@ -505,6 +546,276 @@ command = ["agy", "acp", "--stdio"]
     let after_limits = catalog.runtime_limits_for(Some("http"), "gpt-4")?;
     assert_eq!(after_limits.shared_context.tokens(), Some(128_000));
     assert_eq!(after_limits.output.tokens(), Some(8_192));
+
+    server.join().expect("mock HTTP server thread finished");
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_refresh_skips_acp_after_live_update() -> Result<()> {
+    let ok_body = r#"{"data":[{"id":"gpt-4","context_length":128000,"max_output_tokens":8192}]}"#;
+    let (addr, server) = serve_http_responses(vec![(200, ok_body.to_owned())])?;
+
+    let raw = format!(
+        r#"
+[providers.http]
+base_url = "http://{addr}"
+
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+"#
+    );
+    let config: LlmConfig = toml::from_str(&raw)?;
+    config.validate()?;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let catalog = ModelCatalog::new_with_discovery(
+        &config,
+        Some(Arc::new(SequenceDiscovery::new(
+            Arc::clone(&calls),
+            Vec::new(),
+        ))),
+    );
+    catalog.update_provider_entries(
+        "agy",
+        vec![acp_entry("agy", "live-model", Some("Live Model"))],
+    );
+
+    let refresh = catalog
+        .background_refresh()
+        .expect("catalog is stale after live ACP update");
+    refresh.await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "background refresh must not probe an ACP provider populated by live updates"
+    );
+    let entries = catalog.cached();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.provider == "agy" && e.id == "live-model"),
+        "live ACP entry must be preserved"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.provider == "http" && e.id == "gpt-4"),
+        "HTTP endpoint must still refresh"
+    );
+    assert!(
+        catalog.background_refresh().is_none(),
+        "snapshot should be fresh after background refresh"
+    );
+
+    server.join().expect("mock HTTP server thread finished");
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_refresh_skips_acp_after_initial_refresh_discovery() -> Result<()> {
+    let ok_body = r#"{"data":[{"id":"gpt-4","context_length":128000,"max_output_tokens":8192}]}"#;
+    let (addr, server) = serve_http_responses(vec![
+        (500, "http down".to_owned()),
+        (200, ok_body.to_owned()),
+    ])?;
+
+    let raw = format!(
+        r#"
+[providers.http]
+base_url = "http://{addr}"
+
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+"#
+    );
+    let config: LlmConfig = toml::from_str(&raw)?;
+    config.validate()?;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let catalog = ModelCatalog::new_with_discovery(
+        &config,
+        Some(Arc::new(SequenceDiscovery::new(
+            Arc::clone(&calls),
+            vec![DiscoveryStep {
+                delay: Duration::ZERO,
+                result: Ok(vec![acp_entry("agy", "gemini-2.5-pro", Some("Gemini Pro"))]),
+            }],
+        ))),
+    );
+
+    let err = catalog
+        .refresh()
+        .await
+        .expect_err("all-HTTP outage must keep snapshot stale");
+    assert!(
+        err.to_string()
+            .contains("all 1 model-list endpoints failed")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        catalog
+            .cached()
+            .iter()
+            .any(|e| e.provider == "agy" && e.id == "gemini-2.5-pro")
+    );
+
+    let refresh = catalog
+        .background_refresh()
+        .expect("catalog remains stale after HTTP outage");
+    refresh.await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "background refresh must skip ACP provider already discovered on initial refresh"
+    );
+    let entries = catalog.cached();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.provider == "agy" && e.id == "gemini-2.5-pro"),
+        "discovered ACP entry must be preserved"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.provider == "http" && e.id == "gpt-4"),
+        "HTTP entries must update normally"
+    );
+    assert!(
+        catalog.background_refresh().is_none(),
+        "snapshot should be fresh after background refresh"
+    );
+
+    server.join().expect("mock HTTP server thread finished");
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_refresh_retries_failed_acp_probe_then_skips_subsequent_probe() -> Result<()> {
+    let ok_body = r#"{"data":[{"id":"gpt-4","context_length":128000,"max_output_tokens":8192}]}"#;
+    let (addr, server) = serve_http_responses(vec![
+        (500, "http down".to_owned()),
+        (500, "http still down".to_owned()),
+        (200, ok_body.to_owned()),
+    ])?;
+
+    let raw = format!(
+        r#"
+[providers.http]
+base_url = "http://{addr}"
+
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+"#
+    );
+    let config: LlmConfig = toml::from_str(&raw)?;
+    config.validate()?;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let catalog = ModelCatalog::new_with_discovery(
+        &config,
+        Some(Arc::new(SequenceDiscovery::new(
+            Arc::clone(&calls),
+            vec![
+                DiscoveryStep {
+                    delay: Duration::ZERO,
+                    result: Err("cold start failed".to_owned()),
+                },
+                DiscoveryStep {
+                    // Longer than HTTP BACKGROUND_PROBE_TIMEOUT (2s), well under
+                    // ACP_BACKGROUND_PROBE_TIMEOUT (10s).
+                    delay: Duration::from_millis(2200),
+                    result: Ok(vec![acp_entry("agy", "gemini-2.5-pro", Some("Gemini Pro"))]),
+                },
+            ],
+        ))),
+    );
+
+    let err = catalog
+        .refresh()
+        .await
+        .expect_err("all-HTTP outage must keep snapshot stale");
+    assert!(
+        err.to_string()
+            .contains("all 1 model-list endpoints failed")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        catalog
+            .cached()
+            .iter()
+            .any(|e| e.provider == "agy" && e.id == "default"),
+        "failed initial ACP probe falls back to default entry"
+    );
+
+    // First stale background refresh retries the previously failed ACP probe.
+    let first_bg = catalog
+        .background_refresh()
+        .expect("catalog is stale after failed refresh");
+    first_bg.await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "background refresh must retry an ACP provider whose initial probe failed"
+    );
+    let after_retry = catalog.cached();
+    assert!(
+        after_retry
+            .iter()
+            .any(|e| e.provider == "agy" && e.id == "gemini-2.5-pro"),
+        "retried background probe must populate discovered ACP models"
+    );
+    assert!(
+        !after_retry
+            .iter()
+            .any(|e| e.provider == "agy" && e.id == "default"),
+        "fallback default entry must be replaced by discovered models"
+    );
+
+    // Wait past the 5s background failure backoff (HTTP returned 500 above so
+    // the snapshot stays stale) and verify a second background refresh does
+    // not re-probe the now-discovered ACP provider.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(refresh) = catalog.background_refresh() {
+                refresh.await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("second background refresh completed after failure backoff");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "discovered ACP provider must not be re-probed on subsequent background refresh"
+    );
+    let final_entries = catalog.cached();
+    assert!(
+        final_entries
+            .iter()
+            .any(|e| e.provider == "agy" && e.id == "gemini-2.5-pro"),
+        "discovered ACP entry must remain cached"
+    );
+    assert!(
+        final_entries
+            .iter()
+            .any(|e| e.provider == "http" && e.id == "gpt-4"),
+        "HTTP endpoint must refresh on subsequent background probe"
+    );
+    assert!(
+        catalog.background_refresh().is_none(),
+        "snapshot should be fresh after successful background refresh"
+    );
 
     server.join().expect("mock HTTP server thread finished");
     Ok(())

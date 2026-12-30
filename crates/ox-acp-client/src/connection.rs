@@ -10,7 +10,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use agent_client_protocol as acp;
@@ -63,7 +63,11 @@ pub enum AcpError {
     },
     /// Protocol or transport error from the ACP peer.
     #[error("ACP protocol error for `{provider}`: {message}")]
-    Protocol { provider: String, message: String },
+    Protocol {
+        provider: String,
+        code: Option<i32>,
+        message: String,
+    },
     /// Provider name is not configured as an ACP provider.
     #[error("unknown ACP provider `{0}`")]
     UnknownProvider(String),
@@ -72,10 +76,51 @@ pub enum AcpError {
     Closed(String),
 }
 
-/// Per-session notification subscription. Dropping it unregisters the channel.
+impl AcpError {
+    /// Whether the peer returned JSON-RPC `-32002` (`RESOURCE_NOT_FOUND`),
+    /// indicating the remote session no longer exists.
+    #[must_use]
+    pub fn is_session_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Protocol {
+                code: Some(code),
+                ..
+            } if *code == acp::ErrorCode::RESOURCE_NOT_FOUND.value()
+        )
+    }
+
+    /// Whether this error indicates a transport/process failure or timeout
+    /// rather than a peer protocol rejection.
+    #[must_use]
+    pub fn is_transport_or_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Closed(_) | Self::Timeout { .. } | Self::Process { .. }
+        )
+    }
+}
+
+/// Result of a single `session/prompt` turn, preserving any top-level `usage`
+/// payload returned alongside the standard [`PromptResponse`] fields.
+#[derive(Debug, Clone)]
+pub struct PromptTurnResponse {
+    /// Standard ACP `PromptResponse`.
+    pub response: PromptResponse,
+    /// Optional raw top-level `usage` JSON value returned by the peer.
+    pub raw_usage: Option<serde_json::Value>,
+}
+
+type SubscriberEntry = (u64, mpsc::UnboundedSender<SessionUpdate>);
+type SubscriberMap = DashMap<String, SubscriberEntry>;
+type AttachedSessionMap = DashMap<String, Option<DiscoveredConfig>>;
+
+/// Per-session notification subscription. Dropping it unregisters the channel
+/// only if it is still the active subscription for that session.
 pub struct UpdateSubscription {
     session_id: String,
-    subscribers: Arc<DashMap<String, mpsc::UnboundedSender<SessionUpdate>>>,
+    sub_id: u64,
+    subscribers: Arc<SubscriberMap>,
     rx: mpsc::UnboundedReceiver<SessionUpdate>,
 }
 
@@ -84,11 +129,18 @@ impl UpdateSubscription {
     pub async fn recv(&mut self) -> Option<SessionUpdate> {
         self.rx.recv().await
     }
+
+    /// Non-blocking drain of the next already-buffered `SessionUpdate`.
+    #[must_use]
+    pub fn try_recv(&mut self) -> Option<SessionUpdate> {
+        self.rx.try_recv().ok()
+    }
 }
 
 impl Drop for UpdateSubscription {
     fn drop(&mut self) {
-        self.subscribers.remove(&self.session_id);
+        self.subscribers
+            .remove_if(&self.session_id, |_, (id, _)| *id == self.sub_id);
     }
 }
 
@@ -102,16 +154,20 @@ struct ConnectionInner {
     provider: String,
     connection: acp::v1::ConnectionTo<acp::Agent>,
     init: InitializeResponse,
-    subscribers: Arc<DashMap<String, mpsc::UnboundedSender<SessionUpdate>>>,
+    subscribers: Arc<SubscriberMap>,
+    next_sub_id: AtomicU64,
+    attached_sessions: Arc<AttachedSessionMap>,
     alive: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
     shutdown: Arc<tokio::sync::Notify>,
     _driver: JoinHandle<()>,
 }
 
 impl Drop for ConnectionInner {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
-        self.shutdown.notify_waiters();
+        self.shutting_down.store(true, Ordering::Release);
+        self.alive.store(false, Ordering::SeqCst);
+        self.shutdown.notify_one();
     }
 }
 
@@ -130,16 +186,19 @@ impl AcpConnection {
         W: AsyncWrite + Unpin + Send + 'static,
         R: AsyncRead + Unpin + Send + 'static,
     {
-        let subscribers: Arc<DashMap<String, mpsc::UnboundedSender<SessionUpdate>>> =
-            Arc::new(DashMap::new());
+        let subscribers: Arc<SubscriberMap> = Arc::new(DashMap::new());
+        let attached_sessions: Arc<AttachedSessionMap> = Arc::new(DashMap::new());
         let alive = Arc::new(AtomicBool::new(true));
+        let shutting_down = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(tokio::sync::Notify::new());
         let (ready_tx, ready_rx) = oneshot::channel();
 
         let transport = acp::ByteStreams::new(writer.compat_write(), reader.compat());
         let driver_provider = provider.clone();
         let driver_subscribers = Arc::clone(&subscribers);
+        let driver_attached = Arc::clone(&attached_sessions);
         let driver_alive = Arc::clone(&alive);
+        let driver_shutting_down = Arc::clone(&shutting_down);
         let driver_shutdown = Arc::clone(&shutdown);
 
         let driver = tokio::spawn(async move {
@@ -156,11 +215,12 @@ impl AcpConnection {
                         let subscribers = Arc::clone(&notif_subscribers);
                         async move {
                             let session_key = notification.session_id.0.as_ref();
-                            if let Some(tx) = subscribers.get(session_key)
-                                && tx.send(notification.update).is_err()
-                            {
-                                drop(tx);
-                                subscribers.remove(session_key);
+                            let stale_sub_id = subscribers.get(session_key).and_then(|entry| {
+                                let (sub_id, tx) = entry.value();
+                                tx.send(notification.update).is_err().then_some(*sub_id)
+                            });
+                            if let Some(sub_id) = stale_sub_id {
+                                subscribers.remove_if(session_key, |_, (id, _)| *id == sub_id);
                             }
                             Ok(())
                         }
@@ -202,48 +262,90 @@ impl AcpConnection {
                     acp::on_receive_request!(),
                 )
                 .connect_with(transport, async move |cx| {
-                    let _ = ready_tx.send(cx);
-                    driver_shutdown.notified().await;
+                    let _ = ready_tx.send(cx.clone());
+                    tokio::select! {
+                        () = driver_shutdown.notified() => {}
+                        () = cx.incoming_closed() => {}
+                    }
                     Ok(())
                 })
                 .await;
 
-            driver_alive.store(false, Ordering::Release);
+            driver_alive.store(false, Ordering::SeqCst);
             driver_subscribers.clear();
-            if let Err(error) = result {
-                tracing::debug!(
-                    provider = %driver_provider,
-                    error = %error,
-                    "ACP client connection loop exited with error"
-                );
+            driver_attached.clear();
+            let expected_shutdown = driver_shutting_down.load(Ordering::Acquire);
+            match result {
+                Err(error) => {
+                    tracing::warn!(
+                        provider = %driver_provider,
+                        error = %error,
+                        "ACP client connection loop exited with error"
+                    );
+                }
+                Ok(()) if !expected_shutdown => {
+                    tracing::warn!(
+                        provider = %driver_provider,
+                        "ACP client connection loop exited unexpectedly"
+                    );
+                }
+                Ok(()) => {
+                    tracing::debug!(
+                        provider = %driver_provider,
+                        "ACP client connection loop shut down"
+                    );
+                }
             }
         });
 
-        let connection = tokio::time::timeout(startup_timeout, ready_rx)
-            .await
-            .map_err(|_| AcpError::Timeout {
-                provider: provider.clone(),
-                operation: "connect",
-            })?
-            .map_err(|_| AcpError::Closed(provider.clone()))?;
+        let stop_driver = || {
+            shutting_down.store(true, Ordering::Release);
+            alive.store(false, Ordering::SeqCst);
+            shutdown.notify_one();
+        };
+
+        let connection = match tokio::time::timeout(startup_timeout, ready_rx).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(_)) => {
+                stop_driver();
+                return Err(AcpError::Closed(provider));
+            }
+            Err(_) => {
+                stop_driver();
+                return Err(AcpError::Timeout {
+                    provider,
+                    operation: "connect",
+                });
+            }
+        };
 
         let init_req = InitializeRequest::new(ProtocolVersion::V1)
             .client_capabilities(ClientCapabilities::new())
             .client_info(Implementation::new("ox", env!("CARGO_PKG_VERSION")));
 
-        let init = tokio::time::timeout(
+        let init = match tokio::time::timeout(
             startup_timeout,
             connection.send_request(init_req).block_task(),
         )
         .await
-        .map_err(|_| AcpError::Timeout {
-            provider: provider.clone(),
-            operation: "initialize",
-        })?
-        .map_err(|error| AcpError::Protocol {
-            provider: provider.clone(),
-            message: format!("initialize failed: {error}"),
-        })?;
+        {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(error)) => {
+                stop_driver();
+                return Err(AcpError::Protocol {
+                    provider,
+                    code: Some(error.code.value()),
+                    message: format!("initialize failed: {error}"),
+                });
+            }
+            Err(_) => {
+                stop_driver();
+                return Err(AcpError::Timeout {
+                    provider,
+                    operation: "initialize",
+                });
+            }
+        };
 
         Ok(Self {
             inner: Arc::new(ConnectionInner {
@@ -251,17 +353,75 @@ impl AcpConnection {
                 connection,
                 init,
                 subscribers,
+                next_sub_id: AtomicU64::new(1),
+                attached_sessions,
                 alive,
+                shutting_down,
                 shutdown,
                 _driver: driver,
             }),
         })
     }
 
-    /// Whether the underlying JSON-RPC connection task is still alive.
+    /// Whether the underlying JSON-RPC connection task is still alive and its
+    /// incoming stream has not reached EOF.
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        self.inner.alive.load(Ordering::Acquire)
+        self.inner.alive.load(Ordering::SeqCst) && !self.inner.connection.is_incoming_closed()
+    }
+
+    /// Whether `session_id` is currently attached on this live connection.
+    #[must_use]
+    pub fn is_session_attached(&self, session_id: &str) -> bool {
+        self.is_alive() && self.inner.attached_sessions.contains_key(session_id)
+    }
+
+    /// Return the connection-local [`DiscoveredConfig`] recorded for an
+    /// attached `session_id`, if any.
+    #[must_use]
+    pub fn attached_session_config(&self, session_id: &str) -> Option<DiscoveredConfig> {
+        if !self.is_alive() {
+            return None;
+        }
+        self.inner
+            .attached_sessions
+            .get(session_id)
+            .and_then(|entry| entry.value().clone())
+    }
+
+    /// Update the connection-local [`DiscoveredConfig`] for an already-attached
+    /// `session_id`. Detached sessions are not implicitly attached.
+    pub fn update_session_config(&self, session_id: &str, config: DiscoveredConfig) {
+        if !self.is_alive() {
+            return;
+        }
+        if let Some(mut entry) = self.inner.attached_sessions.get_mut(session_id) {
+            *entry = Some(config);
+        }
+        if !self.is_alive() {
+            self.inner.attached_sessions.remove(session_id);
+        }
+    }
+
+    /// Mark `session_id` as no longer attached on this connection so the next
+    /// turn explicitly re-attaches via `session/resume` or `session/load`.
+    pub fn mark_session_detached(&self, session_id: &str) {
+        self.inner.attached_sessions.remove(session_id);
+    }
+
+    fn record_attached_session(&self, session_id: &str, options: Option<&[SessionConfigOption]>) {
+        if !self.is_alive() {
+            return;
+        }
+        let discovered = options
+            .filter(|opts| !opts.is_empty())
+            .map(|opts| discover_from_config_options(&self.inner.provider, opts));
+        self.inner
+            .attached_sessions
+            .insert(session_id.to_owned(), discovered);
+        if !self.is_alive() {
+            self.inner.attached_sessions.remove(session_id);
+        }
     }
 
     /// Negotiated agent capabilities from `initialize`.
@@ -279,10 +439,21 @@ impl AcpConnection {
     /// Subscribe to streaming `SessionUpdate` notifications for `session_id`.
     #[must_use]
     pub fn subscribe(&self, session_id: &str) -> UpdateSubscription {
+        let sub_id = self.inner.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
-        self.inner.subscribers.insert(session_id.to_owned(), tx);
+        if self.is_alive() {
+            self.inner
+                .subscribers
+                .insert(session_id.to_owned(), (sub_id, tx));
+            if !self.is_alive() {
+                self.inner
+                    .subscribers
+                    .remove_if(session_id, |_, (id, _)| *id == sub_id);
+            }
+        }
         UpdateSubscription {
             session_id: session_id.to_owned(),
+            sub_id,
             subscribers: Arc::clone(&self.inner.subscribers),
             rx,
         }
@@ -334,7 +505,9 @@ impl AcpConnection {
                 req = req.meta(meta);
             }
         }
-        self.send_timed("session/new", req, timeout).await
+        let resp: NewSessionResponse = self.send_timed("session/new", req, timeout).await?;
+        self.record_attached_session(resp.session_id.0.as_ref(), resp.config_options.as_deref());
+        Ok(resp)
     }
 
     /// Resume an existing remote ACP session without replaying history.
@@ -344,8 +517,10 @@ impl AcpConnection {
         cwd: PathBuf,
         timeout: Duration,
     ) -> Result<ResumeSessionResponse, AcpError> {
-        let req = ResumeSessionRequest::new(SessionId::new(session_id), cwd);
-        self.send_timed("session/resume", req, timeout).await
+        let req = ResumeSessionRequest::new(SessionId::new(session_id.as_str()), cwd);
+        let resp: ResumeSessionResponse = self.send_timed("session/resume", req, timeout).await?;
+        self.record_attached_session(&session_id, resp.config_options.as_deref());
+        Ok(resp)
     }
 
     /// Load an existing remote ACP session (history replay notifications are
@@ -356,8 +531,10 @@ impl AcpConnection {
         cwd: PathBuf,
         timeout: Duration,
     ) -> Result<LoadSessionResponse, AcpError> {
-        let req = LoadSessionRequest::new(SessionId::new(session_id), cwd);
-        self.send_timed("session/load", req, timeout).await
+        let req = LoadSessionRequest::new(SessionId::new(session_id.as_str()), cwd);
+        let resp: LoadSessionResponse = self.send_timed("session/load", req, timeout).await?;
+        self.record_attached_session(&session_id, resp.config_options.as_deref());
+        Ok(resp)
     }
 
     /// Close a remote ACP session.
@@ -366,8 +543,9 @@ impl AcpConnection {
         session_id: String,
         timeout: Duration,
     ) -> Result<(), AcpError> {
-        let req = CloseSessionRequest::new(SessionId::new(session_id));
+        let req = CloseSessionRequest::new(SessionId::new(session_id.as_str()));
         let _ = self.send_timed("session/close", req, timeout).await?;
+        self.inner.attached_sessions.remove(&session_id);
         Ok(())
     }
 
@@ -380,12 +558,19 @@ impl AcpConnection {
         timeout: Duration,
     ) -> Result<SetSessionConfigOptionResponse, AcpError> {
         let req = SetSessionConfigOptionRequest::new(
-            SessionId::new(session_id),
+            SessionId::new(session_id.as_str()),
             config_id,
             value.as_str(),
         );
-        self.send_timed("session/set_config_option", req, timeout)
-            .await
+        let resp: SetSessionConfigOptionResponse = self
+            .send_timed("session/set_config_option", req, timeout)
+            .await?;
+        if !resp.config_options.is_empty() {
+            let discovered =
+                discover_from_config_options(&self.inner.provider, &resp.config_options);
+            self.update_session_config(&session_id, discovered);
+        }
+        Ok(resp)
     }
 
     /// Switch the remote session mode.
@@ -408,20 +593,40 @@ impl AcpConnection {
         &self,
         session_id: String,
         content: Vec<ContentBlock>,
-    ) -> Result<PromptResponse, AcpError> {
+    ) -> Result<PromptTurnResponse, AcpError> {
         if !self.is_alive() {
             return Err(AcpError::Closed(self.inner.provider.clone()));
         }
         let req = PromptRequest::new(SessionId::new(session_id), content);
-        self.inner
+        let untyped = acp::UntypedMessage::new("session/prompt", &req).map_err(|error| {
+            AcpError::Protocol {
+                provider: self.inner.provider.clone(),
+                code: Some(error.code.value()),
+                message: format!("session/prompt serialization failed: {error}"),
+            }
+        })?;
+        let mut value = self
+            .inner
             .connection
-            .send_request(req)
+            .send_request(untyped)
             .block_task()
             .await
             .map_err(|error| AcpError::Protocol {
                 provider: self.inner.provider.clone(),
+                code: Some(error.code.value()),
                 message: format!("session/prompt failed: {error}"),
-            })
+            })?;
+        let raw_usage = value.as_object_mut().and_then(|map| map.remove("usage"));
+        let response: PromptResponse =
+            serde_json::from_value(value).map_err(|error| AcpError::Protocol {
+                provider: self.inner.provider.clone(),
+                code: None,
+                message: format!("session/prompt response decode failed: {error}"),
+            })?;
+        Ok(PromptTurnResponse {
+            response,
+            raw_usage,
+        })
     }
 
     /// Send a `session/cancel` notification for an in-flight prompt turn.
@@ -432,6 +637,7 @@ impl AcpConnection {
             .send_notification(notification)
             .map_err(|error| AcpError::Protocol {
                 provider: self.inner.provider.clone(),
+                code: Some(error.code.value()),
                 message: format!("session/cancel failed: {error}"),
             })
     }
@@ -460,6 +666,7 @@ impl AcpConnection {
         })?
         .map_err(|error| AcpError::Protocol {
             provider: self.inner.provider.clone(),
+            code: Some(error.code.value()),
             message: format!("{operation} failed: {error}"),
         })
     }
@@ -534,6 +741,8 @@ pub struct DiscoveredConfig {
     pub current_model: Option<String>,
     /// Config option id that selects reasoning effort / thought level.
     pub effort_option_id: Option<String>,
+    /// Currently selected reasoning effort / thought level value, if any.
+    pub current_effort: Option<String>,
     /// Available reasoning effort values.
     pub effort_values: Vec<String>,
     /// Catalog entries projected from the model selector options.
@@ -558,6 +767,7 @@ pub fn discover_from_config_options(
             || opt.id.0.eq_ignore_ascii_case("thought_level");
         if is_effort && let SessionConfigKind::Select(select) = &opt.kind {
             out.effort_option_id = Some(opt.id.0.to_string());
+            out.current_effort = Some(select.current_value.0.to_string());
             out.effort_values = flatten_select_options(&select.options)
                 .into_iter()
                 .map(|(value, _)| value)

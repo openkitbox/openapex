@@ -45,6 +45,10 @@ use tokio::time::timeout;
 
 const WATCHER_HELPER_HOME: &str = "OX_RUNTIME_LIFECYCLE_WATCHER_HOME";
 const ACP_RELOAD_HELPER_HOME: &str = "OX_RUNTIME_LIFECYCLE_ACP_RELOAD_HOME";
+const ACP_REUSE_HELPER_HOME: &str = "OX_RUNTIME_LIFECYCLE_ACP_REUSE_HOME";
+const ACP_DRAIN_HELPER_HOME: &str = "OX_RUNTIME_LIFECYCLE_ACP_DRAIN_HOME";
+const ACP_DRAIN_SHUTDOWN_RACE_HELPER_HOME: &str =
+    "OX_RUNTIME_LIFECYCLE_ACP_DRAIN_SHUTDOWN_RACE_HOME";
 
 struct TempDir {
     path: PathBuf,
@@ -954,6 +958,412 @@ async fn helper_acp_reload_reap() {
     assert!(
         !pid_exists(gen1_pid),
         "active gen1 ACP subprocess (pid {gen1_pid}) must be reaped on runtime shutdown"
+    );
+}
+
+async fn wait_pid_exits(pid: u32, label: &str) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if !pid_exists(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} (pid {pid}) did not exit within deadline"));
+}
+
+fn write_fake_acp_script(home: &Path) -> PathBuf {
+    let script_path = home.join("fake-acp.sh");
+    let script = concat!(
+        "#!/bin/sh\n",
+        "printf '%s\\n' \"$$\" > \"$PID_FILE.tmp\" && mv \"$PID_FILE.tmp\" \"$PID_FILE\"\n",
+        "IFS= read -r line\n",
+        "id=$(printf '%s' \"$line\" | sed -nE 's/.*\"id\"[[:space:]]*:[[:space:]]*(\"[^\"]*\"|[0-9]+).*/\\1/p')\n",
+        "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\\n' \"$id\" \"$INIT_RESULT\"\n",
+        "exec /bin/sleep 60\n",
+    );
+    fs::write(&script_path, script).expect("write fake acp script");
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
+        .expect("chmod fake acp script");
+    script_path
+}
+
+fn render_fake_acp_config(
+    db_path: &Path,
+    script_path: &Path,
+    pid_file: &Path,
+    default_model: Option<&str>,
+) -> String {
+    let init_result = r#"{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}"#;
+    let default_model_line = default_model
+        .map(|model| format!("default_model = \"{model}\"\n"))
+        .unwrap_or_default();
+    format!(
+        "listen = \"127.0.0.1:0\"\ndb_path = \"{}\"\nautomations = false\n{default_model_line}\n[magic_context]\nenabled = false\ndreamer_enabled = false\n\n[providers.fake_acp]\nprotocol = \"acp\"\ncommand = [\"/bin/sh\", \"{}\"]\nprobe_models = false\n\n[providers.fake_acp.environment]\nPID_FILE = \"{}\"\nINIT_RESULT = '{}'\n",
+        db_path.display(),
+        script_path.display(),
+        pid_file.display(),
+        init_result,
+    )
+}
+
+fn run_isolated_helper(tag: &str, helper_name: &str, env_key: &str) {
+    let dir = TempDir::new(tag);
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .arg("--exact")
+        .arg(helper_name)
+        .arg("--nocapture")
+        .env(env_key, dir.path())
+        .env("HOME", dir.path())
+        .env_remove("OX_LISTEN")
+        .env_remove("OX_DB_PATH")
+        .env_remove("OX_DEFAULT_MODEL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run isolated helper");
+    assert!(
+        output.status.success(),
+        "{helper_name} failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn reload_reuses_unchanged_acp_hub_without_restarting_subprocess() {
+    run_isolated_helper(
+        "acp-reload-reuse",
+        "helper_acp_reload_reuse",
+        ACP_REUSE_HELPER_HOME,
+    );
+}
+
+#[tokio::test]
+async fn helper_acp_reload_reuse() {
+    let Ok(home_raw) = std::env::var(ACP_REUSE_HELPER_HOME) else {
+        return;
+    };
+    let home = PathBuf::from(home_raw);
+    let ox_home = home.join(".ox");
+    fs::create_dir_all(&ox_home).expect("create isolated .ox");
+
+    let script_path = write_fake_acp_script(&home);
+    let db_path = ox_home.join("ox.db");
+    let config_path = ox_home.join("ox.toml");
+    let gen0_pid_file = home.join("gen0.pid");
+
+    fs::write(
+        &config_path,
+        render_fake_acp_config(&db_path, &script_path, &gen0_pid_file, None),
+    )
+    .expect("write initial ox.toml");
+    let mut config = Config::load_strict_from(config_path.clone()).expect("load initial config");
+    config.attach_privacy().expect("attach privacy");
+
+    let db = Db::open(&db_path).await.expect("open db");
+    let bus = EventBus::new(db.clone());
+    let chat = Arc::new(EndpointRouter::from_config(&config.llm).expect("empty router"))
+        as Arc<dyn runner::Chat>;
+    let mut state = build_state_on_with_bus(
+        config,
+        chat,
+        runner::ToolRegistry::with_builtins(),
+        db,
+        bus,
+        ox_home,
+    )
+    .await
+    .expect("build state");
+    state.config_path = config_path.clone();
+    let service = salvo::Service::new(build_router(state.clone()));
+
+    let gen0_hub = Arc::clone(&state.services().acp);
+    let _gen0_conn = gen0_hub
+        .connect("fake_acp", "s1")
+        .await
+        .expect("connect gen0 fake_acp");
+    let gen0_pid = read_pid(&gen0_pid_file);
+    assert!(pid_exists(gen0_pid), "gen0 ACP subprocess must be running");
+
+    // Reload changing a non-ACP setting (`default_model`) while keeping
+    // `[providers.fake_acp]` identical: the running AcpHub and subprocess
+    // must be reused untouched.
+    fs::write(
+        &config_path,
+        render_fake_acp_config(
+            &db_path,
+            &script_path,
+            &gen0_pid_file,
+            Some("fake_acp/model-1"),
+        ),
+    )
+    .expect("write non-ACP updated ox.toml");
+    let reload_resp = TestClient::post("http://localhost/api/location/reload")
+        .send(&service)
+        .await;
+    assert_eq!(reload_resp.status_code, Some(StatusCode::NO_CONTENT));
+
+    let after = state.services();
+    assert_eq!(after.generation, 1);
+    assert_eq!(
+        after.config.llm.default_model.as_deref(),
+        Some("fake_acp/model-1"),
+        "non-ACP hot config change must take effect"
+    );
+    assert!(
+        Arc::ptr_eq(&gen0_hub, &after.acp),
+        "unchanged acp_providers must reuse the existing AcpHub"
+    );
+    assert!(
+        pid_exists(gen0_pid),
+        "reused ACP subprocess (pid {gen0_pid}) must remain alive after reload"
+    );
+
+    let _reused_conn = after
+        .acp
+        .connect("fake_acp", "s2")
+        .await
+        .expect("connect through reused AcpHub");
+    assert_eq!(
+        read_pid(&gen0_pid_file),
+        gen0_pid,
+        "reused AcpHub must continue serving from the same subprocess"
+    );
+
+    state
+        .runtime
+        .shutdown(&state)
+        .await
+        .expect("runtime shutdown");
+    assert!(
+        !pid_exists(gen0_pid),
+        "reused ACP subprocess (pid {gen0_pid}) must be reaped on runtime shutdown"
+    );
+}
+
+#[test]
+fn reload_drains_retired_acp_hub_with_active_turn_lease_and_runtime_shutdown_reaps_draining_hub() {
+    run_isolated_helper(
+        "acp-reload-drain",
+        "helper_acp_reload_drain",
+        ACP_DRAIN_HELPER_HOME,
+    );
+}
+
+#[tokio::test]
+async fn helper_acp_reload_drain() {
+    let Ok(home_raw) = std::env::var(ACP_DRAIN_HELPER_HOME) else {
+        return;
+    };
+    let home = PathBuf::from(home_raw);
+    let ox_home = home.join(".ox");
+    fs::create_dir_all(&ox_home).expect("create isolated .ox");
+
+    let script_path = write_fake_acp_script(&home);
+    let db_path = ox_home.join("ox.db");
+    let config_path = ox_home.join("ox.toml");
+    let gen0_pid_file = home.join("gen0.pid");
+    let gen1_pid_file = home.join("gen1.pid");
+    let gen2_pid_file = home.join("gen2.pid");
+
+    fs::write(
+        &config_path,
+        render_fake_acp_config(&db_path, &script_path, &gen0_pid_file, None),
+    )
+    .expect("write gen0 ox.toml");
+    let mut config = Config::load_strict_from(config_path.clone()).expect("load gen0 config");
+    config.attach_privacy().expect("attach privacy");
+
+    let db = Db::open(&db_path).await.expect("open db");
+    let bus = EventBus::new(db.clone());
+    let chat = Arc::new(EndpointRouter::from_config(&config.llm).expect("empty router"))
+        as Arc<dyn runner::Chat>;
+    let mut state = build_state_on_with_bus(
+        config,
+        chat,
+        runner::ToolRegistry::with_builtins(),
+        db,
+        bus,
+        ox_home,
+    )
+    .await
+    .expect("build state");
+    state.config_path = config_path.clone();
+    let service = salvo::Service::new(build_router(state.clone()));
+
+    // Spawn gen-0 subprocess and hold an active TurnLease across reload.
+    let gen0_hub = Arc::clone(&state.services().acp);
+    let _gen0_conn = gen0_hub
+        .connect("fake_acp", "s1")
+        .await
+        .expect("connect gen0 fake_acp");
+    let gen0_pid = read_pid(&gen0_pid_file);
+    assert!(pid_exists(gen0_pid), "gen0 ACP subprocess must be running");
+    let lease0 = gen0_hub.acquire_turn_lease();
+
+    // Change `[providers.fake_acp.environment]` and reload: reload returns 204
+    // promptly while gen-0 stays alive for the active turn, but refuses new
+    // connections immediately.
+    fs::write(
+        &config_path,
+        render_fake_acp_config(&db_path, &script_path, &gen1_pid_file, None),
+    )
+    .expect("write gen1 ox.toml");
+    let reload_resp = timeout(
+        Duration::from_secs(5),
+        TestClient::post("http://localhost/api/location/reload").send(&service),
+    )
+    .await
+    .expect("reload with active TurnLease must return promptly");
+    assert_eq!(reload_resp.status_code, Some(StatusCode::NO_CONTENT));
+    assert!(
+        !Arc::ptr_eq(&gen0_hub, &state.services().acp),
+        "changed acp_providers must install a fresh AcpHub"
+    );
+    assert!(
+        pid_exists(gen0_pid),
+        "retired gen0 ACP subprocess (pid {gen0_pid}) must stay alive while TurnLease is held"
+    );
+    assert!(
+        gen0_hub.connect("fake_acp", "s2").await.is_err(),
+        "draining retired AcpHub must reject new connect() calls fail-closed"
+    );
+
+    // Dropping the TurnLease triggers background drain_and_shutdown to reap gen-0.
+    drop(lease0);
+    wait_pid_exits(gen0_pid, "retired gen0 ACP subprocess").await;
+
+    // Now verify Runtime::shutdown force-reaps a retired hub even if a
+    // TurnLease is still held mid-drain.
+    let gen1_hub = Arc::clone(&state.services().acp);
+    let _gen1_conn = gen1_hub
+        .connect("fake_acp", "s1")
+        .await
+        .expect("connect gen1 fake_acp");
+    let gen1_pid = read_pid(&gen1_pid_file);
+    assert!(pid_exists(gen1_pid), "gen1 ACP subprocess must be running");
+    let lease1 = gen1_hub.acquire_turn_lease();
+
+    fs::write(
+        &config_path,
+        render_fake_acp_config(&db_path, &script_path, &gen2_pid_file, None),
+    )
+    .expect("write gen2 ox.toml");
+    let reload_resp = timeout(
+        Duration::from_secs(5),
+        TestClient::post("http://localhost/api/location/reload").send(&service),
+    )
+    .await
+    .expect("second reload with active TurnLease must return promptly");
+    assert_eq!(reload_resp.status_code, Some(StatusCode::NO_CONTENT));
+    assert!(
+        pid_exists(gen1_pid),
+        "retired gen1 ACP subprocess (pid {gen1_pid}) must stay alive while TurnLease is held"
+    );
+
+    timeout(Duration::from_secs(5), state.runtime.shutdown(&state))
+        .await
+        .expect("runtime shutdown must not block on draining hub TurnLease")
+        .expect("runtime shutdown");
+    assert!(
+        !pid_exists(gen1_pid),
+        "draining gen1 ACP subprocess (pid {gen1_pid}) must be reaped by Runtime::shutdown"
+    );
+    drop(lease1);
+}
+
+#[test]
+fn reload_drain_task_racing_runtime_shutdown_waits_until_retired_pid_is_reaped() {
+    run_isolated_helper(
+        "acp-drain-race",
+        "helper_acp_reload_drain_shutdown_race",
+        ACP_DRAIN_SHUTDOWN_RACE_HELPER_HOME,
+    );
+}
+
+#[tokio::test]
+async fn helper_acp_reload_drain_shutdown_race() {
+    let Ok(home_raw) = std::env::var(ACP_DRAIN_SHUTDOWN_RACE_HELPER_HOME) else {
+        return;
+    };
+    let home = PathBuf::from(home_raw);
+    let ox_home = home.join(".ox");
+    fs::create_dir_all(&ox_home).expect("create isolated .ox");
+
+    let script_path = write_fake_acp_script(&home);
+    let db_path = ox_home.join("ox.db");
+    let config_path = ox_home.join("ox.toml");
+    let gen0_pid_file = home.join("gen0.pid");
+    let gen1_pid_file = home.join("gen1.pid");
+
+    fs::write(
+        &config_path,
+        render_fake_acp_config(&db_path, &script_path, &gen0_pid_file, None),
+    )
+    .expect("write gen0 ox.toml");
+    let mut config = Config::load_strict_from(config_path.clone()).expect("load gen0 config");
+    config.attach_privacy().expect("attach privacy");
+
+    let db = Db::open(&db_path).await.expect("open db");
+    let bus = EventBus::new(db.clone());
+    let chat = Arc::new(EndpointRouter::from_config(&config.llm).expect("empty router"))
+        as Arc<dyn runner::Chat>;
+    let mut state = build_state_on_with_bus(
+        config,
+        chat,
+        runner::ToolRegistry::with_builtins(),
+        db,
+        bus,
+        ox_home,
+    )
+    .await
+    .expect("build state");
+    state.config_path = config_path.clone();
+    let service = salvo::Service::new(build_router(state.clone()));
+
+    let gen0_hub = Arc::clone(&state.services().acp);
+    let _gen0_conn = gen0_hub
+        .connect("fake_acp", "s1")
+        .await
+        .expect("connect gen0 fake_acp");
+    let gen0_pid = read_pid(&gen0_pid_file);
+    assert!(pid_exists(gen0_pid), "gen0 ACP subprocess must be running");
+    let lease0 = gen0_hub.acquire_turn_lease();
+
+    fs::write(
+        &config_path,
+        render_fake_acp_config(&db_path, &script_path, &gen1_pid_file, None),
+    )
+    .expect("write gen1 ox.toml");
+    let reload_resp = timeout(
+        Duration::from_secs(5),
+        TestClient::post("http://localhost/api/location/reload").send(&service),
+    )
+    .await
+    .expect("reload with active TurnLease must return promptly");
+    assert_eq!(reload_resp.status_code, Some(StatusCode::NO_CONTENT));
+    assert!(
+        pid_exists(gen0_pid),
+        "retired gen0 ACP subprocess (pid {gen0_pid}) must stay alive while TurnLease is held"
+    );
+
+    // Let the detached drain_and_shutdown task park on `turns_idle`, then drop
+    // the lease and yield once so the detached task enters `shutdown()` right
+    // as `Runtime::shutdown` runs concurrently.
+    tokio::task::yield_now().await;
+    drop(lease0);
+    tokio::task::yield_now().await;
+
+    timeout(Duration::from_secs(5), state.runtime.shutdown(&state))
+        .await
+        .expect("runtime shutdown completes within deadline")
+        .expect("runtime shutdown");
+    assert!(
+        !pid_exists(gen0_pid),
+        "retired gen0 ACP subprocess (pid {gen0_pid}) must already be reaped when Runtime::shutdown returns"
     );
 }
 

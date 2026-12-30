@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use ox_llm::config::{AcpProcessMode, AcpProviderConfig};
 use ox_llm::model_catalog::{ModelDiscovery, ModelDiscoveryFuture, ModelEntry};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::connection::{
@@ -43,10 +43,36 @@ struct HubInner {
     configs: BTreeMap<String, AcpProviderConfig>,
     permission_handler: Option<Arc<dyn PermissionHandler>>,
     closed: AtomicBool,
+    draining: AtomicBool,
+    active_turns: AtomicUsize,
+    turns_idle: Notify,
+    shutdown_lock: AsyncMutex<()>,
     shared: DashMap<String, Arc<AsyncMutex<ProcessSlot>>>,
     per_session: DashMap<(String, String), Arc<AsyncMutex<ProcessSlot>>>,
     pending_reaps: StdMutex<Vec<JoinHandle<()>>>,
     discovered: DashMap<String, DiscoveredConfig>,
+}
+
+impl HubInner {
+    fn is_unavailable(&self) -> bool {
+        self.closed.load(Ordering::SeqCst) || self.draining.load(Ordering::SeqCst)
+    }
+}
+
+/// RAII guard tracking an in-flight ACP turn against an [`AcpHub`].
+///
+/// While at least one `TurnLease` is alive, [`AcpHub::drain_and_shutdown`]
+/// waits for active turns to finish before reaping managed subprocesses.
+pub struct TurnLease {
+    inner: Arc<HubInner>,
+}
+
+impl Drop for TurnLease {
+    fn drop(&mut self) {
+        if self.inner.active_turns.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.inner.turns_idle.notify_waiters();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -146,6 +172,10 @@ impl AcpHub {
                 configs,
                 permission_handler,
                 closed: AtomicBool::new(false),
+                draining: AtomicBool::new(false),
+                active_turns: AtomicUsize::new(0),
+                turns_idle: Notify::new(),
+                shutdown_lock: AsyncMutex::new(()),
                 shared: DashMap::new(),
                 per_session: DashMap::new(),
                 pending_reaps: StdMutex::new(Vec::new()),
@@ -190,6 +220,43 @@ impl AcpHub {
             .insert(provider.to_owned(), discovered);
     }
 
+    /// Acquire a [`TurnLease`] marking one in-flight ACP turn on this hub.
+    #[must_use]
+    pub fn acquire_turn_lease(&self) -> TurnLease {
+        self.inner.active_turns.fetch_add(1, Ordering::SeqCst);
+        TurnLease {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Number of in-flight ACP turns currently holding a [`TurnLease`].
+    #[must_use]
+    pub fn active_turns(&self) -> usize {
+        self.inner.active_turns.load(Ordering::SeqCst)
+    }
+
+    /// Mark this hub as draining so new [`Self::connect`] calls fail closed
+    /// while in-flight turns finish.
+    pub fn begin_drain(&self) {
+        self.inner.draining.store(true, Ordering::SeqCst);
+    }
+
+    /// Reject new connections, wait until all active [`TurnLease`] guards are
+    /// dropped, and then shut down and reap all managed subprocesses.
+    pub async fn drain_and_shutdown(&self) {
+        self.begin_drain();
+        loop {
+            let notified = self.inner.turns_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_turns() == 0 {
+                break;
+            }
+            notified.await;
+        }
+        self.shutdown().await;
+    }
+
     /// Obtain a live [`AcpConnection`] for `provider` and `session_key`.
     ///
     /// - Under [`AcpProcessMode::Shared`], all sessions share one resident
@@ -201,7 +268,7 @@ impl AcpHub {
         provider: &str,
         session_key: &str,
     ) -> Result<AcpConnection, AcpError> {
-        if self.inner.closed.load(Ordering::Acquire) {
+        if self.inner.is_unavailable() {
             return Err(hub_closed_error(provider));
         }
 
@@ -227,7 +294,7 @@ impl AcpHub {
                 .clone(),
         };
 
-        if self.inner.closed.load(Ordering::Acquire) {
+        if self.inner.closed.load(Ordering::SeqCst) {
             match cfg.process_mode {
                 AcpProcessMode::Shared => {
                     let _ = self.inner.shared.remove(provider);
@@ -242,16 +309,23 @@ impl AcpHub {
             shutdown_slot(slot).await;
             return Err(hub_closed_error(provider));
         }
+        if self.inner.draining.load(Ordering::SeqCst) {
+            return Err(hub_closed_error(provider));
+        }
 
         let mut guard = loop {
             let mut guard = slot.lock().await;
-            if guard.closed || self.inner.closed.load(Ordering::Acquire) {
+            if guard.closed || self.inner.closed.load(Ordering::SeqCst) {
                 guard.closed = true;
                 let live = guard.live.take();
                 drop(guard);
                 if let Some(live) = live {
                     live.shutdown().await;
                 }
+                return Err(hub_closed_error(provider));
+            }
+            if self.inner.draining.load(Ordering::SeqCst) {
+                drop(guard);
                 return Err(hub_closed_error(provider));
             }
             if let Some(live) = &guard.live {
@@ -291,8 +365,10 @@ impl AcpHub {
         .await
         {
             Ok(live) => {
-                if guard.closed || self.inner.closed.load(Ordering::Acquire) {
-                    guard.closed = true;
+                if guard.closed || self.inner.is_unavailable() {
+                    if self.inner.closed.load(Ordering::SeqCst) {
+                        guard.closed = true;
+                    }
                     drop(guard);
                     live.shutdown().await;
                     return Err(hub_closed_error(provider));
@@ -318,8 +394,30 @@ impl AcpHub {
             .inner
             .per_session
             .remove(&(provider.to_owned(), session_key.to_owned()))
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
+            self.spawn_slot_reap(slot);
+        }
+    }
+
+    /// Release all `per_session` processes associated with `session_key` across
+    /// every configured provider.
+    pub fn release_all_session_processes(&self, session_key: &str) {
+        let matching_keys: Vec<(String, String)> = self
+            .inner
+            .per_session
+            .iter()
+            .filter(|entry| entry.key().1 == session_key)
+            .map(|entry| entry.key().clone())
+            .collect();
+        for key in matching_keys {
+            if let Some((_, slot)) = self.inner.per_session.remove(&key) {
+                self.spawn_slot_reap(slot);
+            }
+        }
+    }
+
+    fn spawn_slot_reap(&self, slot: Arc<AsyncMutex<ProcessSlot>>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let task = handle.spawn(shutdown_slot(slot));
             let mut pending = self
                 .inner
@@ -388,7 +486,8 @@ impl AcpHub {
     /// Gracefully shut down all running ACP subprocesses, reaping every child
     /// process and stopping its stderr forwarding task.
     pub async fn shutdown(&self) {
-        self.inner.closed.store(true, Ordering::Release);
+        self.inner.closed.store(true, Ordering::SeqCst);
+        let _shutdown_guard = self.inner.shutdown_lock.lock().await;
 
         let shared_keys: Vec<String> = self
             .inner
@@ -498,7 +597,7 @@ async fn spawn_and_handshake(
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if !line.trim().is_empty() {
-                tracing::debug!(provider = %log_provider, line = %line, "acp stderr");
+                tracing::warn!(provider = %log_provider, line = %line, "acp stderr");
             }
         }
     }));

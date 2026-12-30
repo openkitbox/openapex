@@ -348,10 +348,25 @@ pub async fn project(
             )
             .await?;
         }
-        E::SessionRevertCleared { session_id } | E::SessionRevertCommitted { session_id, .. } => {
+        E::SessionRevertCleared { session_id } => {
             tx.execute(
                 "UPDATE session_v2 SET revert = NULL, time_updated = ?2 WHERE id = ?1",
                 (session_id.as_str(), env.created),
+            )
+            .await?;
+        }
+        E::SessionRevertCommitted { session_id, .. } => {
+            tx.execute(
+                "UPDATE session_v2 SET revert = NULL, time_updated = ?2 WHERE id = ?1",
+                (session_id.as_str(), env.created),
+            )
+            .await?;
+            // A committed revert rewinds local message history; drop any remote
+            // ACP binding in the same transaction so the next turn cannot reuse
+            // an out-of-sync remote session.
+            tx.execute(
+                "DELETE FROM acp_session WHERE session_id = ?1",
+                [session_id.as_str()],
             )
             .await?;
         }

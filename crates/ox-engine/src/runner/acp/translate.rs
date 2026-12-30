@@ -193,11 +193,12 @@ impl AcpTranslator {
         events
     }
 
-    /// Merge optional Antigravity `_meta.antigravity.turnUsage` (or standard
-    /// usage) into the turn's final [`TokenUsage`] and cost.
+    /// Merge optional top-level `session/prompt` `usage` and Antigravity
+    /// `_meta.antigravity.turnUsage` into the turn's final [`TokenUsage`] and cost.
     pub(crate) fn final_usage_and_cost(
         &self,
         meta: Option<&serde_json::Map<String, Value>>,
+        raw_usage: Option<&Value>,
     ) -> (TokenUsage, MoneyUsd) {
         let mut usage = self.usage.unwrap_or(TokenUsage {
             input: 0,
@@ -207,30 +208,14 @@ impl AcpTranslator {
             estimated: None,
             reasoning_reported: Some(false),
         });
+        if let Some(raw) = raw_usage {
+            merge_usage_fields(&mut usage, raw);
+        }
         if let Some(turn_usage) = meta
             .and_then(|map| map.get("antigravity"))
             .and_then(|ag| ag.get("turnUsage"))
         {
-            if let Some(input) = read_i64(turn_usage, &["inputTokens", "input_tokens", "input"]) {
-                usage.input = input;
-            }
-            if let Some(output) = read_i64(turn_usage, &["outputTokens", "output_tokens", "output"])
-            {
-                usage.output = output;
-            }
-            if let Some(reasoning) = read_i64(
-                turn_usage,
-                &["reasoningTokens", "thoughtTokens", "reasoning"],
-            ) {
-                usage.reasoning = reasoning;
-                usage.reasoning_reported = Some(true);
-            }
-            if let Some(cache_read) = read_i64(
-                turn_usage,
-                &["cachedTokens", "cacheReadTokens", "cache_read_tokens"],
-            ) {
-                usage.cache.read = cache_read;
-            }
+            merge_usage_fields(&mut usage, turn_usage);
         }
         (usage, finite_cost(self.cost_usd))
     }
@@ -645,6 +630,51 @@ fn finite_cost(amount: f64) -> MoneyUsd {
         Finite::Float(amount)
     } else {
         Finite::Int(0)
+    }
+}
+
+fn merge_usage_fields(usage: &mut TokenUsage, value: &Value) {
+    if let Some(input) = read_i64(value, &["inputTokens", "input_tokens", "input"]) {
+        usage.input = input;
+    }
+    if let Some(output) = read_i64(value, &["outputTokens", "output_tokens", "output"]) {
+        usage.output = output;
+    }
+    if let Some(reasoning) = read_i64(
+        value,
+        &[
+            "reasoningTokens",
+            "thoughtTokens",
+            "reasoning_tokens",
+            "thought_tokens",
+            "reasoning",
+        ],
+    ) {
+        usage.reasoning = reasoning;
+        usage.reasoning_reported = Some(true);
+    }
+    if let Some(cache_read) = read_i64(
+        value,
+        &[
+            "cachedReadTokens",
+            "cachedTokens",
+            "cacheReadTokens",
+            "cached_read_tokens",
+            "cache_read_tokens",
+        ],
+    ) {
+        usage.cache.read = cache_read;
+    }
+    if let Some(cache_write) = read_i64(
+        value,
+        &[
+            "cachedWriteTokens",
+            "cacheWriteTokens",
+            "cached_write_tokens",
+            "cache_write_tokens",
+        ],
+    ) {
+        usage.cache.write = cache_write;
     }
 }
 

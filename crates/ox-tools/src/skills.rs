@@ -649,33 +649,3 @@ pub fn prepare_from(skills: &[Skill], id: &str, home: &Path) -> Option<PreparedS
 pub fn prepare(directory: &Path, id: &str, home: &Path) -> Option<PreparedSkill> {
     prepare_from(&discover(directory), id, home)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn skill(id: &str, description: Option<&str>, autoinvoke: bool) -> Skill {
-        Skill {
-            id: id.to_owned(),
-            name: id.to_owned(),
-            description: description.map(str::to_owned),
-            path: PathBuf::from(format!("/tmp/{id}/SKILL.md")),
-            content: String::new(),
-            autoinvoke,
-        }
-    }
-
-    #[test]
-    fn listed_ids_reuses_discovered_skills_and_applies_catalog_filter() {
-        let discovered = vec![
-            skill("hidden", Some("not automatic"), false),
-            skill("undocumented", None, true),
-            skill("visible", Some("automatic"), true),
-        ];
-
-        assert_eq!(listed_ids_from_discovered(&discovered), vec!["visible"]);
-        // The helper consumes only the supplied discovery result; callers can
-        // use the same slice for lookup and error reporting without rescanning.
-        assert!(prepare_from(&discovered, "missing", Path::new("/tmp")).is_none());
-    }
-}

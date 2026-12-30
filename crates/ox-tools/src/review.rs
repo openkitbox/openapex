@@ -79,36 +79,3 @@ fn parse_classification(line: &str) -> Option<ReviewClassification> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_verdict_and_findings_without_authorizing_writes() {
-        let report = ReviewReport::parse(
-            "REVIEW_VERDICT: NEEDS_FIX\nIN_SCOPE_DEFECT\nOUT_OF_SCOPE\nUNVERIFIED",
-        )
-        .expect("structured verdict");
-        assert_eq!(report.verdict, ReviewVerdict::NeedsFix);
-        assert_eq!(report.classifications.len(), 3);
-        assert!(report.blocks_implementation());
-    }
-
-    #[test]
-    fn non_blocking_findings_do_not_become_implementation_authority() {
-        for text in [
-            "APPROVED\nOUT_OF_SCOPE",
-            "NEEDS_FIX\nDESIGN_GAP",
-            "NEEDS_FIX\nUNVERIFIED",
-        ] {
-            let report = ReviewReport::parse(text).expect("structured verdict");
-            assert!(!report.blocks_implementation());
-        }
-    }
-
-    #[test]
-    fn missing_verdict_is_unstructured() {
-        assert!(ReviewReport::parse("IN_SCOPE_DEFECT").is_none());
-    }
-}

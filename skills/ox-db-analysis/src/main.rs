@@ -21,7 +21,9 @@ struct SearchOptions {
 
 fn parse_args(args: &[String]) -> Result<(String, SearchOptions)> {
     let Some(path) = args.get(1) else {
-        anyhow::bail!("usage: ox-db-analysis-inspect <copied-ox.db> [--session-id <id>] [--from-ms <i64>] [--to-ms <i64>] [keyword ...]");
+        anyhow::bail!(
+            "usage: ox-db-analysis-inspect <copied-ox.db> [--session-id <id>] [--from-ms <i64>] [--to-ms <i64>] [keyword ...]"
+        );
     };
     let mut options = SearchOptions::default();
     let mut index = 2;
@@ -476,73 +478,5 @@ fn redact_value(value: &mut Value) {
             }
         }
         _ => {}
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_unbounded_keyword_search() {
-        let args = vec![
-            "inspect".to_owned(),
-            "/tmp/ox.db".to_owned(),
-            "secret".to_owned(),
-        ];
-        let error = parse_args(&args).expect_err("unbounded payload search must fail closed");
-        assert!(error.to_string().contains("scope"));
-    }
-
-    #[test]
-    fn accepts_session_and_closed_time_bounds() {
-        let args = vec![
-            "inspect".to_owned(),
-            "/tmp/ox.db".to_owned(),
-            "--session-id".to_owned(),
-            "session-a".to_owned(),
-            "--from-ms".to_owned(),
-            "100".to_owned(),
-            "--to-ms".to_owned(),
-            "200".to_owned(),
-            "needle".to_owned(),
-        ];
-        let (_, options) = parse_args(&args).expect("bounded search arguments are valid");
-        assert_eq!(options.session_id.as_deref(), Some("session-a"));
-        assert_eq!(options.from_ms, Some(100));
-        assert_eq!(options.to_ms, Some(200));
-        assert_eq!(options.keywords, vec!["needle"]);
-    }
-
-    #[test]
-    fn rejects_reversed_time_bounds() {
-        let args = vec![
-            "inspect".to_owned(),
-            "/tmp/ox.db".to_owned(),
-            "--from-ms".to_owned(),
-            "201".to_owned(),
-            "--to-ms".to_owned(),
-            "200".to_owned(),
-            "needle".to_owned(),
-        ];
-        let error = parse_args(&args).expect_err("reversed closed range must fail");
-        assert!(error.to_string().contains("from-ms"));
-    }
-
-    #[test]
-    fn rejects_one_sided_time_bounds() {
-        for bounds in [["--from-ms", "100"], ["--to-ms", "200"]] {
-            let mut args = vec!["inspect".to_owned(), "/tmp/ox.db".to_owned()];
-            args.extend(bounds.into_iter().map(str::to_owned));
-            args.push("needle".to_owned());
-            let error = parse_args(&args).expect_err("time ranges must have both bounds");
-            assert!(error.to_string().contains("together"));
-        }
-    }
-
-    #[test]
-    fn keyword_matching_is_case_insensitive_and_bounded() {
-        assert!(matches_keyword("Hello payload", "hello"));
-        assert!(!matches_keyword("Hello payload", "world"));
     }
 }

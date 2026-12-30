@@ -423,20 +423,6 @@ pub(crate) async fn bump_seen_count(tx: &WriteTx<'_>, id: &str, now: i64) -> Res
     Ok(())
 }
 
-/// Insert a historian-promoted memory under `id` (from [`allocate_memory_ids`]),
-/// inside `tx`.
-#[cfg(test)]
-pub(crate) async fn insert_promoted(
-    tx: &WriteTx<'_>,
-    id: &str,
-    project: &str,
-    category: &str,
-    content: &str,
-    now: i64,
-) -> Result<()> {
-    insert_promoted_with_embedding(tx, id, project, category, content, now, None).await
-}
-
 /// Insert a historian-promoted memory under `id` inside `tx`, optionally
 /// persisting a precomputed `(identity, vector)` embedding. Single producer
 /// for [`insert_promoted`].

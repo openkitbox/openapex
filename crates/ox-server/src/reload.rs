@@ -3,8 +3,10 @@
 //!
 //! **Hot keys** (rebuilt on every reload): the whole LLM section
 //! (`[providers]`, `[models]`, `context_caps`, `default_model`) becomes a new
-//! `EndpointRouter` plus a pre-warmed `ModelCatalog`; `[mcp]` becomes a new
-//! `Hub` plus the MCP tools in a rebuilt `ToolRegistry`.
+//! `EndpointRouter` plus a pre-warmed `ModelCatalog` (unchanged ACP provider
+//! configs reuse the running `AcpHub`, while changed ACP configs drain active
+//! turns before retiring the old hub); `[mcp]` becomes a new `Hub` plus the
+//! MCP tools in a rebuilt `ToolRegistry`.
 //!
 //! **Pinned keys** (kept at the running value, with a `warn!` naming each):
 //! `listen`, `db_path`, `event_heartbeat_ms`, `[events]`, `[sessions]`, `[turn]`,
@@ -103,6 +105,7 @@ async fn run_with_source(
                     "config key requires a restart; keeping the running value"
                 );
             }
+            let reuse_acp = next.llm.acp_providers == old.config.llm.acp_providers;
             let ChatAndCatalog {
                 chat,
                 acp,
@@ -111,12 +114,15 @@ async fn run_with_source(
                 &next,
                 state.directory.clone(),
                 state.runner.acp_permission_bridge() as Arc<dyn ox_acp_client::PermissionHandler>,
+                reuse_acp.then(|| Arc::clone(&old.acp)),
             )?;
-            if let Err(hub) = state.runtime.own_acp_hub(Arc::clone(&acp)) {
-                hub.shutdown().await;
-                anyhow::bail!("server is shutting down");
+            if !reuse_acp {
+                if let Err(hub) = state.runtime.own_acp_hub(Arc::clone(&acp)) {
+                    hub.shutdown().await;
+                    anyhow::bail!("server is shutting down");
+                }
+                *candidate_acp_slot = Some(Arc::clone(&acp));
             }
-            *candidate_acp_slot = Some(Arc::clone(&acp));
             model_catalog.refresh().await?;
             let mcp = state.runtime.new_hub();
             *candidate_mcp_slot = Some(Arc::clone(&mcp));
@@ -125,7 +131,9 @@ async fn run_with_source(
             let mut tools = old.tools.without(&stale);
             register_mcp_tools(&mcp, &next.mcp, &state.directory, &mut tools).await;
             *was_slot = old.mcp.servers().into_iter().map(|s| s.name).collect();
-            *retired_acp_slot = Some(Arc::clone(&old.acp));
+            if !reuse_acp {
+                *retired_acp_slot = Some(Arc::clone(&old.acp));
+            }
             Ok(ServiceSet {
                 config: Arc::new(next),
                 chat,
@@ -142,8 +150,8 @@ async fn run_with_source(
         Ok(after) => after,
         Err(error) => {
             if let Some(acp) = candidate_acp {
-                state.runtime.remove_acp_hub(&acp);
                 acp.shutdown().await;
+                state.runtime.remove_acp_hub(&acp);
             }
             if let Some(mcp) = candidate_mcp
                 && let Err(cleanup_error) = mcp.shutdown().await
@@ -160,8 +168,22 @@ async fn run_with_source(
     if let Some(retired) = retired_acp
         && !Arc::ptr_eq(&retired, &after.acp)
     {
-        state.runtime.remove_acp_hub(&retired);
-        retired.shutdown().await;
+        retired.begin_drain();
+        let active_turns = retired.active_turns();
+        if active_turns == 0 {
+            retired.shutdown().await;
+            state.runtime.remove_acp_hub(&retired);
+        } else {
+            tracing::info!(
+                active_turns,
+                "deferring retired ACP hub shutdown until active turns finish"
+            );
+            let runtime = Arc::clone(&state.runtime);
+            tokio::spawn(async move {
+                retired.drain_and_shutdown().await;
+                runtime.remove_acp_hub(&retired);
+            });
+        }
     }
     announce(state, directory, &was, &after);
     if let Err(error) = crate::api::mcp_events::restart(state).await {

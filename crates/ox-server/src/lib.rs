@@ -62,19 +62,22 @@ fn chat_transport(config: &Config) -> Result<Arc<dyn runner::Chat>> {
     Ok(Arc::new(router))
 }
 
-/// Build an [`ox_acp_client::AcpHub`] and its discovery-wired
-/// [`model_catalog::ModelCatalog`] from `config`. Shared by startup and
-/// hot-reload so both construct identical catalog discovery wiring.
+/// Build an [`ox_acp_client::AcpHub`] (or reuse `existing_acp`) and its
+/// discovery-wired [`model_catalog::ModelCatalog`] from `config`. Shared by
+/// startup and hot-reload so both construct identical catalog discovery wiring.
 pub(crate) fn build_acp_and_catalog(
     config: &Config,
     directory: PathBuf,
     acp_permissions: Arc<dyn ox_acp_client::PermissionHandler>,
+    existing_acp: Option<Arc<ox_acp_client::AcpHub>>,
 ) -> (Arc<ox_acp_client::AcpHub>, Arc<model_catalog::ModelCatalog>) {
-    let acp = Arc::new(ox_acp_client::AcpHub::new(
-        directory,
-        config.llm.acp_providers.clone(),
-        Some(acp_permissions),
-    ));
+    let acp = existing_acp.unwrap_or_else(|| {
+        Arc::new(ox_acp_client::AcpHub::new(
+            directory,
+            config.llm.acp_providers.clone(),
+            Some(acp_permissions),
+        ))
+    });
     let model_catalog = model_catalog::ModelCatalog::new_with_discovery(
         &config.llm,
         Some(Arc::clone(&acp) as Arc<dyn model_catalog::ModelDiscovery>),
@@ -90,15 +93,17 @@ pub(crate) struct ChatAndCatalog {
     pub(crate) model_catalog: Arc<model_catalog::ModelCatalog>,
 }
 
-/// Build the chat transport, ACP hub, and discovery-wired model catalog from
-/// `config`. Shared by startup and hot-reload.
+/// Build the chat transport, ACP hub (reusing `existing_acp` when unchanged),
+/// and discovery-wired model catalog from `config`.
 pub(crate) fn build_chat_and_catalog(
     config: &Config,
     directory: PathBuf,
     acp_permissions: Arc<dyn ox_acp_client::PermissionHandler>,
+    existing_acp: Option<Arc<ox_acp_client::AcpHub>>,
 ) -> Result<ChatAndCatalog> {
     let chat = chat_transport(config)?;
-    let (acp, model_catalog) = build_acp_and_catalog(config, directory, acp_permissions);
+    let (acp, model_catalog) =
+        build_acp_and_catalog(config, directory, acp_permissions, existing_acp);
     Ok(ChatAndCatalog {
         chat,
         acp,
@@ -275,6 +280,7 @@ async fn build_state_with_mode(
         &config,
         directory.clone(),
         Arc::clone(&acp_permissions) as Arc<dyn ox_acp_client::PermissionHandler>,
+        None,
     );
     if let Err(hub) = runtime.own_acp_hub(Arc::clone(&acp)) {
         hub.shutdown().await;

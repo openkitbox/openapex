@@ -15,6 +15,6 @@ pub mod hub;
 pub use agent_client_protocol::v1::schema;
 pub use connection::{
     AcpConnection, AcpError, DiscoveredConfig, PermissionFuture, PermissionHandler,
-    UpdateSubscription, discover_from_config_options, select_by_kind,
+    PromptTurnResponse, UpdateSubscription, discover_from_config_options, select_by_kind,
 };
-pub use hub::AcpHub;
+pub use hub::{AcpHub, TurnLease};

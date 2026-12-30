@@ -15,7 +15,7 @@
 //! more useful than an empty one, and the failure is logged once per attempt,
 //! not per request.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -97,9 +97,12 @@ pub struct ReasoningLevel {
 /// someone adds a provider upstream, so minutes rather than seconds; a client
 /// that wants a fresh list after a change restarts or waits one TTL.
 const CATALOG_TTL: Duration = Duration::from_secs(300);
-/// Per-endpoint timeout budget for background probes (both HTTP and ACP) so a
-/// stalled provider cannot pin `refresh_slot`.
+/// Per-endpoint timeout budget for HTTP background probes so a stalled
+/// provider cannot pin `refresh_slot`.
 const BACKGROUND_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Per-endpoint timeout budget for background ACP discovery probes when a
+/// provider has not yet been discovered (e.g. cold-start retry).
+const ACP_BACKGROUND_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `GET /v1/models` — the OpenAI list shape each gateway serves.
 const MODELS_PATH: &str = "/v1/models";
@@ -249,6 +252,7 @@ struct Snapshot {
     limits: BTreeMap<String, BTreeMap<String, CandidateLimits>>,
     http_raw_entries: Vec<ModelEntry>,
     acp_entries: BTreeMap<String, Vec<ModelEntry>>,
+    acp_discovered: BTreeSet<String>,
     live_acp: BTreeMap<String, (u64, Vec<ModelEntry>)>,
     entries: Arc<Vec<ModelEntry>>,
     fetched_at: Option<Instant>,
@@ -359,6 +363,7 @@ impl ModelCatalog {
                 limits: BTreeMap::new(),
                 http_raw_entries: entries.clone(),
                 acp_entries: BTreeMap::new(),
+                acp_discovered: BTreeSet::new(),
                 live_acp: BTreeMap::new(),
                 entries: Arc::new(entries),
                 fetched_at: Some(Instant::now()),
@@ -432,6 +437,7 @@ impl ModelCatalog {
             .or_insert_with(|| (0, Vec::new()));
         live.0 = live.0.saturating_add(1);
         live.1 = normalized.clone();
+        cache.acp_discovered.insert(provider.to_owned());
         cache.acp_entries.insert(provider.to_owned(), normalized);
         self.rebuild_entries(&mut cache);
     }
@@ -620,13 +626,22 @@ impl ModelCatalog {
             // not replace the seed with an empty snapshot.
             return Ok(());
         }
-        let captured_revisions: BTreeMap<String, u64> = {
+        let (captured_revisions, already_discovered_acp): (
+            BTreeMap<String, u64>,
+            BTreeSet<String>,
+        ) = {
             let cache = self.cache.read().expect("catalog lock");
-            cache
+            let revisions: BTreeMap<String, u64> = cache
                 .live_acp
                 .iter()
                 .map(|(provider, (rev, _))| (provider.clone(), *rev))
-                .collect()
+                .collect();
+            let discovered = if mode == RefreshMode::BackgroundProbe {
+                cache.acp_discovered.clone()
+            } else {
+                BTreeSet::new()
+            };
+            (revisions, discovered)
         };
         let (http_results, acp_results) = match mode {
             RefreshMode::Blocking => {
@@ -634,13 +649,16 @@ impl ModelCatalog {
                 for endpoint in &self.endpoints {
                     lists.push(self.fetch_endpoint(endpoint).await);
                 }
-                let acp = self.resolve_acp_entries(None).await;
+                let acp = self.resolve_acp_entries(None, None).await;
                 (lists, acp)
             }
             RefreshMode::BackgroundProbe => {
                 join2(
                     self.probe_http_endpoints(),
-                    self.resolve_acp_entries(Some(BACKGROUND_PROBE_TIMEOUT)),
+                    self.resolve_acp_entries(
+                        Some(ACP_BACKGROUND_PROBE_TIMEOUT),
+                        Some(&already_discovered_acp),
+                    ),
                 )
                 .await
             }
@@ -669,18 +687,31 @@ impl ModelCatalog {
             .collect()
     }
 
-    async fn resolve_acp_entries(&self, probe_timeout: Option<Duration>) -> Vec<AcpProbeResult> {
+    async fn resolve_acp_entries(
+        &self,
+        probe_timeout: Option<Duration>,
+        skip_discovered: Option<&BTreeSet<String>>,
+    ) -> Vec<AcpProbeResult> {
         let Some(limit) = probe_timeout else {
             let mut out = Vec::with_capacity(self.acp_endpoints.len());
             for endpoint in &self.acp_endpoints {
+                if skip_discovered.is_some_and(|known| known.contains(&endpoint.name)) {
+                    continue;
+                }
                 out.push(self.resolve_acp_endpoint(endpoint, None).await);
             }
             return out;
         };
-        let mut results: Vec<Option<AcpProbeResult>> =
-            self.acp_endpoints.iter().map(|_| None).collect();
-        let probes: Vec<_> = self
+        let endpoints: Vec<&AcpCatalogEndpoint> = self
             .acp_endpoints
+            .iter()
+            .filter(|endpoint| !skip_discovered.is_some_and(|known| known.contains(&endpoint.name)))
+            .collect();
+        if endpoints.is_empty() {
+            return Vec::new();
+        }
+        let mut results: Vec<Option<AcpProbeResult>> = endpoints.iter().map(|_| None).collect();
+        let probes: Vec<_> = endpoints
             .iter()
             .zip(&mut results)
             .map(|(endpoint, slot)| {
@@ -794,10 +825,14 @@ impl ModelCatalog {
             {
                 let Snapshot {
                     acp_entries,
+                    acp_discovered,
                     live_acp,
                     ..
                 } = &mut *cache;
                 for probe in acp_results {
+                    if probe.discovered {
+                        acp_discovered.insert(probe.provider.clone());
+                    }
                     let captured_rev = captured_revisions
                         .get(&probe.provider)
                         .copied()
