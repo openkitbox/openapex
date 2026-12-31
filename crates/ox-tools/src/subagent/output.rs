@@ -248,6 +248,7 @@ pub(super) enum NoticeDelivery {
 
 pub(super) struct NoticeSpec<'a> {
     pub(super) child_id: &'a str,
+    pub(super) agent: Option<&'a str>,
     pub(super) description: &'a str,
     pub(super) state: &'a str,
     pub(super) text: &'a str,
@@ -263,21 +264,22 @@ pub(super) fn completion_item(spec: NoticeSpec<'_>) -> Item {
         wrapper.push('\n');
         wrapper.push_str(&outstanding);
     }
-    let mut metadata: Vec<(&str, Value)> = vec![
+    let mut metadata: Vec<(&'static str, Value)> = vec![
         ("source", json!("subagent")),
         ("childID", json!(spec.child_id)),
         ("state", json!(spec.state)),
     ];
+    if let Some(agent) = spec.agent {
+        metadata.push(("agent", json!(agent)));
+    }
     if spec.backfilled {
         metadata.push(("backfilled", json!(true)));
     }
-    if let Some(report) = ReviewReport::parse(spec.text) {
-        metadata.push(("reviewVerdict", json!(report.verdict)));
-        metadata.push(("reviewClassifications", json!(report.classifications)));
-        metadata.push((
-            "blocksImplementation",
-            json!(report.blocks_implementation()),
-        ));
+    if spec.state == STATUS_COMPLETED
+        && spec.agent.is_some_and(crate::agent::is_review_agent)
+        && let Some(report) = ReviewReport::parse(spec.text)
+    {
+        report.write_metadata(&mut metadata);
     }
     let record_map: Record = metadata
         .into_iter()

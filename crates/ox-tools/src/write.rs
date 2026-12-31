@@ -29,15 +29,8 @@ impl Tool for WriteTool {
                 vec![
                     ("path", param("string", "Path to the file to write to")),
                     ("content", param("string", "Content to write to the file")),
-                    (
-                        "criterion",
-                        param(
-                            "string",
-                            "The approved acceptance criterion authorizing this write",
-                        ),
-                    ),
                 ],
-                &["path", "content", "criterion"],
+                &["path", "content"],
             ),
         )
     }
@@ -52,7 +45,7 @@ impl Tool for WriteTool {
 }
 
 fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
-    if let Err(output) = super::authorize_scope(ctx, "write", input) {
+    if let Err(output) = super::authorize_scope(ctx) {
         return output;
     }
     let path = match required_str("write", input, "path") {
@@ -90,6 +83,7 @@ fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
         return fail(format!("Unable to write {path}"));
     }
     ctx.registry.files.record(&ctx.session_id, &absolute);
+    ctx.registry.record_scope_write(&ctx.session_id);
     let resource = resource_of(&ctx.directory, &absolute);
     let before = before.unwrap_or_default();
     let status = if existed {

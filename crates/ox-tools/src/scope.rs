@@ -1,99 +1,169 @@
 //! Runtime scope admission for workspace mutations.
 //!
-//! The gate is deliberately independent of prompts and review text. A caller
-//! must install an approved criterion explicitly; missing approval or a
-//! non-approved status rejects the mutation.
+//! Sessions default to [`ScopeStatus::Open`] so ordinary work, planning, and
+//! delegated implementation proceed without friction. Completed review
+//! outcomes transition the gate: `IN_SCOPE_DEFECT` keeps writes open for
+//! minimal fixes, whereas non-defect review endings (`APPROVED`, `DESIGN_GAP`,
+//! non-actionable, or unstructured review output) block further writes until a
+//! new user turn resets the gate.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::review::{ReviewClassification, ReviewReport, ReviewVerdict};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteBlockReason {
+    ReviewApproved,
+    DesignGap,
+    ReviewNotActionable,
+    UnstructuredReview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScopeStatus {
-    Blocked,
-    DesignGap,
-    Approved { criteria: BTreeSet<String> },
+    #[default]
+    Open,
+    Blocked(WriteBlockReason),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScopeError {
-    Blocked,
-    DesignGap,
-    MissingCriterion,
-    CriterionNotApproved(String),
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopeError(pub WriteBlockReason);
 
 impl fmt::Display for ScopeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Blocked => formatter.write_str("scope is blocked; write approval is unavailable"),
-            Self::DesignGap => {
-                formatter.write_str("scope has a design gap; write approval is unavailable")
-            }
-            Self::MissingCriterion => formatter.write_str("write requires an approved criterion"),
-            Self::CriterionNotApproved(criterion) => {
-                write!(
-                    formatter,
-                    "criterion `{criterion}` is not approved for writing"
-                )
-            }
+        match self.0 {
+            WriteBlockReason::ReviewApproved => formatter.write_str(
+                "review approved the implementation; do not make post-approval edits without a new user request",
+            ),
+            WriteBlockReason::DesignGap => formatter.write_str(
+                "review reported a DESIGN_GAP; stop editing and report the design gap to the user for a design decision",
+            ),
+            WriteBlockReason::ReviewNotActionable => formatter.write_str(
+                "review did not authorize code edits (criteria unavailable or only OUT_OF_SCOPE/UNVERIFIED findings); do not modify files without an IN_SCOPE_DEFECT or user approval",
+            ),
+            WriteBlockReason::UnstructuredReview => formatter.write_str(
+                "review output did not include a structured REVIEW_VERDICT; re-run review or ask the user before editing",
+            ),
         }
     }
 }
 
 impl std::error::Error for ScopeError {}
 
-#[derive(Clone)]
-pub struct ScopeGate {
-    status: Arc<RwLock<ScopeStatus>>,
+#[derive(Default)]
+struct GateState {
+    status: ScopeStatus,
+    write_generation: u64,
+    defect_generation: u64,
+    review_generations: HashMap<String, u64>,
+    unresolved_defects: BTreeSet<String>,
 }
 
-impl Default for ScopeGate {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Clone, Default)]
+pub struct ScopeGate {
+    state: Arc<RwLock<GateState>>,
 }
 
 impl ScopeGate {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            status: Arc::new(RwLock::new(ScopeStatus::Blocked)),
-        }
-    }
-
-    pub fn set_status(&self, status: ScopeStatus) {
-        *self
-            .status
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
+        Self::default()
     }
 
     #[must_use]
     pub fn status(&self) -> ScopeStatus {
-        self.status
+        self.state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .status
     }
 
-    pub fn authorize(&self, criterion: Option<&str>) -> Result<(), ScopeError> {
-        let criterion = criterion
-            .map(str::trim)
-            .filter(|criterion| !criterion.is_empty())
-            .ok_or(ScopeError::MissingCriterion)?;
-        match &*self
-            .status
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
-            ScopeStatus::Blocked => Err(ScopeError::Blocked),
-            ScopeStatus::DesignGap => Err(ScopeError::DesignGap),
-            ScopeStatus::Approved { criteria } if criteria.contains(criterion) => Ok(()),
-            ScopeStatus::Approved { .. } => {
-                Err(ScopeError::CriterionNotApproved(criterion.to_owned()))
+    pub fn authorize(&self) -> Result<(), ScopeError> {
+        match self.status() {
+            ScopeStatus::Open => Ok(()),
+            ScopeStatus::Blocked(reason) => Err(ScopeError(reason)),
+        }
+    }
+
+    /// Record the workspace write generation at which a review child started.
+    pub fn record_review_started(&self, child_id: &str) {
+        let mut state = self.write_state();
+        let generation = state.write_generation;
+        state
+            .review_generations
+            .insert(child_id.to_owned(), generation);
+    }
+
+    /// Advance the workspace write generation after a write succeeds.
+    pub fn record_write(&self) {
+        let mut state = self.write_state();
+        state.write_generation = state.write_generation.saturating_add(1);
+    }
+
+    /// Apply a completed review outcome for `child_id`.
+    pub fn apply_review(&self, child_id: &str, report: Option<&ReviewReport>) {
+        let mut state = self.write_state();
+        let spawn_gen = state.review_generations.remove(child_id).unwrap_or(0);
+        match report {
+            Some(report) if report.blocks_implementation() => {
+                state.unresolved_defects.insert(child_id.to_owned());
+                state.defect_generation = state.write_generation;
+                if state.status != ScopeStatus::Blocked(WriteBlockReason::DesignGap) {
+                    state.status = ScopeStatus::Open;
+                }
+            }
+            Some(report)
+                if report
+                    .classifications
+                    .contains(&ReviewClassification::DesignGap) =>
+            {
+                state.unresolved_defects.remove(child_id);
+                state.status = ScopeStatus::Blocked(WriteBlockReason::DesignGap);
+            }
+            Some(report) if report.verdict == ReviewVerdict::Approved => {
+                state.unresolved_defects.remove(child_id);
+                if spawn_gen > state.defect_generation {
+                    state.unresolved_defects.clear();
+                }
+                if state.unresolved_defects.is_empty()
+                    && state.status != ScopeStatus::Blocked(WriteBlockReason::DesignGap)
+                {
+                    state.status = ScopeStatus::Blocked(WriteBlockReason::ReviewApproved);
+                }
+            }
+            Some(_) => {
+                state.unresolved_defects.remove(child_id);
+                if state.unresolved_defects.is_empty()
+                    && state.status != ScopeStatus::Blocked(WriteBlockReason::DesignGap)
+                {
+                    state.status = ScopeStatus::Blocked(WriteBlockReason::ReviewNotActionable);
+                }
+            }
+            None => {
+                state.unresolved_defects.remove(child_id);
+                if state.unresolved_defects.is_empty()
+                    && state.status != ScopeStatus::Blocked(WriteBlockReason::DesignGap)
+                {
+                    state.status = ScopeStatus::Blocked(WriteBlockReason::UnstructuredReview);
+                }
             }
         }
+    }
+
+    /// Reopen writes for a new primary-session user turn while keeping write
+    /// generations and in-flight review registrations intact.
+    pub fn reset_for_user_turn(&self) {
+        let mut state = self.write_state();
+        state.status = ScopeStatus::Open;
+        state.unresolved_defects.clear();
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, GateState> {
+        self.state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -106,48 +176,9 @@ impl fmt::Debug for ScopeGate {
     }
 }
 
-pub(crate) fn criterion_error(error: ScopeError) -> String {
+pub(crate) fn scope_error_message(error: ScopeError) -> String {
     format!("Write denied by ScopeGate: {error}")
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn approved() -> ScopeGate {
-        let gate = ScopeGate::new();
-        gate.set_status(ScopeStatus::Approved {
-            criteria: ["criterion-1".to_owned()].into_iter().collect(),
-        });
-        gate
-    }
-
-    #[test]
-    fn default_gate_blocks_without_approval() {
-        assert_eq!(
-            ScopeGate::new().authorize(Some("criterion-1")),
-            Err(ScopeError::Blocked)
-        );
-    }
-
-    #[test]
-    fn design_gap_blocks_without_fallback() {
-        let gate = ScopeGate::new();
-        gate.set_status(ScopeStatus::DesignGap);
-        assert_eq!(
-            gate.authorize(Some("criterion-1")),
-            Err(ScopeError::DesignGap)
-        );
-    }
-
-    #[test]
-    fn approved_gate_requires_the_exact_criterion() {
-        let gate = approved();
-        assert_eq!(gate.authorize(None), Err(ScopeError::MissingCriterion));
-        assert_eq!(
-            gate.authorize(Some("criterion-2")),
-            Err(ScopeError::CriterionNotApproved("criterion-2".to_owned()))
-        );
-        assert_eq!(gate.authorize(Some(" criterion-1 ")), Ok(()));
-    }
-}
+mod tests;

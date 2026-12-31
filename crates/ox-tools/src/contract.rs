@@ -455,9 +455,95 @@ impl ToolRegistry {
         self.execute_host.set(host);
     }
 
-    /// The session scope authority used by workspace mutation tools.
+    /// Current scope status for `session_id` without inserting an entry.
     #[must_use]
-    pub fn scope_gate_for(&self, session_id: &str) -> crate::scope::ScopeGate {
+    pub fn scope_status_for(&self, session_id: &str) -> crate::scope::ScopeStatus {
+        let gate = self
+            .scope_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .cloned();
+        gate.map_or(crate::scope::ScopeStatus::Open, |gate| gate.status())
+    }
+
+    /// Authorize a workspace write for `session_id`, checking the session and
+    /// every ancestor in `jobs` without allocating new scope gate entries.
+    pub fn authorize_scope(&self, session_id: &str) -> Result<(), crate::scope::ScopeError> {
+        for gate in self.scope_gates_for_chain(session_id) {
+            gate.authorize()?;
+        }
+        Ok(())
+    }
+
+    /// Advance the write generation on existing scope gates for `session_id`
+    /// and its ancestors without allocating new entries.
+    pub fn record_scope_write(&self, session_id: &str) {
+        for gate in self.scope_gates_for_chain(session_id) {
+            gate.record_write();
+        }
+    }
+
+    fn scope_gates_for_chain(&self, session_id: &str) -> Vec<crate::scope::ScopeGate> {
+        {
+            let map = self
+                .scope_gates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if map.is_empty() {
+                return Vec::new();
+            }
+        }
+        let ancestors = self.jobs.ancestors(session_id);
+        let map = self
+            .scope_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::iter::once(session_id)
+            .chain(ancestors.iter().map(String::as_str))
+            .filter_map(|id| map.get(id).cloned())
+            .collect()
+    }
+
+    /// Record that `session_id` started or resumed a review child session.
+    pub fn record_review_started(&self, session_id: &str, child_id: &str) {
+        self.ensure_scope_gate(session_id)
+            .record_review_started(child_id);
+    }
+
+    /// Apply a completed review outcome to `session_id`'s scope gate.
+    pub fn apply_review_outcome(
+        &self,
+        session_id: &str,
+        child_id: &str,
+        report: Option<&crate::review::ReviewReport>,
+    ) {
+        self.ensure_scope_gate(session_id)
+            .apply_review(child_id, report);
+    }
+
+    /// Reopen `session_id`'s scope gate for a new user turn, if an entry exists.
+    pub fn reset_scope_gate(&self, session_id: &str) {
+        let gate = self
+            .scope_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .cloned();
+        if let Some(gate) = gate {
+            gate.reset_for_user_turn();
+        }
+    }
+
+    /// Drop any scope gate state tracked for `session_id`.
+    pub fn forget_scope_gate(&self, session_id: &str) {
+        self.scope_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
+    fn ensure_scope_gate(&self, session_id: &str) -> crate::scope::ScopeGate {
         let mut gates = self
             .scope_gates
             .lock()

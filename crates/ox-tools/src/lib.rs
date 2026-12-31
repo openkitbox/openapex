@@ -213,17 +213,11 @@ pub fn invalid_arguments(tool: &str, issues: &[(&str, String)], input: &Value) -
 // invalid-arguments failure)
 // ---------------------------------------------------------------------------
 
-/// A required string field.
-pub(crate) fn authorize_scope(
-    ctx: &crate::contract::ToolContext,
-    tool: &str,
-    input: &Value,
-) -> Result<(), ToolOutput> {
-    let criterion = required_str(tool, input, "criterion")?;
+/// Authorize a workspace write against the session's runtime scope gate.
+pub(crate) fn authorize_scope(ctx: &crate::contract::ToolContext) -> Result<(), ToolOutput> {
     ctx.registry
-        .scope_gate_for(&ctx.session_id)
-        .authorize(Some(criterion))
-        .map_err(|error| fail(crate::scope::criterion_error(error)))
+        .authorize_scope(&ctx.session_id)
+        .map_err(|error| fail(crate::scope::scope_error_message(error)))
 }
 
 /// A required string field.

@@ -324,6 +324,12 @@ pub fn get_ignore_ascii_case(id: &str) -> Option<&'static Agent> {
         .find(|agent| agent.id.eq_ignore_ascii_case(trimmed))
 }
 
+/// Whether `id` is a built-in review agent (`review` or `rust-expert`).
+#[must_use]
+pub fn is_review_agent(id: &str) -> bool {
+    matches!(id, REVIEW_AGENT | RUST_EXPERT_AGENT)
+}
+
 /// The static rules for an agent id, or a deny-all rule set for an unknown id.
 /// This is the single source consumed by both `agent.list` and the engine.
 #[must_use]

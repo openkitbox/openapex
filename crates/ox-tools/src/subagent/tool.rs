@@ -195,23 +195,22 @@ async fn run_resume(
             .await
             .map_err(|error| fail(format!("Unable to enqueue child prompt: {error}")))?;
             check_cancelled(&ctx.cancellation)?;
-            match steer_guard.mode_if_live() {
-                Some(ExistingWatcher::Queued) => {
-                    drop(steer_guard);
-                    drop(admission);
-                    return Ok(background_output(&call.child_id));
-                }
-                Some(ExistingWatcher::Running) => {
-                    spawner
-                        .dispatch(&call.child_id, &message_id)
-                        .await
-                        .map_err(|error| fail(format!("Unable to start child session: {error}")))?;
-                    drop(steer_guard);
-                    drop(admission);
-                    return Ok(background_output(&call.child_id));
-                }
-                None => return Err(fail(slot_error_message(SlotError::Cancelled))),
+            let Some(mode) = steer_guard.mode_if_live() else {
+                return Err(fail(slot_error_message(SlotError::Cancelled)));
+            };
+            if crate::agent::is_review_agent(call.agent.id) {
+                ctx.registry
+                    .record_review_started(&ctx.session_id, &call.child_id);
             }
+            if matches!(mode, ExistingWatcher::Running) {
+                spawner
+                    .dispatch(&call.child_id, &message_id)
+                    .await
+                    .map_err(|error| fail(format!("Unable to start child session: {error}")))?;
+            }
+            drop(steer_guard);
+            drop(admission);
+            return Ok(background_output(&call.child_id));
         }
     }
 
@@ -333,6 +332,11 @@ async fn start_watched_round(
         &round.child_id,
         job_generation.generation,
     )?;
+
+    if crate::agent::is_review_agent(round.agent_id) {
+        ctx.registry
+            .record_review_started(&ctx.session_id, &round.child_id);
+    }
 
     if !round.queued
         && let Err(error) = spawner.dispatch(&round.child_id, &round.message_id).await

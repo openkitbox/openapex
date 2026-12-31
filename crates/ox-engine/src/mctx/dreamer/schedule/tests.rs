@@ -23,7 +23,8 @@ async fn queued<T>(db: &Db, write: impl Future<Output = Result<T>>) -> Result<T>
 async fn expire_archives_after_writer_releases_gate() -> Result<()> {
     let db = Db::open_in_memory().await?;
     let tx = db.begin().await?;
-    memory::insert_promoted(&tx, "1", "p", "ARCHITECTURE", "old fact", 1).await?;
+    memory::insert_promoted_with_embedding(&tx, "1", "p", "ARCHITECTURE", "old fact", 1, None)
+        .await?;
     tx.commit().await?;
 
     let now = expire::UNCONFIRMED_TTL + 2;

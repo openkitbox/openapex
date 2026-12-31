@@ -47,23 +47,14 @@ impl Tool for PatchTool {
              When NOT to use: edit existing file contents (use edit), create a file whose \
              full contents you already know (use write), or text you have not read.",
             object_param(
-                vec![
-                    (
-                        "patchText",
-                        param(
-                            "string",
-                            "The full patch text describing add, update, and delete operations",
-                        ),
+                vec![(
+                    "patchText",
+                    param(
+                        "string",
+                        "The full patch text describing add, update, and delete operations",
                     ),
-                    (
-                        "criterion",
-                        param(
-                            "string",
-                            "The approved acceptance criterion authorizing this patch",
-                        ),
-                    ),
-                ],
-                &["patchText", "criterion"],
+                )],
+                &["patchText"],
             ),
         )
     }
@@ -104,7 +95,7 @@ struct Chunk {
 }
 
 fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
-    if let Err(output) = super::authorize_scope(ctx, "patch", input) {
+    if let Err(output) = super::authorize_scope(ctx) {
         return output;
     }
     let patch_text = match required_str("patch", input, "patchText") {
@@ -460,6 +451,8 @@ fn apply(ctx: &ToolContext, hunks: Vec<Hunk>) -> ToolOutput {
             }
         }
     }
+
+    ctx.registry.record_scope_write(&ctx.session_id);
 
     // ---- model content (upstream `toModelContent`) ----
     let mut content = vec!["Success. Updated the following files:".to_owned()];

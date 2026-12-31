@@ -573,6 +573,25 @@ impl Jobs {
         action.is_some_and(|action| action(quiet))
     }
 
+    /// Return the known ancestor chain for `session_id`, direct parent first,
+    /// terminating cleanly if `session_parents` contains a cycle.
+    #[must_use]
+    pub(crate) fn ancestors(&self, session_id: &str) -> Vec<String> {
+        let state = self.lock();
+        let mut chain: Vec<String> = Vec::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(session_id);
+        let mut current = session_id;
+        while let Some(parent) = state.session_parents.get(current) {
+            if !visited.insert(parent.as_str()) {
+                break;
+            }
+            chain.push(parent.clone());
+            current = parent.as_str();
+        }
+        chain
+    }
+
     /// Return every known session id recorded in `session_parents` that
     /// descends from `ancestor`.
     #[must_use]

@@ -9,6 +9,7 @@ use std::time::Duration;
 use ox_core::event_bus::EventBus;
 use ox_db::Db;
 use ox_schema::event::{InterruptReason, SessionEventData};
+use ox_schema::inbox::{Item, SyntheticPayload};
 use ox_schema::message::{
     AssistantContent, AssistantMessage, AssistantTime, IdleOutcome, Message, TimeCreated,
 };
@@ -22,11 +23,16 @@ use crate::contract::{
     AdmissionGate, Closing, ExecutionAdmission, Tool, ToolContext, ToolRegistry,
 };
 use crate::jobs::{JobFilter, JobStatus, Jobs};
+use crate::review::{ReviewClassification, ReviewReport, ReviewVerdict};
+use crate::scope::{ScopeStatus, WriteBlockReason};
 
-use super::backfill::{PendingChild, backfill_plan, pending_children};
+use super::backfill::{
+    LiveNotice, PendingChild, backfill_plan, deliver_live_notice, pending_children,
+};
 use super::input::requested_agent;
 use super::output::{
-    ChildOutcome, STATUS_COMPLETED, child_outcome, completion_state_text, envelope,
+    ChildOutcome, NoticeSpec, STATUS_CANCELLED, STATUS_COMPLETED, STATUS_ERROR, child_outcome,
+    completion_item, completion_state_text, envelope,
 };
 use super::{
     Reclaim, SPAWN_PREFIX, STEER_PREFIX, SettledTail, SubagentHandle, SubagentSpawner,
@@ -574,6 +580,7 @@ fn backfill_plan_skips_delivered_orphaned_and_moved_on_parents() {
             parent_id: "p1".to_owned(),
             child_id: "c-due".to_owned(),
             description: Some("due".to_owned()),
+            agent: Some("explore".to_owned()),
             settled: true,
             delivered: false,
             parent_exists: true,
@@ -584,6 +591,7 @@ fn backfill_plan_skips_delivered_orphaned_and_moved_on_parents() {
             parent_id: "p1".to_owned(),
             child_id: "c-quiet".to_owned(),
             description: Some("quiet".to_owned()),
+            agent: Some("explore".to_owned()),
             settled: true,
             delivered: true,
             parent_exists: true,
@@ -594,6 +602,7 @@ fn backfill_plan_skips_delivered_orphaned_and_moved_on_parents() {
             parent_id: "p-gone".to_owned(),
             child_id: "c-orphan".to_owned(),
             description: None,
+            agent: None,
             settled: true,
             delivered: false,
             parent_exists: false,
@@ -604,6 +613,7 @@ fn backfill_plan_skips_delivered_orphaned_and_moved_on_parents() {
             parent_id: "p2".to_owned(),
             child_id: "c-moved".to_owned(),
             description: None,
+            agent: Some("review".to_owned()),
             settled: true,
             delivered: false,
             parent_exists: true,
@@ -617,6 +627,119 @@ fn backfill_plan_skips_delivered_orphaned_and_moved_on_parents() {
     assert_eq!(plan.orphaned, 1);
     assert_eq!(plan.not_waiting, 1);
     assert_eq!(plan.dropped, 0);
+}
+
+#[test]
+fn completion_item_emits_review_metadata_only_for_completed_review_agents() {
+    let report_text = "REVIEW_VERDICT: APPROVED\n- IN_SCOPE_DEFECT: foo";
+
+    for non_review in ["general", "explore", "designer"] {
+        let Item::Synthetic { payload, .. } = completion_item(NoticeSpec {
+            child_id: "ses-child",
+            agent: Some(non_review),
+            description: "non-review child",
+            state: STATUS_COMPLETED,
+            text: report_text,
+            outstanding: None,
+            backfilled: false,
+        }) else {
+            panic!("expected synthetic completion item");
+        };
+        let metadata = payload.metadata.expect("completion metadata present");
+        assert_eq!(
+            metadata.get("agent"),
+            Some(&json!(non_review)),
+            "non-review agent `{non_review}` must still record agent metadata"
+        );
+        assert!(
+            !metadata.contains_key("reviewVerdict"),
+            "non-review agent `{non_review}` must not emit reviewVerdict"
+        );
+        assert!(
+            !metadata.contains_key("reviewClassifications"),
+            "non-review agent `{non_review}` must not emit reviewClassifications"
+        );
+        assert!(
+            !metadata.contains_key("blocksImplementation"),
+            "non-review agent `{non_review}` must not emit blocksImplementation"
+        );
+        assert_eq!(ReviewReport::from_metadata(&metadata), None);
+    }
+
+    let Item::Synthetic { payload, .. } = completion_item(NoticeSpec {
+        child_id: "ses-unknown-agent",
+        agent: None,
+        description: "unknown agent",
+        state: STATUS_COMPLETED,
+        text: report_text,
+        outstanding: None,
+        backfilled: false,
+    }) else {
+        panic!("expected synthetic completion item");
+    };
+    let unknown_meta = payload.metadata.expect("completion metadata present");
+    assert!(!unknown_meta.contains_key("agent"));
+    assert!(!unknown_meta.contains_key("reviewVerdict"));
+    assert!(!unknown_meta.contains_key("reviewClassifications"));
+    assert!(!unknown_meta.contains_key("blocksImplementation"));
+
+    let needs_fix_text = "REVIEW_VERDICT: NEEDS_FIX\n- IN_SCOPE_DEFECT: crates/foo.rs:10 broken\n- OUT_OF_SCOPE: extra";
+    for reviewer in ["review", "rust-expert"] {
+        let Item::Synthetic { payload, .. } = completion_item(NoticeSpec {
+            child_id: "ses-reviewer",
+            agent: Some(reviewer),
+            description: "code review",
+            state: STATUS_COMPLETED,
+            text: needs_fix_text,
+            outstanding: None,
+            backfilled: false,
+        }) else {
+            panic!("expected synthetic completion item");
+        };
+        let metadata = payload.metadata.expect("completion metadata present");
+        assert_eq!(metadata.get("agent"), Some(&json!(reviewer)));
+        assert_eq!(metadata.get("blocksImplementation"), Some(&json!(true)));
+        let decoded =
+            ReviewReport::from_metadata(&metadata).expect("review metadata must round-trip");
+        assert_eq!(
+            decoded,
+            ReviewReport {
+                verdict: ReviewVerdict::NeedsFix,
+                classifications: vec![
+                    ReviewClassification::InScopeDefect,
+                    ReviewClassification::OutOfScope,
+                ],
+            }
+        );
+
+        for non_completed in [STATUS_ERROR, STATUS_CANCELLED] {
+            let Item::Synthetic { payload, .. } = completion_item(NoticeSpec {
+                child_id: "ses-reviewer",
+                agent: Some(reviewer),
+                description: "failed review",
+                state: non_completed,
+                text: report_text,
+                outstanding: None,
+                backfilled: false,
+            }) else {
+                panic!("expected synthetic completion item");
+            };
+            let metadata = payload.metadata.expect("completion metadata present");
+            assert_eq!(metadata.get("agent"), Some(&json!(reviewer)));
+            assert!(
+                !metadata.contains_key("reviewVerdict"),
+                "state `{non_completed}` for `{reviewer}` must not emit reviewVerdict"
+            );
+            assert!(
+                !metadata.contains_key("reviewClassifications"),
+                "state `{non_completed}` for `{reviewer}` must not emit reviewClassifications"
+            );
+            assert!(
+                !metadata.contains_key("blocksImplementation"),
+                "state `{non_completed}` for `{reviewer}` must not emit blocksImplementation"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1532,6 +1655,326 @@ async fn cyclic_in_flight_registration_terminates_cleanly_on_cancel_children_qui
     assert_eq!(harness.spawner.lock().interrupted.len(), calls_after_first);
 
     drop((guard_ab, guard_ba));
+    harness.handle.join().await?;
+    harness.jobs.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_and_backfill_notices_emit_consistent_agent_and_review_metadata() -> anyhow::Result<()>
+{
+    let harness = setup_harness(4).await?;
+    seed_root_session(&harness.bus, "ses-parent").await?;
+
+    let verdict_text = "REVIEW_VERDICT: APPROVED\n- OUT_OF_SCOPE: suggestion";
+
+    // Live path: non-review `explore` vs review `rust-expert`.
+    let explore_out = harness
+        .tool
+        .execute(
+            tool_ctx("ses-parent", Arc::clone(&harness.registry)),
+            json!({
+                "agent": "explore",
+                "description": "explore check",
+                "prompt": "inspect",
+            }),
+        )
+        .await;
+    let explore_id = extract_child_id(&explore_out);
+
+    let review_out = harness
+        .tool
+        .execute(
+            tool_ctx("ses-parent", Arc::clone(&harness.registry)),
+            json!({
+                "agent": "rust-expert",
+                "description": "rust review",
+                "prompt": "review",
+            }),
+        )
+        .await;
+    let review_id = extract_child_id(&review_out);
+
+    harness
+        .spawner
+        .finish_child(&explore_id, Some(verdict_text))
+        .await?;
+    harness
+        .spawner
+        .finish_child(&review_id, Some(verdict_text))
+        .await?;
+
+    wait_until("both live notices enqueued", || {
+        let db = harness.db.clone();
+        async move {
+            inbox_rows(&db, "ses-parent")
+                .await
+                .is_ok_and(|rows| rows.len() == 2)
+        }
+    })
+    .await;
+
+    let live_rows = inbox_rows(&harness.db, "ses-parent").await?;
+    let mut live_meta: HashMap<String, ox_schema::support::Record> = HashMap::new();
+    for (kind, raw) in live_rows {
+        assert_eq!(kind, "synthetic");
+        let payload: SyntheticPayload = serde_json::from_str(&raw)?;
+        let meta = payload.metadata.expect("synthetic notice metadata");
+        let cid = meta
+            .get("childID")
+            .and_then(Value::as_str)
+            .expect("childID metadata")
+            .to_owned();
+        live_meta.insert(cid, meta);
+    }
+
+    let explore_meta = live_meta.get(&explore_id).expect("explore notice");
+    assert_eq!(explore_meta.get("agent"), Some(&json!("explore")));
+    assert!(!explore_meta.contains_key("reviewVerdict"));
+    assert!(!explore_meta.contains_key("reviewClassifications"));
+    assert!(!explore_meta.contains_key("blocksImplementation"));
+
+    let review_meta = live_meta.get(&review_id).expect("rust-expert notice");
+    assert_eq!(review_meta.get("agent"), Some(&json!("rust-expert")));
+    assert_eq!(review_meta.get("blocksImplementation"), Some(&json!(false)));
+    assert_eq!(
+        ReviewReport::from_metadata(review_meta),
+        Some(ReviewReport {
+            verdict: ReviewVerdict::Approved,
+            classifications: vec![ReviewClassification::OutOfScope],
+        })
+    );
+
+    // Backfill path: seed two settled children (one `general`, one `review`) without notices.
+    seed_root_session(&harness.bus, "ses-restart-parent").await?;
+    for (child_id, agent_id) in [("ses-bf-gen", "general"), ("ses-bf-rev", "review")] {
+        harness
+            .bus
+            .publish(SessionEventData::SessionCreated {
+                session_id: child_id.to_owned(),
+                project_id: "proj-test".to_owned(),
+                location: LocationRef {
+                    directory: "/tmp/ox-subagent-test".to_owned(),
+                    workspace_id: None,
+                },
+                subpath: None,
+                parent_id: Some("ses-restart-parent".to_owned()),
+                slug: child_id.to_owned(),
+                title: Some(format!("{agent_id} task")),
+                agent: Some(agent_id.to_owned()),
+                model: None,
+                metadata: None,
+                permissions: None,
+                version: "0.1.3".to_owned(),
+            })
+            .await?;
+        harness
+            .spawner
+            .finish_child(child_id, Some(verdict_text))
+            .await?;
+    }
+
+    let pending = pending_children(&harness.db)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let bf_gen = pending
+        .iter()
+        .find(|row| row.child_id == "ses-bf-gen")
+        .expect("backfill general row");
+    assert_eq!(bf_gen.agent.as_deref(), Some("general"));
+    let bf_rev = pending
+        .iter()
+        .find(|row| row.child_id == "ses-bf-rev")
+        .expect("backfill review row");
+    assert_eq!(bf_rev.agent.as_deref(), Some("review"));
+
+    harness.handle.backfill_completions().await;
+
+    let bf_rows = inbox_rows(&harness.db, "ses-restart-parent").await?;
+    assert_eq!(bf_rows.len(), 2, "both settled children must be backfilled");
+    let mut bf_meta: HashMap<String, ox_schema::support::Record> = HashMap::new();
+    for (kind, raw) in bf_rows {
+        assert_eq!(kind, "synthetic");
+        let payload: SyntheticPayload = serde_json::from_str(&raw)?;
+        let meta = payload.metadata.expect("backfilled notice metadata");
+        assert_eq!(meta.get("backfilled"), Some(&json!(true)));
+        let cid = meta
+            .get("childID")
+            .and_then(Value::as_str)
+            .expect("childID metadata")
+            .to_owned();
+        bf_meta.insert(cid, meta);
+    }
+
+    let bf_gen_meta = bf_meta.get("ses-bf-gen").expect("backfilled general");
+    assert_eq!(bf_gen_meta.get("agent"), Some(&json!("general")));
+    assert!(!bf_gen_meta.contains_key("reviewVerdict"));
+    assert!(!bf_gen_meta.contains_key("reviewClassifications"));
+    assert!(!bf_gen_meta.contains_key("blocksImplementation"));
+
+    let bf_rev_meta = bf_meta.get("ses-bf-rev").expect("backfilled review");
+    assert_eq!(bf_rev_meta.get("agent"), Some(&json!("review")));
+    assert_eq!(bf_rev_meta.get("blocksImplementation"), Some(&json!(false)));
+    assert_eq!(
+        ReviewReport::from_metadata(bf_rev_meta),
+        Some(ReviewReport {
+            verdict: ReviewVerdict::Approved,
+            classifications: vec![ReviewClassification::OutOfScope],
+        })
+    );
+
+    harness.handle.join().await?;
+    harness.jobs.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_dispatch_and_steer_record_review_started_generation() -> anyhow::Result<()> {
+    let harness = setup_harness(4).await?;
+    seed_root_session(&harness.bus, "ses-parent").await?;
+
+    let defect = ReviewReport {
+        verdict: ReviewVerdict::NeedsFix,
+        classifications: vec![ReviewClassification::InScopeDefect],
+    };
+    let approved = ReviewReport {
+        verdict: ReviewVerdict::Approved,
+        classifications: Vec::new(),
+    };
+
+    // Case 1: Fresh review dispatch captures incremented write generation.
+    harness
+        .registry
+        .apply_review_outcome("ses-parent", "prev-reviewer", Some(&defect));
+    harness.registry.record_scope_write("ses-parent");
+
+    let rev_out = harness
+        .tool
+        .execute(
+            tool_ctx("ses-parent", Arc::clone(&harness.registry)),
+            json!({
+                "agent": "review",
+                "description": "re-review after fix",
+                "prompt": "verify fix",
+            }),
+        )
+        .await;
+    let rev_id = extract_child_id(&rev_out);
+    harness
+        .registry
+        .apply_review_outcome("ses-parent", &rev_id, Some(&approved));
+    assert_eq!(
+        harness.registry.scope_status_for("ses-parent"),
+        ScopeStatus::Blocked(WriteBlockReason::ReviewApproved),
+        "new review started after fix write must clear prior unresolved defect"
+    );
+
+    // Case 2: Steering an already-running review child refreshes its start generation.
+    harness.registry.reset_scope_gate("ses-parent");
+    let running_rev_out = harness
+        .tool
+        .execute(
+            tool_ctx("ses-parent", Arc::clone(&harness.registry)),
+            json!({
+                "agent": "rust-expert",
+                "description": "running reviewer",
+                "prompt": "initial review",
+            }),
+        )
+        .await;
+    let running_rev_id = extract_child_id(&running_rev_out);
+    harness
+        .registry
+        .apply_review_outcome("ses-parent", "sibling-reviewer", Some(&defect));
+    harness.registry.record_scope_write("ses-parent");
+
+    let steer_out = harness
+        .tool
+        .execute(
+            tool_ctx("ses-parent", Arc::clone(&harness.registry)),
+            json!({
+                "agent": "rust-expert",
+                "sessionID": running_rev_id,
+                "description": "re-check fix",
+                "prompt": "check updated diff",
+            }),
+        )
+        .await;
+    assert!(steer_out.error.is_none(), "{:?}", steer_out.error);
+    harness
+        .registry
+        .apply_review_outcome("ses-parent", &running_rev_id, Some(&approved));
+    assert_eq!(
+        harness.registry.scope_status_for("ses-parent"),
+        ScopeStatus::Blocked(WriteBlockReason::ReviewApproved),
+        "steered review after fix write must capture updated write generation"
+    );
+
+    harness.spawner.finish_child(&rev_id, Some("done")).await?;
+    harness
+        .spawner
+        .finish_child(&running_rev_id, Some("done"))
+        .await?;
+    harness.handle.join().await?;
+    harness.jobs.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deliver_live_notice_fails_closed_when_child_agent_query_errors() -> anyhow::Result<()> {
+    let harness = setup_harness(2).await?;
+    seed_root_session(&harness.bus, "ses-parent").await?;
+    harness
+        .bus
+        .publish(SessionEventData::SessionCreated {
+            session_id: "ses-bad-agent".to_owned(),
+            project_id: "proj-test".to_owned(),
+            location: LocationRef {
+                directory: "/tmp/ox-subagent-test".to_owned(),
+                workspace_id: None,
+            },
+            subpath: None,
+            parent_id: Some("ses-parent".to_owned()),
+            slug: "bad-agent".to_owned(),
+            title: Some("review".to_owned()),
+            agent: Some("review".to_owned()),
+            model: None,
+            metadata: None,
+            permissions: None,
+            version: "0.1.3".to_owned(),
+        })
+        .await?;
+
+    // Corrupt `agent` to a BLOB so `parent_exists` succeeds while `load_session_agent` errors.
+    let conn = harness.db.acquire().await?;
+    conn.execute(
+        "UPDATE session_v2 SET agent = X'DEADBEEF' WHERE id = ?1",
+        ("ses-bad-agent",),
+    )
+    .await?;
+    drop(conn);
+
+    let spawner = Arc::clone(&harness.spawner) as Arc<dyn SubagentSpawner>;
+    let result = deliver_live_notice(
+        &harness.handle,
+        &spawner,
+        &LiveNotice {
+            parent_id: "ses-parent",
+            child_id: "ses-bad-agent",
+            description: "review",
+            state: STATUS_COMPLETED,
+            text: "REVIEW_VERDICT: APPROVED",
+            registration: 1,
+            cancelled: false,
+        },
+    )
+    .await;
+    assert_eq!(result, Err("unable to load child agent"));
+    assert!(
+        inbox_rows(&harness.db, "ses-parent").await?.is_empty(),
+        "fail-closed agent lookup must not enqueue a stripped notice"
+    );
+
     harness.handle.join().await?;
     harness.jobs.shutdown().await?;
     Ok(())

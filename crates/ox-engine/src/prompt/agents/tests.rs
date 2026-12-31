@@ -143,17 +143,24 @@ fn implementation_treats_the_approved_design_as_a_closed_contract() {
     for id in ["apex", "general"] {
         let text = prompt::system_static(&[], agent::get(id).unwrap());
         for rule in [
-            "This is a closed-scope task",
-            "The approved design document and acceptance criteria",
+            "Under an approved design document, plan, or delegated task",
+            "approved design document and acceptance criteria are closed and supreme",
+            "For a direct user request without a design document, scope is strictly limited to the user's explicit request",
+            "The design document owns the specification; any design flaw or omission is its responsibility (`DESIGN_GAP`)",
+            "never something to improvise around during implementation or review",
             "Do not infer requirements from common practice",
-            "Before every edit, identify the exact clause or criterion",
+            "Before every edit, identify the exact authorizing requirement or criterion",
             "stop and report `DESIGN_GAP`",
-            "Do not resolve it by guessing",
-            "Report it as `OUT_OF_SCOPE` and do not implement it",
+            "do not resolve it by guessing",
+            "report `OUT_OF_SCOPE` and do not implement it",
             "report `APPROVED` and stop",
         ] {
             assert!(text.contains(rule), "{id} missing {rule}");
         }
+        assert!(
+            !text.contains("This is a closed-scope task."),
+            "{id} must not clash with direct L0 user requests"
+        );
     }
 }
 
@@ -173,18 +180,36 @@ fn reviewers_inspect_the_requested_revision_without_running_builds() {
             "do not classify missing input as an implementation defect",
             "read-only",
             "no writes, commits, worktrees, delegation, builds, tests or artifacts",
+            "registered read-only tools (`read`, `grep`, `glob`)",
             "commit or range",
-            "reviewed SHA(s) and current HEAD separately",
+            "with inspected file:line and evidence",
             "implementer's verification",
             "never claim",
-            "UNVERIFIED",
-            "Only an in-scope failure, approved-contract violation, or direct regression can block approval",
-            "An in-scope evidence gap is `UNVERIFIED` unless it prevents judging the criterion",
-            "an `OUT_OF_SCOPE` finding never blocks approval",
-            "Return `NEEDS_FIX` only for those blocking findings",
+            "`- IN_SCOPE_DEFECT:`",
+            "`- DESIGN_GAP:`",
+            "`- OUT_OF_SCOPE:`",
+            "`- UNVERIFIED:`",
+            "Non-`IN_SCOPE_DEFECT` findings never authorize code edits",
+            "return `REVIEW_VERDICT: APPROVED` when no `IN_SCOPE_DEFECT` and no `DESIGN_GAP` remain",
+            "Return `REVIEW_VERDICT: NEEDS_FIX` when a confirmed `IN_SCOPE_DEFECT` blocks approval",
+            "when a `DESIGN_GAP` blocks implementation pending a design or user decision (never a code-edit authorization for the implementer)",
+            "when an in-scope `UNVERIFIED` gap prevents judging a criterion",
+            "Return `REVIEW_VERDICT: BLOCKED: criteria unavailable` when the design document or criteria are missing or ambiguous",
         ] {
             assert!(text.contains(rule), "{id} missing {rule}");
         }
-        assert!(!text.contains("cargo test"), "{id} must not build");
+        for forbidden in [
+            "git rev-parse",
+            "--show-toplevel",
+            "git diff",
+            "git show",
+            "inspection command and result",
+            "cargo test",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{id} must not instruct shell/build command: {forbidden}"
+            );
+        }
     }
 }

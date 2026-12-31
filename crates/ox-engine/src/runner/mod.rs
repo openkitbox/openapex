@@ -435,10 +435,9 @@ impl Inner {
         historian_trigger::forget_checkpoint(&mut lock(&self.checkpoint_failures), session_id);
         crate::mctx::calibration::forget(&self.calibrations, session_id);
         self.cache_ledger.forget(session_id);
-        self.live
-            .current()
-            .acp
-            .release_all_session_processes(session_id);
+        let svc = self.live.current();
+        svc.tools.forget_scope_gate(session_id);
+        svc.acp.release_all_session_processes(session_id);
     }
 }
 

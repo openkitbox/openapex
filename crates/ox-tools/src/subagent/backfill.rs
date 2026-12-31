@@ -9,7 +9,7 @@ use ox_schema::message::Message;
 
 use crate::jobs::JobStatus;
 
-use super::input::parent_exists;
+use super::input::{load_session_agent, parent_exists};
 use super::output::{
     NoticeDelivery, NoticeSpec, STATUS_CANCELLED, STATUS_COMPLETED, STATUS_ERROR, completion_item,
     completion_state_text,
@@ -25,6 +25,7 @@ pub(super) struct PendingChild {
     pub(super) parent_id: String,
     pub(super) child_id: String,
     pub(super) description: Option<String>,
+    pub(super) agent: Option<String>,
     pub(super) settled: bool,
     pub(super) delivered: bool,
     pub(super) parent_exists: bool,
@@ -85,7 +86,7 @@ pub(super) fn backfill_plan(children: &[PendingChild]) -> BackfillPlan<'_> {
 /// the parent's transcript or inbox, or when the durable `job` row for this
 /// subagent recorded `metadata.quiet = true`.
 const PENDING_CHILDREN_SQL: &str = "\
-    SELECT c.id, c.parent_id, c.title, p.id IS NOT NULL, COALESCE(p.time_updated, 0), \
+    SELECT c.id, c.parent_id, c.title, c.agent, p.id IS NOT NULL, COALESCE(p.time_updated, 0), \
            COALESCE((SELECT MAX(a.time_created) FROM session_message a \
                       WHERE a.session_id = c.parent_id), 0) \
              < COALESCE((SELECT MAX(s.time_created) FROM session_message s \
@@ -138,11 +139,14 @@ pub(super) async fn pending_children(db: &Db) -> Result<Vec<PendingChild>, Strin
             description: row
                 .get::<Option<String>>(2)
                 .map_err(|error| error.to_string())?,
-            parent_exists: row.get::<i64>(3).map_err(|error| error.to_string())? != 0,
-            parent_activity: row.get::<i64>(4).map_err(|error| error.to_string())?,
-            parent_waiting: row.get::<i64>(5).map_err(|error| error.to_string())? != 0,
-            settled: row.get::<i64>(6).map_err(|error| error.to_string())? != 0,
-            delivered: row.get::<i64>(7).map_err(|error| error.to_string())? != 0,
+            agent: row
+                .get::<Option<String>>(3)
+                .map_err(|error| error.to_string())?,
+            parent_exists: row.get::<i64>(4).map_err(|error| error.to_string())? != 0,
+            parent_activity: row.get::<i64>(5).map_err(|error| error.to_string())?,
+            parent_waiting: row.get::<i64>(6).map_err(|error| error.to_string())? != 0,
+            settled: row.get::<i64>(7).map_err(|error| error.to_string())? != 0,
+            delivered: row.get::<i64>(8).map_err(|error| error.to_string())? != 0,
         });
     }
     let mut foreground = conn
@@ -198,13 +202,23 @@ pub(super) async fn deliver_live_notice(
             return Err("unable to check parent session");
         }
     }
+    let agent = match load_session_agent(&handle.db, notice.child_id).await {
+        Ok(agent) => agent,
+        Err(error) => {
+            tracing::warn!(parent = %notice.parent_id, child = %notice.child_id, error = %error, "unable to load child agent; dropping subagent completion");
+            return Err("unable to load child agent");
+        }
+    };
     let item = build_notice(
         handle,
         notice.parent_id,
-        notice.child_id,
-        notice.description,
-        notice.state,
-        notice.text,
+        NoticeBody {
+            child_id: notice.child_id,
+            agent: agent.as_deref(),
+            description: notice.description,
+            state: notice.state,
+            text: notice.text,
+        },
         NoticeDelivery::Live(notice.registration),
     );
     match enqueue_completion(handle, spawner, notice.parent_id, notice.child_id, item).await {
@@ -277,13 +291,18 @@ pub(super) async fn settle_live_notice(
     }
 }
 
-pub(super) fn build_notice(
+struct NoticeBody<'a> {
+    child_id: &'a str,
+    agent: Option<&'a str>,
+    description: &'a str,
+    state: &'a str,
+    text: &'a str,
+}
+
+fn build_notice(
     handle: &SubagentHandle,
     parent_id: &str,
-    child_id: &str,
-    description: &str,
-    state: &str,
-    text: &str,
+    body: NoticeBody<'_>,
     delivery: NoticeDelivery,
 ) -> Item {
     let exclude = match delivery {
@@ -291,10 +310,11 @@ pub(super) fn build_notice(
         NoticeDelivery::Backfilled => None,
     };
     completion_item(NoticeSpec {
-        child_id,
-        description,
-        state,
-        text,
+        child_id: body.child_id,
+        agent: body.agent,
+        description: body.description,
+        state: body.state,
+        text: body.text,
         outstanding: handle.in_flight.outstanding(parent_id, exclude),
         backfilled: delivery == NoticeDelivery::Backfilled,
     })
@@ -388,10 +408,13 @@ impl SubagentHandle {
             let item = build_notice(
                 self,
                 &child.parent_id,
-                &child.child_id,
-                &description,
-                state,
-                &text,
+                NoticeBody {
+                    child_id: &child.child_id,
+                    agent: child.agent.as_deref(),
+                    description: &description,
+                    state,
+                    text: &text,
+                },
                 NoticeDelivery::Backfilled,
             );
             match enqueue_completion(self, &spawner, &child.parent_id, &child.child_id, item).await

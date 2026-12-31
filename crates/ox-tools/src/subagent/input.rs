@@ -291,3 +291,22 @@ async fn load_session_parent(db: &Db, session_id: &str) -> Result<Option<Option<
         .map_err(|error| error.to_string())?;
     Ok(Some(parent_id))
 }
+
+pub(super) async fn load_session_agent(
+    db: &Db,
+    session_id: &str,
+) -> Result<Option<String>, String> {
+    let conn = db.acquire().await.map_err(|error| error.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT agent FROM session_v2 WHERE id = ?1")
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(row) = ox_db::optional(&mut stmt, (session_id,))
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    row.get::<Option<String>>(0)
+        .map_err(|error| error.to_string())
+}

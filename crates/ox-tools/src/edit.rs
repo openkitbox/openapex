@@ -65,15 +65,8 @@ impl Tool for EditTool {
                             "Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false.",
                         ),
                     ),
-                    (
-                        "criterion",
-                        param(
-                            "string",
-                            "The approved acceptance criterion authorizing this edit",
-                        ),
-                    ),
                 ],
-                &["path", "oldString", "newString", "criterion"],
+                &["path", "oldString", "newString"],
             ),
         )
     }
@@ -88,7 +81,7 @@ impl Tool for EditTool {
 }
 
 fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
-    if let Err(output) = super::authorize_scope(ctx, "edit", input) {
+    if let Err(output) = super::authorize_scope(ctx) {
         return output;
     }
     let path = match required_str("edit", input, "path") {
@@ -202,6 +195,7 @@ fn run(ctx: &ToolContext, input: &Value) -> ToolOutput {
         return fail(format!("Unable to edit {path}"));
     }
     ctx.registry.files.record(&ctx.session_id, &absolute);
+    ctx.registry.record_scope_write(&ctx.session_id);
     let resource = resource_of(&ctx.directory, &absolute);
     // The client renders this diff card; the model reads the text below.
     let diff = Diff::file_diff(&resource, &text, &output_text, DiffStatus::Modified);

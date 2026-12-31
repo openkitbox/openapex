@@ -1,140 +1,62 @@
-use std::collections::BTreeSet;
-use std::time::Duration;
+//! Synchronous runtime gate transitions driven by delivered inbox items.
+//!
+//! Single consumer of structured review metadata produced by `ox-tools`:
+//! review completions never block the drain loop or open modal forms, and
+//! never re-parse rendered text.
 
-use ox_schema::inbox::SyntheticPayload;
-use ox_tools::form::{self, Answer, Field, FormValue, Option_};
-use ox_tools::review::{ReviewClassification, ReviewReport, ReviewVerdict};
-use ox_tools::scope::ScopeStatus;
-use tokio_util::sync::CancellationToken;
+use serde_json::Value;
+
+use ox_schema::inbox::Item;
+use ox_tools::agent;
+use ox_tools::agent::Mode;
+use ox_tools::contract::ToolRegistry;
+use ox_tools::review::ReviewReport;
 
 use crate::runner::drain::DrainCtx;
 
-const WAIT: Duration = Duration::from_secs(300);
-const REJECT: &str = "Reject";
-const ENTER_CRITERION: &str = "Enter an explicit acceptance criterion";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReviewGateOutcome {
-    NotApplicable,
-    Approved,
-    Closed,
-    Interrupted,
+/// Apply synchronous [`ScopeGate`](ox_tools::scope::ScopeGate) transitions for
+/// one delivered non-control inbox item.
+pub(crate) fn observe(ctx: &DrainCtx, item: &Item) {
+    observe_with(&ctx.tools, &ctx.session_id, ctx.agent.mode, item);
 }
 
-pub(crate) async fn consume(
-    ctx: &DrainCtx,
-    payload: &SyntheticPayload,
-    token: &CancellationToken,
-) -> ReviewGateOutcome {
-    let Some(report) = ReviewReport::parse(&payload.text) else {
-        return ReviewGateOutcome::NotApplicable;
-    };
-    let gate = ctx.tools.scope_gate_for(&ctx.session_id);
-    if report.verdict == ReviewVerdict::Approved
-        || report.classifications.iter().any(|classification| {
-            matches!(
-                classification,
-                ReviewClassification::InScopeDefect
-                    | ReviewClassification::OutOfScope
-                    | ReviewClassification::Unverified
-            )
-        })
-    {
-        gate.set_status(ScopeStatus::Blocked);
-        return ReviewGateOutcome::Closed;
-    }
-    if !is_design_gap_confirmation(&report) {
-        return ReviewGateOutcome::NotApplicable;
-    }
-
-    gate.set_status(ScopeStatus::DesignGap);
-    let pending = form::shared().create(
-        &ctx.session_id,
-        &ctx.directory.to_string_lossy(),
-        "Review requires confirmation",
-        vec![Field::String {
-            key: "criterion".to_owned(),
-            title: Some("Acceptance criterion".to_owned()),
-            description: Some(
-                "Approve only by entering the exact acceptance criterion. Any other answer closes this task."
-                    .to_owned(),
-            ),
-            required: Some(true),
-            options: Some(vec![
-                Option_ {
-                    value: REJECT.to_owned(),
-                    label: REJECT.to_owned(),
-                    description: Some("Close the current task without implementation.".to_owned()),
-                },
-                Option_ {
-                    value: ENTER_CRITERION.to_owned(),
-                    label: ENTER_CRITERION.to_owned(),
-                    description: Some("Use the custom answer field to enter the criterion.".to_owned()),
-                },
-            ]),
-            custom: Some(true),
-        }],
-    );
-    let form_id = pending.info().id.clone();
-    let outcome = tokio::select! {
-        outcome = pending.wait(WAIT) => outcome,
-        () = token.cancelled() => {
-            let _ = form::shared().cancel(
-                &ctx.session_id,
-                &form_id,
-                Some("interrupted".to_owned()),
-            );
-            gate.set_status(ScopeStatus::Blocked);
-            return ReviewGateOutcome::Interrupted;
+fn observe_with(tools: &ToolRegistry, session_id: &str, mode: Mode, item: &Item) {
+    match item {
+        Item::User { .. } => {
+            if mode == Mode::Primary {
+                tools.reset_scope_gate(session_id);
+            }
         }
-    };
-
-    let Some(outcome) = outcome else {
-        let _ = form::shared().cancel(
-            &ctx.session_id,
-            &form_id,
-            Some("confirmation timed out".to_owned()),
-        );
-        gate.set_status(ScopeStatus::Blocked);
-        return ReviewGateOutcome::Closed;
-    };
-    let form::Outcome::Answered(answer) = outcome else {
-        gate.set_status(ScopeStatus::Blocked);
-        return ReviewGateOutcome::Closed;
-    };
-    let Some(criterion) = approved_criterion(&answer) else {
-        gate.set_status(ScopeStatus::Blocked);
-        return ReviewGateOutcome::Closed;
-    };
-
-    gate.set_status(ScopeStatus::Approved {
-        criteria: BTreeSet::from([criterion]),
-    });
-    ReviewGateOutcome::Approved
-}
-
-fn approved_criterion(answer: &Answer) -> Option<String> {
-    let criterion = answer.get("criterion").map(FormValue::display)?;
-    let criterion = criterion.trim();
-    if criterion.is_empty() || criterion == REJECT || criterion == ENTER_CRITERION {
-        return None;
+        Item::Synthetic { payload, .. } => {
+            let Some(metadata) = payload.metadata.as_ref() else {
+                return;
+            };
+            if metadata.get("source").and_then(Value::as_str) != Some("subagent") {
+                return;
+            }
+            if metadata.get("state").and_then(Value::as_str) != Some("completed") {
+                return;
+            }
+            if !metadata
+                .get("agent")
+                .and_then(Value::as_str)
+                .is_some_and(agent::is_review_agent)
+            {
+                return;
+            }
+            let Some(child_id) = metadata
+                .get("childID")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            else {
+                return;
+            };
+            let report = ReviewReport::from_metadata(metadata);
+            tools.apply_review_outcome(session_id, child_id, report.as_ref());
+        }
+        Item::Compaction { .. } | Item::Move { .. } => {}
     }
-    Some(criterion.to_owned())
 }
 
-fn is_design_gap_confirmation(report: &ReviewReport) -> bool {
-    matches!(
-        report.verdict,
-        ReviewVerdict::NeedsFix | ReviewVerdict::Blocked
-    ) && report
-        .classifications
-        .contains(&ReviewClassification::DesignGap)
-        && !report.classifications.iter().any(|classification| {
-            matches!(
-                classification,
-                ReviewClassification::OutOfScope
-                    | ReviewClassification::Unverified
-                    | ReviewClassification::InScopeDefect
-            )
-        })
-}
+#[cfg(test)]
+mod tests;

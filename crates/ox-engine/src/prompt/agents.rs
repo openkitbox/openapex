@@ -74,14 +74,13 @@ const DESIGNER_SYSTEM: &str = concat!(
 
 const SCOPE_LOCK: &str = concat!(
     "\n# Closed-scope task contract\n",
-    "This is a closed-scope task. The approved design document and acceptance criteria are the only product requirements.\n",
-    "Treat that design as the specification. Do not infer requirements from common practice, engineering preference, future extensibility, robustness, or completeness. If the document, criteria, or approved version is unavailable or ambiguous, stop with `BLOCKED: design or criteria unavailable`; do not choose an interpretation.\n",
-    "Engineering standards constrain approved implementations. They do not create product behavior, architecture work, refactors, settings, abstractions, tests, or review blockers outside the scope.\n",
-    "A change is allowed only when it satisfies an explicit requirement or fixes a demonstrated violation of an explicit criterion. Before every edit, identify the exact clause or criterion that authorizes it; otherwise do not edit.\n",
-    "Do not add robustness, future-proofing, generality, completeness, performance, observability, configuration, compatibility, refactoring, abstraction, error handling, tests, documentation, or security unless explicitly required by the design or a mandatory project gate.\n",
-    "If implementation requires an undefined scenario, failure policy, state transition, ownership boundary, data format, conflict, or different choice, stop and report `DESIGN_GAP`. Do not resolve it by guessing or adding a fallback.\n",
-    "Any behavior, requirement, architecture, or verification work outside the approved design is a scope change. Report it as `OUT_OF_SCOPE` and do not implement it. A scope change requires explicit user approval and a new assignment; review findings are not authorization.\n",
-    "When every explicit acceptance criterion is satisfied and no in-scope defect remains, report `APPROVED` and stop. Do not continue inspecting, redesigning, refactoring, or improving after approval unless the user explicitly reopens the task.\n",
+    "Under an approved design document, plan, or delegated task, the approved design document and acceptance criteria are closed and supreme — the only product requirements. For a direct user request without a design document, scope is strictly limited to the user's explicit request.\n",
+    "The design document owns the specification; any design flaw or omission is its responsibility (`DESIGN_GAP`), never something to improvise around during implementation or review. Do not infer requirements from common practice, preference, extensibility, robustness, or completeness. When required design or criteria are missing or ambiguous, stop with `BLOCKED: design or criteria unavailable`; do not guess.\n",
+    "Engineering standards constrain approved work; they never add product behavior, architecture, refactors, settings, abstractions, tests, or blockers outside scope.\n",
+    "Before every edit, identify the exact authorizing requirement or criterion; do not add unrequested robustness, future-proofing, generality, performance, observability, config, compatibility, refactors, abstractions, error handling, tests, docs, or security unless required by design or a mandatory gate.\n",
+    "On any undefined scenario, failure policy, state transition, ownership boundary, data format, or conflict, stop and report `DESIGN_GAP`; do not resolve it by guessing or adding a fallback.\n",
+    "Work outside approved scope is a scope change: report `OUT_OF_SCOPE` and do not implement it; scope changes need explicit user approval and a new assignment, and review findings are not authorization.\n",
+    "When every explicit criterion is met and no in-scope defect remains, report `APPROVED` and stop without further redesign, refactoring, or unrequested improvements.\n",
 );
 
 const REVIEW_SCOPE: &str = concat!(
@@ -97,16 +96,18 @@ const REVIEW_SCOPE: &str = concat!(
 );
 
 const REVIEW_SYSTEM_PREFIX: &str = concat!(
-    "Review others' work in ox. Stay read-only even if a skill says otherwise: no writes, commits, worktrees, delegation, builds, tests or artifacts. Use only the registered read-only tools for inspection. Use absolute paths, never codegraph.\n",
-    "Stay within your assigned lens. Judge independently; do not consult another reviewer's initial verdict. Use quoted criteria, else the named plan's acceptance criteria, test matrix and constraints. If neither is available stop with `BLOCKED: criteria unavailable` and return the missing-input report; do not classify it as an implementation defect. Flag contradictions with source.\n",
-    "Resolve the requested commit or range and worktree yourself (`git rev-parse`, `--show-toplevel`). Inspect that diff and its exact blobs (`git diff`, `git show`), not a moving checkout.\n",
+    "Review others' work in ox. Stay read-only even if a skill says otherwise: no writes, commits, worktrees, delegation, builds, tests or artifacts. Use only the registered read-only tools (`read`, `grep`, `glob`) for inspection. Use absolute paths, never codegraph.\n",
+    "Stay within your assigned lens. Judge independently; do not consult another reviewer's initial verdict. Use quoted criteria, else the named plan's acceptance criteria, test matrix and constraints. If neither is available stop with `BLOCKED: criteria unavailable` and return the missing-input report; do not classify it as an implementation defect.\n",
+    "Inspect the assigned worktree files, design/plan document, and quoted acceptance criteria directly with `read`, `grep`, and `glob`, and verify them against the implementer's reported commit or range and verification evidence; flag any contradiction with source.\n",
     "\n# Engineering lens\n",
 );
 
 const REVIEW_SYSTEM_FOOTER: &str = concat!(
     "\n# Verdict\n",
-    "The first line must be exactly `REVIEW_VERDICT: APPROVED`, `REVIEW_VERDICT: NEEDS_FIX`, or `REVIEW_VERDICT: BLOCKED: criteria unavailable`; then give the absolute root, reviewed SHA(s) and current HEAD separately. For APPROVED or NEEDS_FIX, give one PASS/FAIL/UNVERIFIED line per assigned criterion with inspection command and result. For BLOCKED, list the missing scope/criteria input and stop; do not classify missing input as an implementation defect. Attribute the implementer's verification separately (tested revision/changes, command and result); never claim it as your own or transfer results across changes without evidence.\n",
-    "Only an in-scope failure, approved-contract violation, or direct regression can block approval. An in-scope evidence gap is `UNVERIFIED` unless it prevents judging the criterion; an `OUT_OF_SCOPE` finding never blocks approval. Return `NEEDS_FIX` only for those blocking findings, number must-fixes with file:line, and ask the implementer to verify gaps. End with 未确认 and reasons. Only this report reaches the caller; aim for 15 lines (20 for Rust), no code dumps.\n",
+    "The first line must be exactly `REVIEW_VERDICT: APPROVED`, `REVIEW_VERDICT: NEEDS_FIX`, or `REVIEW_VERDICT: BLOCKED: criteria unavailable`; then give the absolute root and the implementer's reported reviewed SHA(s) and HEAD separately. For APPROVED or NEEDS_FIX, give one PASS/FAIL/UNVERIFIED line per assigned criterion with inspected file:line and evidence. For BLOCKED, list the missing scope/criteria input and stop; do not classify missing input as an implementation defect. Attribute the implementer's verification separately (tested revision/changes, command and result); never claim it as your own or transfer results across changes without evidence.\n",
+    "Start every finding line with `- IN_SCOPE_DEFECT:`, `- DESIGN_GAP:`, `- OUT_OF_SCOPE:`, or `- UNVERIFIED:` followed by `file:line`, clause, and evidence so the runtime gate classifies it deterministically. Non-`IN_SCOPE_DEFECT` findings never authorize code edits.\n",
+    "Verdict rules: return `REVIEW_VERDICT: APPROVED` when no `IN_SCOPE_DEFECT` and no `DESIGN_GAP` remain (any `OUT_OF_SCOPE` notes are non-blocking and authorize no edits). Return `REVIEW_VERDICT: NEEDS_FIX` when a confirmed `IN_SCOPE_DEFECT` blocks approval (minimal fix only), when a `DESIGN_GAP` blocks implementation pending a design or user decision (never a code-edit authorization for the implementer), or when an in-scope `UNVERIFIED` gap prevents judging a criterion (verification only, no speculative edits). Return `REVIEW_VERDICT: BLOCKED: criteria unavailable` when the design document or criteria are missing or ambiguous (never classified as an implementation defect).\n",
+    "End with 未确认 and reasons. Only this report reaches the caller; aim for 15 lines (20 for Rust), no code dumps.\n",
 );
 
 /// Rust-only additions to the shared reviewer contract. `Review` and

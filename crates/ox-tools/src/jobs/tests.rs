@@ -167,3 +167,47 @@ fn cyclic_session_parents_terminate_without_self_descendant() {
     ids.sort();
     assert_eq!(ids, vec!["job-b".to_owned(), "job-c".to_owned()]);
 }
+
+#[test]
+fn ancestors_returns_empty_for_root_and_ordered_chain_for_descendants() {
+    let jobs = Jobs::default();
+    jobs.record_session_parent("ses-b", Some("ses-a"));
+    jobs.record_session_parent("ses-c", Some("ses-b"));
+
+    assert!(
+        jobs.ancestors("ses-a").is_empty(),
+        "root session must have no ancestors"
+    );
+    assert!(
+        jobs.ancestors("unknown").is_empty(),
+        "unknown session must have no ancestors"
+    );
+    assert_eq!(jobs.ancestors("ses-b"), vec!["ses-a".to_owned()]);
+    assert_eq!(
+        jobs.ancestors("ses-c"),
+        vec!["ses-b".to_owned(), "ses-a".to_owned()]
+    );
+}
+
+#[test]
+fn ancestors_terminates_cleanly_on_cyclic_parent_maps() {
+    let jobs = Jobs::default();
+    // Direct self-cycle.
+    jobs.record_session_parent("ses-self", Some("ses-self"));
+    assert!(
+        jobs.ancestors("ses-self").is_empty(),
+        "self-cycle must not include the session itself"
+    );
+
+    // Two-node cycle plus a child attached to it: `ses-c -> ses-b -> ses-a -> ses-b`.
+    jobs.record_session_parent("ses-b", Some("ses-a"));
+    jobs.record_session_parent("ses-a", Some("ses-b"));
+    jobs.record_session_parent("ses-c", Some("ses-b"));
+
+    assert_eq!(jobs.ancestors("ses-a"), vec!["ses-b".to_owned()]);
+    assert_eq!(jobs.ancestors("ses-b"), vec!["ses-a".to_owned()]);
+    assert_eq!(
+        jobs.ancestors("ses-c"),
+        vec!["ses-b".to_owned(), "ses-a".to_owned()]
+    );
+}

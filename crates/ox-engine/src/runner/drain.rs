@@ -55,7 +55,7 @@ use super::empty_input::{EmptyInputGuard, EmptyInputVerdict};
 use super::loop_guard::{LoopGuard, Verdict};
 use super::output_budget::ReliefActive;
 use super::resolve_selection;
-use super::review_gate::{self, ReviewGateOutcome};
+use super::review_gate;
 use super::step::usage::CacheLedger;
 use super::unknown_error;
 
@@ -383,19 +383,6 @@ pub(crate) async fn drain(
                 });
             }
             Item::User { .. } | Item::Synthetic { .. } => {
-                if let Item::Synthetic { payload, .. } = &next.item {
-                    let gate_outcome = review_gate::consume(ctx, payload, token).await;
-                    match gate_outcome {
-                        ReviewGateOutcome::Closed => {
-                            if let Err(error) = deliver(ctx, &next.id).await {
-                                return DrainOutcome::Failed(unknown_error(error.to_string()));
-                            }
-                            return DrainOutcome::Complete;
-                        }
-                        ReviewGateOutcome::Interrupted => return DrainOutcome::Interrupted,
-                        ReviewGateOutcome::Approved | ReviewGateOutcome::NotApplicable => {}
-                    }
-                }
                 let promotable = if entering && !continuing {
                     scope
                 } else {
@@ -1012,7 +999,7 @@ async fn promote(ctx: &DrainCtx, scope: Promotable) -> Result<usize> {
     let mut count = deliver_up_to_control(ctx, steers).await?;
     let queued = queue_head(&ctx.db, &ctx.session_id).await?;
     if let Some(queued) = queued.filter(|row| !row.is_control()) {
-        deliver(ctx, &queued.id).await?;
+        deliver_item(ctx, &queued).await?;
         count += 1;
         let arrived = pending_steers(&ctx.db, &ctx.session_id).await?;
         count += deliver_up_to_control(ctx, arrived).await?;
@@ -1027,10 +1014,18 @@ async fn deliver_up_to_control(ctx: &DrainCtx, rows: Vec<InboxRow>) -> Result<us
         if row.is_control() {
             break;
         }
-        deliver(ctx, &row.id).await?;
+        deliver_item(ctx, &row).await?;
         count += 1;
     }
     Ok(count)
+}
+
+/// Deliver one non-control inbox item and apply any synchronous runtime
+/// gate transitions once the durable delivery event has succeeded.
+async fn deliver_item(ctx: &DrainCtx, row: &InboxRow) -> Result<()> {
+    deliver(ctx, &row.id).await?;
+    review_gate::observe(ctx, &row.item);
+    Ok(())
 }
 
 /// Deliver one item: `session.inbox.delivered`; the projector deletes the
