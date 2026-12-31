@@ -52,6 +52,12 @@ pub(super) async fn run(inner: &Inner, session_id: &str, prompt: &str) -> Result
     let svc = inner.live.current();
     let (agent, model) =
         super::resolve_selection(&inner.db, session_id, &svc.config, &svc.model_catalog).await?;
+    if let Some((provider, _)) = super::acp::resolve_acp_target_for_config(&svc.config.llm, &model)
+    {
+        anyhow::bail!(
+            "session.generate (/btw) is not supported for external ACP provider `{provider}`"
+        );
+    }
     let ctx = DrainCtx {
         tasks: inner.tasks.clone(),
         session_id: session_id.to_owned(),

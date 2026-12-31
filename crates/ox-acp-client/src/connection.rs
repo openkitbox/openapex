@@ -6,25 +6,27 @@
 //! child-process pipes while unit tests drive the exact same code over
 //! `tokio::io::duplex`.
 
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use agent_client_protocol as acp;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock,
-    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    NewSessionRequest, NewSessionResponse, PermissionOptionKind, PromptRequest, PromptResponse,
+    ForkSessionRequest, ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
+    LoadSessionRequest, LoadSessionResponse, McpServer, Meta, NewSessionRequest,
+    NewSessionResponse, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     ResumeSessionRequest, ResumeSessionResponse, SelectedPermissionOutcome, SessionConfigKind,
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionId,
-    SessionModeId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, SystemPrompt,
-    SystemPromptMode, TextContent,
+    SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse, SystemPrompt, SystemPromptMode, TextContent,
 };
 use dashmap::DashMap;
 use ox_llm::config::AcpPermissionMode;
@@ -111,9 +113,139 @@ pub struct PromptTurnResponse {
     pub raw_usage: Option<serde_json::Value>,
 }
 
+/// Unified result of a session setup RPC (`session/new`, `session/resume`,
+/// `session/load`, or `session/fork`), preserving top-level
+/// `models.availableModels` entries omitted by the typed schema structs.
+#[derive(Debug, Clone)]
+pub struct SessionSetupResponse {
+    /// Remote session identifier (`new`/`fork` return the newly created ID;
+    /// `resume`/`load` echo the requested ID).
+    pub session_id: SessionId,
+    /// Initial mode state if advertised by the peer.
+    pub modes: Option<SessionModeState>,
+    /// Initial session configuration options if advertised by the peer.
+    pub config_options: Option<Vec<SessionConfigOption>>,
+    /// Model IDs extracted from top-level `models.availableModels[*].modelId`.
+    pub available_models: Vec<String>,
+    /// Optional ACP `_meta` map returned by the peer.
+    pub meta: Option<Meta>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AttachedSessionState {
+    config: Option<DiscoveredConfig>,
+    current_mode: Option<String>,
+    available_commands: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct EarlySessionUpdate {
+    current_mode: Option<String>,
+    available_commands: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default)]
+struct SessionState {
+    attached: HashMap<String, AttachedSessionState>,
+    pending_setups: usize,
+    early_updates: HashMap<String, EarlySessionUpdate>,
+}
+
 type SubscriberEntry = (u64, mpsc::UnboundedSender<SessionUpdate>);
 type SubscriberMap = DashMap<String, SubscriberEntry>;
-type AttachedSessionMap = DashMap<String, Option<DiscoveredConfig>>;
+
+fn lock_session_state(state: &StdMutex<SessionState>) -> MutexGuard<'_, SessionState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct PendingSetupGuard<'a> {
+    session_state: &'a StdMutex<SessionState>,
+}
+
+impl<'a> PendingSetupGuard<'a> {
+    fn enter(inner: &'a ConnectionInner) -> Self {
+        let mut state = lock_session_state(&inner.session_state);
+        state.pending_setups = state.pending_setups.saturating_add(1);
+        drop(state);
+        Self {
+            session_state: &inner.session_state,
+        }
+    }
+}
+
+impl Drop for PendingSetupGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = lock_session_state(self.session_state);
+        state.pending_setups = state.pending_setups.saturating_sub(1);
+        if state.pending_setups == 0 {
+            state.early_updates.clear();
+        }
+    }
+}
+
+enum ObservedSessionUpdate {
+    Commands(Vec<String>),
+    Mode(String),
+}
+
+fn observe_session_update(update: &SessionUpdate) -> Option<ObservedSessionUpdate> {
+    match update {
+        SessionUpdate::AvailableCommandsUpdate(avail) => {
+            let commands: Vec<String> = avail
+                .available_commands
+                .iter()
+                .map(|cmd| cmd.name.trim())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect();
+            Some(ObservedSessionUpdate::Commands(commands))
+        }
+        SessionUpdate::CurrentModeUpdate(mode) => {
+            let mode_id = mode.current_mode_id.0.trim();
+            (!mode_id.is_empty()).then(|| ObservedSessionUpdate::Mode(mode_id.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn apply_observed_to_attached(state: &mut AttachedSessionState, observed: ObservedSessionUpdate) {
+    match observed {
+        ObservedSessionUpdate::Commands(commands) => {
+            state.available_commands = commands;
+        }
+        ObservedSessionUpdate::Mode(mode) => {
+            if let Some(config) = state.config.as_mut() {
+                config.current_mode = Some(mode.clone());
+            }
+            state.current_mode = Some(mode);
+        }
+    }
+}
+
+fn stash_observed(early: &mut EarlySessionUpdate, observed: ObservedSessionUpdate) {
+    match observed {
+        ObservedSessionUpdate::Commands(commands) => {
+            early.available_commands = Some(commands);
+        }
+        ObservedSessionUpdate::Mode(mode) => {
+            early.current_mode = Some(mode);
+        }
+    }
+}
+
+fn apply_early_update(state: &mut AttachedSessionState, early: EarlySessionUpdate) {
+    if let Some(mode) = early.current_mode {
+        if let Some(config) = state.config.as_mut() {
+            config.current_mode = Some(mode.clone());
+        }
+        state.current_mode = Some(mode);
+    }
+    if let Some(commands) = early.available_commands {
+        state.available_commands = commands;
+    }
+}
 
 /// Per-session notification subscription. Dropping it unregisters the channel
 /// only if it is still the active subscription for that session.
@@ -156,7 +288,7 @@ struct ConnectionInner {
     init: InitializeResponse,
     subscribers: Arc<SubscriberMap>,
     next_sub_id: AtomicU64,
-    attached_sessions: Arc<AttachedSessionMap>,
+    session_state: Arc<StdMutex<SessionState>>,
     alive: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     shutdown: Arc<tokio::sync::Notify>,
@@ -187,7 +319,7 @@ impl AcpConnection {
         R: AsyncRead + Unpin + Send + 'static,
     {
         let subscribers: Arc<SubscriberMap> = Arc::new(DashMap::new());
-        let attached_sessions: Arc<AttachedSessionMap> = Arc::new(DashMap::new());
+        let session_state = Arc::new(StdMutex::new(SessionState::default()));
         let alive = Arc::new(AtomicBool::new(true));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(tokio::sync::Notify::new());
@@ -196,13 +328,15 @@ impl AcpConnection {
         let transport = acp::ByteStreams::new(writer.compat_write(), reader.compat());
         let driver_provider = provider.clone();
         let driver_subscribers = Arc::clone(&subscribers);
-        let driver_attached = Arc::clone(&attached_sessions);
+        let driver_session_state = Arc::clone(&session_state);
         let driver_alive = Arc::clone(&alive);
         let driver_shutting_down = Arc::clone(&shutting_down);
         let driver_shutdown = Arc::clone(&shutdown);
 
         let driver = tokio::spawn(async move {
             let notif_subscribers = Arc::clone(&driver_subscribers);
+            let notif_session_state = Arc::clone(&driver_session_state);
+            let notif_alive = Arc::clone(&driver_alive);
             let perm_provider = driver_provider.clone();
             let perm_handler = permission_handler.clone();
 
@@ -213,8 +347,26 @@ impl AcpConnection {
                     move |notification: SessionNotification,
                           _cx: acp::v1::ConnectionTo<acp::Agent>| {
                         let subscribers = Arc::clone(&notif_subscribers);
+                        let session_state = Arc::clone(&notif_session_state);
+                        let alive = Arc::clone(&notif_alive);
                         async move {
                             let session_key = notification.session_id.0.as_ref();
+                            if let Some(observed) = observe_session_update(&notification.update)
+                                && alive.load(Ordering::SeqCst)
+                            {
+                                let mut state = lock_session_state(&session_state);
+                                if alive.load(Ordering::SeqCst) {
+                                    if let Some(entry) = state.attached.get_mut(session_key) {
+                                        apply_observed_to_attached(entry, observed);
+                                    } else if state.pending_setups > 0 {
+                                        let early = state
+                                            .early_updates
+                                            .entry(session_key.to_owned())
+                                            .or_default();
+                                        stash_observed(early, observed);
+                                    }
+                                }
+                            }
                             let stale_sub_id = subscribers.get(session_key).and_then(|entry| {
                                 let (sub_id, tx) = entry.value();
                                 tx.send(notification.update).is_err().then_some(*sub_id)
@@ -273,7 +425,11 @@ impl AcpConnection {
 
             driver_alive.store(false, Ordering::SeqCst);
             driver_subscribers.clear();
-            driver_attached.clear();
+            {
+                let mut state = lock_session_state(&driver_session_state);
+                state.attached.clear();
+                state.early_updates.clear();
+            }
             let expected_shutdown = driver_shutting_down.load(Ordering::Acquire);
             match result {
                 Err(error) => {
@@ -354,7 +510,7 @@ impl AcpConnection {
                 init,
                 subscribers,
                 next_sub_id: AtomicU64::new(1),
-                attached_sessions,
+                session_state,
                 alive,
                 shutting_down,
                 shutdown,
@@ -373,7 +529,10 @@ impl AcpConnection {
     /// Whether `session_id` is currently attached on this live connection.
     #[must_use]
     pub fn is_session_attached(&self, session_id: &str) -> bool {
-        self.is_alive() && self.inner.attached_sessions.contains_key(session_id)
+        self.is_alive()
+            && lock_session_state(&self.inner.session_state)
+                .attached
+                .contains_key(session_id)
     }
 
     /// Return the connection-local [`DiscoveredConfig`] recorded for an
@@ -383,10 +542,10 @@ impl AcpConnection {
         if !self.is_alive() {
             return None;
         }
-        self.inner
-            .attached_sessions
+        lock_session_state(&self.inner.session_state)
+            .attached
             .get(session_id)
-            .and_then(|entry| entry.value().clone())
+            .and_then(|entry| entry.config.clone())
     }
 
     /// Update the connection-local [`DiscoveredConfig`] for an already-attached
@@ -395,33 +554,128 @@ impl AcpConnection {
         if !self.is_alive() {
             return;
         }
-        if let Some(mut entry) = self.inner.attached_sessions.get_mut(session_id) {
-            *entry = Some(config);
-        }
+        let mut state = lock_session_state(&self.inner.session_state);
         if !self.is_alive() {
-            self.inner.attached_sessions.remove(session_id);
+            state.attached.remove(session_id);
+            return;
+        }
+        if let Some(entry) = state.attached.get_mut(session_id) {
+            if let Some(mode) = config.current_mode.clone() {
+                entry.current_mode = Some(mode);
+            }
+            entry.config = Some(config);
+        }
+    }
+
+    /// Return the connection-local current mode recorded for an attached
+    /// `session_id`, if any.
+    #[must_use]
+    pub fn attached_session_mode(&self, session_id: &str) -> Option<String> {
+        if !self.is_alive() {
+            return None;
+        }
+        lock_session_state(&self.inner.session_state)
+            .attached
+            .get(session_id)
+            .and_then(|entry| entry.current_mode.clone())
+    }
+
+    /// Update the connection-local current mode for an already-attached
+    /// `session_id`. Detached sessions are not implicitly attached.
+    pub fn update_session_mode(&self, session_id: &str, mode: String) {
+        if !self.is_alive() {
+            return;
+        }
+        let mut state = lock_session_state(&self.inner.session_state);
+        if !self.is_alive() {
+            state.attached.remove(session_id);
+            return;
+        }
+        if let Some(entry) = state.attached.get_mut(session_id) {
+            if let Some(config) = entry.config.as_mut() {
+                config.current_mode = Some(mode.clone());
+            }
+            entry.current_mode = Some(mode);
+        }
+    }
+
+    /// Return the connection-local slash commands advertised for an attached
+    /// `session_id`.
+    #[must_use]
+    pub fn attached_session_commands(&self, session_id: &str) -> Vec<String> {
+        if !self.is_alive() {
+            return Vec::new();
+        }
+        lock_session_state(&self.inner.session_state)
+            .attached
+            .get(session_id)
+            .map(|entry| entry.available_commands.clone())
+            .unwrap_or_default()
+    }
+
+    /// Update the connection-local advertised slash commands for an
+    /// already-attached `session_id`. Detached sessions are not implicitly
+    /// attached.
+    pub fn update_session_commands(&self, session_id: &str, commands: Vec<String>) {
+        if !self.is_alive() {
+            return;
+        }
+        let mut state = lock_session_state(&self.inner.session_state);
+        if !self.is_alive() {
+            state.attached.remove(session_id);
+            return;
+        }
+        if let Some(entry) = state.attached.get_mut(session_id) {
+            entry.available_commands = commands;
         }
     }
 
     /// Mark `session_id` as no longer attached on this connection so the next
     /// turn explicitly re-attaches via `session/resume` or `session/load`.
     pub fn mark_session_detached(&self, session_id: &str) {
-        self.inner.attached_sessions.remove(session_id);
+        let mut state = lock_session_state(&self.inner.session_state);
+        state.attached.remove(session_id);
+        state.early_updates.remove(session_id);
     }
 
-    fn record_attached_session(&self, session_id: &str, options: Option<&[SessionConfigOption]>) {
+    fn record_attached_session(&self, setup: &SessionSetupResponse) {
         if !self.is_alive() {
             return;
         }
-        let discovered = options
+        let discovered = setup
+            .config_options
+            .as_deref()
             .filter(|opts| !opts.is_empty())
-            .map(|opts| discover_from_config_options(&self.inner.provider, opts));
-        self.inner
-            .attached_sessions
-            .insert(session_id.to_owned(), discovered);
+            .map(|opts| {
+                discover_from_session_options(
+                    &self.inner.provider,
+                    opts,
+                    &setup.available_models,
+                    Some(&self.inner.init.agent_capabilities.prompt_capabilities),
+                )
+            });
+        let current_mode = setup
+            .modes
+            .as_ref()
+            .map(|modes| modes.current_mode_id.0.trim().to_owned())
+            .filter(|mode| !mode.is_empty())
+            .or_else(|| discovered.as_ref().and_then(|cfg| cfg.current_mode.clone()));
+        let session_id = setup.session_id.0.as_ref();
+        let mut attached = AttachedSessionState {
+            config: discovered,
+            current_mode,
+            available_commands: Vec::new(),
+        };
+        let mut state = lock_session_state(&self.inner.session_state);
         if !self.is_alive() {
-            self.inner.attached_sessions.remove(session_id);
+            state.attached.remove(session_id);
+            state.early_updates.remove(session_id);
+            return;
         }
+        if let Some(early) = state.early_updates.remove(session_id) {
+            apply_early_update(&mut attached, early);
+        }
+        state.attached.insert(session_id.to_owned(), attached);
     }
 
     /// Negotiated agent capabilities from `initialize`.
@@ -479,14 +733,16 @@ impl AcpConnection {
     }
 
     /// Create a new remote ACP session rooted at `cwd`, optionally appending
-    /// system-level instructions when supported by the peer.
+    /// system-level instructions when supported by the peer and forwarding
+    /// `mcp_servers`.
     pub async fn new_session(
         &self,
         cwd: PathBuf,
         system_prompt: Option<String>,
+        mcp_servers: Vec<McpServer>,
         timeout: Duration,
-    ) -> Result<NewSessionResponse, AcpError> {
-        let mut req = NewSessionRequest::new(cwd);
+    ) -> Result<SessionSetupResponse, AcpError> {
+        let mut req = NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
         if let Some(prompt) = system_prompt.filter(|text| !text.trim().is_empty()) {
             let caps = &self.inner.init.agent_capabilities;
             if caps.session_capabilities.system_prompt.is_some() {
@@ -505,9 +761,18 @@ impl AcpConnection {
                 req = req.meta(meta);
             }
         }
-        let resp: NewSessionResponse = self.send_timed("session/new", req, timeout).await?;
-        self.record_attached_session(resp.session_id.0.as_ref(), resp.config_options.as_deref());
-        Ok(resp)
+        let _setup_guard = PendingSetupGuard::enter(&self.inner);
+        let (resp, available_models): (NewSessionResponse, Vec<String>) =
+            self.send_session_rpc("session/new", &req, timeout).await?;
+        let setup = SessionSetupResponse {
+            session_id: resp.session_id,
+            modes: resp.modes,
+            config_options: resp.config_options,
+            available_models,
+            meta: resp.meta,
+        };
+        self.record_attached_session(&setup);
+        Ok(setup)
     }
 
     /// Resume an existing remote ACP session without replaying history.
@@ -515,12 +780,24 @@ impl AcpConnection {
         &self,
         session_id: String,
         cwd: PathBuf,
+        mcp_servers: Vec<McpServer>,
         timeout: Duration,
-    ) -> Result<ResumeSessionResponse, AcpError> {
-        let req = ResumeSessionRequest::new(SessionId::new(session_id.as_str()), cwd);
-        let resp: ResumeSessionResponse = self.send_timed("session/resume", req, timeout).await?;
-        self.record_attached_session(&session_id, resp.config_options.as_deref());
-        Ok(resp)
+    ) -> Result<SessionSetupResponse, AcpError> {
+        let sid = SessionId::new(session_id.as_str());
+        let req = ResumeSessionRequest::new(sid.clone(), cwd).mcp_servers(mcp_servers);
+        let _setup_guard = PendingSetupGuard::enter(&self.inner);
+        let (resp, available_models): (ResumeSessionResponse, Vec<String>) = self
+            .send_session_rpc("session/resume", &req, timeout)
+            .await?;
+        let setup = SessionSetupResponse {
+            session_id: sid,
+            modes: resp.modes,
+            config_options: resp.config_options,
+            available_models,
+            meta: resp.meta,
+        };
+        self.record_attached_session(&setup);
+        Ok(setup)
     }
 
     /// Load an existing remote ACP session (history replay notifications are
@@ -529,12 +806,47 @@ impl AcpConnection {
         &self,
         session_id: String,
         cwd: PathBuf,
+        mcp_servers: Vec<McpServer>,
         timeout: Duration,
-    ) -> Result<LoadSessionResponse, AcpError> {
-        let req = LoadSessionRequest::new(SessionId::new(session_id.as_str()), cwd);
-        let resp: LoadSessionResponse = self.send_timed("session/load", req, timeout).await?;
-        self.record_attached_session(&session_id, resp.config_options.as_deref());
-        Ok(resp)
+    ) -> Result<SessionSetupResponse, AcpError> {
+        let sid = SessionId::new(session_id.as_str());
+        let req = LoadSessionRequest::new(sid.clone(), cwd).mcp_servers(mcp_servers);
+        let _setup_guard = PendingSetupGuard::enter(&self.inner);
+        let (resp, available_models): (LoadSessionResponse, Vec<String>) =
+            self.send_session_rpc("session/load", &req, timeout).await?;
+        let setup = SessionSetupResponse {
+            session_id: sid,
+            modes: resp.modes,
+            config_options: resp.config_options,
+            available_models,
+            meta: resp.meta,
+        };
+        self.record_attached_session(&setup);
+        Ok(setup)
+    }
+
+    /// Fork an existing remote ACP session into a new remote session.
+    pub async fn fork_session(
+        &self,
+        session_id: String,
+        cwd: PathBuf,
+        mcp_servers: Vec<McpServer>,
+        timeout: Duration,
+    ) -> Result<SessionSetupResponse, AcpError> {
+        let req = ForkSessionRequest::new(SessionId::new(session_id.as_str()), cwd)
+            .mcp_servers(mcp_servers);
+        let _setup_guard = PendingSetupGuard::enter(&self.inner);
+        let (resp, available_models): (ForkSessionResponse, Vec<String>) =
+            self.send_session_rpc("session/fork", &req, timeout).await?;
+        let setup = SessionSetupResponse {
+            session_id: resp.session_id,
+            modes: resp.modes,
+            config_options: resp.config_options,
+            available_models,
+            meta: resp.meta,
+        };
+        self.record_attached_session(&setup);
+        Ok(setup)
     }
 
     /// Close a remote ACP session.
@@ -545,7 +857,9 @@ impl AcpConnection {
     ) -> Result<(), AcpError> {
         let req = CloseSessionRequest::new(SessionId::new(session_id.as_str()));
         let _ = self.send_timed("session/close", req, timeout).await?;
-        self.inner.attached_sessions.remove(&session_id);
+        let mut state = lock_session_state(&self.inner.session_state);
+        state.attached.remove(&session_id);
+        state.early_updates.remove(&session_id);
         Ok(())
     }
 
@@ -566,8 +880,12 @@ impl AcpConnection {
             .send_timed("session/set_config_option", req, timeout)
             .await?;
         if !resp.config_options.is_empty() {
-            let discovered =
-                discover_from_config_options(&self.inner.provider, &resp.config_options);
+            let discovered = discover_from_session_options(
+                &self.inner.provider,
+                &resp.config_options,
+                &[],
+                Some(&self.inner.init.agent_capabilities.prompt_capabilities),
+            );
             self.update_session_config(&session_id, discovered);
         }
         Ok(resp)
@@ -580,9 +898,14 @@ impl AcpConnection {
         mode_id: String,
         timeout: Duration,
     ) -> Result<SetSessionModeResponse, AcpError> {
-        let req =
-            SetSessionModeRequest::new(SessionId::new(session_id), SessionModeId::new(mode_id));
-        self.send_timed("session/set_mode", req, timeout).await
+        let req = SetSessionModeRequest::new(
+            SessionId::new(session_id.as_str()),
+            SessionModeId::new(mode_id.as_str()),
+        );
+        let resp: SetSessionModeResponse =
+            self.send_timed("session/set_mode", req, timeout).await?;
+        self.update_session_mode(&session_id, mode_id);
+        Ok(resp)
     }
 
     /// Execute one prompt turn against `session_id`.
@@ -640,6 +963,49 @@ impl AcpConnection {
                 code: Some(error.code.value()),
                 message: format!("session/cancel failed: {error}"),
             })
+    }
+
+    async fn send_session_rpc<Req, Resp>(
+        &self,
+        operation: &'static str,
+        request: &Req,
+        timeout: Duration,
+    ) -> Result<(Resp, Vec<String>), AcpError>
+    where
+        Req: acp::JsonRpcRequest<Response = Resp>,
+        Resp: acp::JsonRpcResponse,
+    {
+        if !self.is_alive() {
+            return Err(AcpError::Closed(self.inner.provider.clone()));
+        }
+        let untyped = acp::JsonRpcMessage::to_untyped_message(request).map_err(|error| {
+            AcpError::Protocol {
+                provider: self.inner.provider.clone(),
+                code: Some(error.code.value()),
+                message: format!("{operation} serialization failed: {error}"),
+            }
+        })?;
+        let value = tokio::time::timeout(
+            timeout,
+            self.inner.connection.send_request(untyped).block_task(),
+        )
+        .await
+        .map_err(|_| AcpError::Timeout {
+            provider: self.inner.provider.clone(),
+            operation,
+        })?
+        .map_err(|error| AcpError::Protocol {
+            provider: self.inner.provider.clone(),
+            code: Some(error.code.value()),
+            message: format!("{operation} failed: {error}"),
+        })?;
+        let available_models = extract_available_models(&value);
+        let response = Resp::from_json(operation, value).map_err(|error| AcpError::Protocol {
+            provider: self.inner.provider.clone(),
+            code: None,
+            message: format!("{operation} response decode failed: {error}"),
+        })?;
+        Ok((response, available_models))
     }
 
     async fn send_timed<Req, Resp>(
@@ -739,12 +1105,17 @@ pub struct DiscoveredConfig {
     pub model_option_id: Option<String>,
     /// Currently selected model value, if any.
     pub current_model: Option<String>,
+    /// Currently selected session mode value, if any.
+    pub current_mode: Option<String>,
     /// Config option id that selects reasoning effort / thought level.
     pub effort_option_id: Option<String>,
     /// Currently selected reasoning effort / thought level value, if any.
     pub current_effort: Option<String>,
     /// Available reasoning effort values.
     pub effort_values: Vec<String>,
+    /// Whether per-model reasoning levels were resolved across all models
+    /// (e.g. from `models.availableModels`) rather than only the active model.
+    pub per_model_reasoning_known: bool,
     /// Catalog entries projected from the model selector options.
     pub models: Vec<ModelEntry>,
 }
@@ -755,9 +1126,33 @@ pub fn discover_from_config_options(
     provider: &str,
     options: &[SessionConfigOption],
 ) -> DiscoveredConfig {
+    discover_from_session_options(provider, options, &[], None)
+}
+
+/// Extract model catalog entries, option IDs, per-model reasoning levels, and
+/// input modalities from a session's `configOptions`, top-level
+/// `available_models`, and negotiated `prompt_caps`.
+#[must_use]
+pub fn discover_from_session_options(
+    provider: &str,
+    options: &[SessionConfigOption],
+    available_models: &[String],
+    prompt_caps: Option<&PromptCapabilities>,
+) -> DiscoveredConfig {
     let mut out = DiscoveredConfig::default();
 
-    // First collect thought/reasoning levels if advertised.
+    for opt in options {
+        let is_mode = matches!(opt.category, Some(SessionConfigOptionCategory::Mode))
+            || opt.id.0.eq_ignore_ascii_case("mode");
+        if is_mode && let SessionConfigKind::Select(select) = &opt.kind {
+            let value = select.current_value.0.as_ref();
+            if !value.trim().is_empty() {
+                out.current_mode = Some(value.to_owned());
+            }
+            break;
+        }
+    }
+
     for opt in options {
         let is_effort = matches!(
             opt.category,
@@ -776,15 +1171,9 @@ pub fn discover_from_config_options(
         }
     }
 
-    let reasoning_levels: Vec<ReasoningLevel> = out
-        .effort_values
-        .iter()
-        .filter(|value| !value.eq_ignore_ascii_case("default"))
-        .map(|effort| ReasoningLevel {
-            effort: effort.clone(),
-        })
-        .collect();
-    let has_reasoning = !reasoning_levels.is_empty();
+    let active_reasoning_levels =
+        sort_and_dedup_efforts(out.effort_values.iter().map(String::as_str));
+    let input_modalities = build_input_modalities(prompt_caps);
 
     for opt in options {
         let is_model = matches!(opt.category, Some(SessionConfigOptionCategory::Model))
@@ -792,23 +1181,46 @@ pub fn discover_from_config_options(
         if is_model && let SessionConfigKind::Select(select) = &opt.kind {
             out.model_option_id = Some(opt.id.0.to_string());
             out.current_model = Some(select.current_value.0.to_string());
-            for (value, label) in flatten_select_options(&select.options) {
-                if value.trim().is_empty() {
-                    continue;
-                }
+
+            let base_models: Vec<(String, String)> = flatten_select_options(&select.options)
+                .into_iter()
+                .filter(|(value, _)| !value.trim().is_empty())
+                .collect();
+            let base_ids: BTreeSet<&str> = base_models
+                .iter()
+                .map(|(value, _)| value.as_str())
+                .collect();
+            let has_available_models = !available_models.is_empty();
+            out.per_model_reasoning_known = has_available_models && !base_models.is_empty();
+
+            for (value, label) in &base_models {
+                let is_active = out.current_model.as_deref() == Some(value.as_str());
+                let levels = if has_available_models {
+                    let derived = derive_model_reasoning_levels(value, &base_ids, available_models);
+                    if derived.is_empty() && is_active && !active_reasoning_levels.is_empty() {
+                        active_reasoning_levels.clone()
+                    } else {
+                        derived
+                    }
+                } else if is_active {
+                    active_reasoning_levels.clone()
+                } else {
+                    Vec::new()
+                };
+
                 out.models.push(ModelEntry {
                     provider: provider.to_owned(),
-                    id: value,
-                    name: Some(label),
+                    id: value.clone(),
+                    name: Some(label.clone()),
                     model_type: Some("chat".to_owned()),
                     context: None,
                     input: None,
                     output: None,
-                    input_modalities: vec!["text".to_owned(), "image".to_owned()],
+                    input_modalities: input_modalities.clone(),
                     output_modalities: vec!["text".to_owned()],
                     temperature: Some(false),
-                    reasoning: has_reasoning,
-                    supported_reasoning_levels: reasoning_levels.clone(),
+                    reasoning: !levels.is_empty(),
+                    supported_reasoning_levels: levels,
                 });
             }
             break;
@@ -816,6 +1228,110 @@ pub fn discover_from_config_options(
     }
 
     out
+}
+
+fn extract_available_models(value: &serde_json::Value) -> Vec<String> {
+    let Some(items) = value
+        .get("models")
+        .and_then(|models| models.get("availableModels"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(model_id) = item
+            .get("modelId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            out.push(model_id.to_owned());
+        }
+    }
+    out
+}
+
+fn build_input_modalities(prompt_caps: Option<&PromptCapabilities>) -> Vec<String> {
+    let Some(caps) = prompt_caps else {
+        return vec!["text".to_owned(), "image".to_owned()];
+    };
+    let mut modalities = vec!["text".to_owned()];
+    if caps.image {
+        modalities.push("image".to_owned());
+    }
+    if caps.audio {
+        modalities.push("audio".to_owned());
+    }
+    modalities
+}
+
+fn derive_model_reasoning_levels(
+    base_model: &str,
+    base_ids: &BTreeSet<&str>,
+    available_models: &[String],
+) -> Vec<ReasoningLevel> {
+    let mut raw_efforts: Vec<&str> = Vec::new();
+    for candidate in available_models {
+        if base_ids.contains(candidate.as_str()) {
+            continue;
+        }
+        let Some(effort) = candidate
+            .strip_prefix(base_model)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .filter(|suffix| !suffix.is_empty())
+        else {
+            continue;
+        };
+        let owned_by_longer_base = base_ids.iter().any(|other| {
+            other.len() > base_model.len()
+                && candidate
+                    .strip_prefix(*other)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(|suffix| !suffix.is_empty())
+        });
+        if owned_by_longer_base {
+            continue;
+        }
+        raw_efforts.push(effort);
+    }
+    sort_and_dedup_efforts(raw_efforts)
+}
+
+fn sort_and_dedup_efforts<'a>(efforts: impl IntoIterator<Item = &'a str>) -> Vec<ReasoningLevel> {
+    const CANONICAL: [&str; 4] = ["low", "medium", "high", "xhigh"];
+    let mut deduped: Vec<&'a str> = Vec::new();
+    for effort in efforts {
+        let trimmed = effort.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("default")
+            || deduped
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            continue;
+        }
+        deduped.push(trimmed);
+    }
+
+    let mut ordered: Vec<ReasoningLevel> = Vec::with_capacity(deduped.len());
+    for canonical in CANONICAL {
+        if let Some(pos) = deduped
+            .iter()
+            .position(|effort| effort.eq_ignore_ascii_case(canonical))
+        {
+            let effort = deduped.remove(pos);
+            ordered.push(ReasoningLevel {
+                effort: effort.to_owned(),
+            });
+        }
+    }
+    for effort in deduped {
+        ordered.push(ReasoningLevel {
+            effort: effort.to_owned(),
+        });
+    }
+    ordered
 }
 
 fn flatten_select_options(options: &SessionConfigSelectOptions) -> Vec<(String, String)> {

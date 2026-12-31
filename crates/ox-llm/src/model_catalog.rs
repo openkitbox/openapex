@@ -253,6 +253,7 @@ struct Snapshot {
     http_raw_entries: Vec<ModelEntry>,
     acp_entries: BTreeMap<String, Vec<ModelEntry>>,
     acp_discovered: BTreeSet<String>,
+    acp_learned_context: BTreeMap<(String, String), i64>,
     live_acp: BTreeMap<String, (u64, Vec<ModelEntry>)>,
     entries: Arc<Vec<ModelEntry>>,
     fetched_at: Option<Instant>,
@@ -364,6 +365,7 @@ impl ModelCatalog {
                 http_raw_entries: entries.clone(),
                 acp_entries: BTreeMap::new(),
                 acp_discovered: BTreeSet::new(),
+                acp_learned_context: BTreeMap::new(),
                 live_acp: BTreeMap::new(),
                 entries: Arc::new(entries),
                 fetched_at: Some(Instant::now()),
@@ -411,21 +413,64 @@ impl ModelCatalog {
                 .is_none_or(|at| at.elapsed() >= CATALOG_TTL)
     }
 
+    fn acp_endpoint(&self, provider: &str) -> Option<&AcpCatalogEndpoint> {
+        self.acp_endpoints
+            .iter()
+            .find(|endpoint| endpoint.name == provider)
+    }
+
     /// Replace the cached entries belonging to one provider (for example when a
     /// live ACP session returns updated `configOptions`) and re-project routes.
     pub fn update_provider_entries(&self, provider: &str, discovered: Vec<ModelEntry>) {
+        self.merge_provider_options(provider, None, discovered, true);
+    }
+
+    /// Merge updated model options for one provider (for example when a live
+    /// ACP session returns `configOptions`) and re-project routes.
+    ///
+    /// When `full_reasoning` is `true`, `discovered` carries authoritative
+    /// per-model reasoning levels for the whole provider. When `false` (such as
+    /// a `ConfigOptionUpdate` or `set_config_option` response whose
+    /// `thought_level` only applies to `active_model`), cached entries for
+    /// other models keep their existing reasoning levels and learned context
+    /// windows.
+    pub fn merge_provider_options(
+        &self,
+        provider: &str,
+        active_model: Option<&str>,
+        discovered: Vec<ModelEntry>,
+        full_reasoning: bool,
+    ) {
         if discovered.is_empty() {
             return;
         }
-        let normalized = match self
-            .acp_endpoints
-            .iter()
-            .find(|endpoint| endpoint.name == provider)
-        {
-            Some(endpoint) => apply_acp_static_models(endpoint, discovered),
-            None => discovered,
-        };
+        let static_endpoint = self.acp_endpoint(provider);
         let mut cache = self.cache.write().expect("catalog lock");
+        let merged = if full_reasoning {
+            discovered
+        } else {
+            let existing = cache
+                .live_acp
+                .get(provider)
+                .map(|(_, entries)| entries.clone())
+                .or_else(|| {
+                    cache
+                        .acp_discovered
+                        .contains(provider)
+                        .then(|| cache.acp_entries.get(provider).cloned())
+                        .flatten()
+                })
+                .filter(|entries| !entries.is_empty());
+            match existing {
+                Some(entries) => merge_partial_acp_entries(entries, active_model, discovered),
+                None => discovered,
+            }
+        };
+        let mut normalized = match static_endpoint {
+            Some(endpoint) => apply_acp_static_models(endpoint, merged),
+            None => merged,
+        };
+        apply_acp_learned_context(&cache.acp_learned_context, static_endpoint, &mut normalized);
         if self.endpoints.is_empty() {
             cache
                 .http_raw_entries
@@ -440,6 +485,64 @@ impl ModelCatalog {
         cache.acp_discovered.insert(provider.to_owned());
         cache.acp_entries.insert(provider.to_owned(), normalized);
         self.rebuild_entries(&mut cache);
+    }
+
+    /// Record a runtime-observed context window (in tokens) for one ACP
+    /// provider model and propagate it into cached entries.
+    ///
+    /// Returns `true` only when the effective `context` on a cached entry
+    /// actually changed. Positive static `AcpModelConfig.context` overrides
+    /// take precedence over runtime-observed values.
+    pub fn update_provider_model_context(
+        &self,
+        provider: &str,
+        model_id: &str,
+        context: i64,
+    ) -> bool {
+        if context <= 0 {
+            return false;
+        }
+        let static_context = self
+            .acp_endpoint(provider)
+            .and_then(|endpoint| static_acp_context(endpoint, model_id));
+        let effective = static_context.unwrap_or(context);
+        let mut cache = self.cache.write().expect("catalog lock");
+        cache
+            .acp_learned_context
+            .insert((provider.to_owned(), model_id.to_owned()), context);
+        let mut changed = false;
+        if let Some(entries) = cache.acp_entries.get_mut(provider) {
+            for entry in entries.iter_mut().filter(|entry| entry.id == model_id) {
+                if entry.context != Some(effective) {
+                    entry.context = Some(effective);
+                    changed = true;
+                }
+            }
+        }
+        if let Some((_, live_entries)) = cache.live_acp.get_mut(provider) {
+            for entry in live_entries.iter_mut().filter(|entry| entry.id == model_id) {
+                if entry.context != Some(effective) {
+                    entry.context = Some(effective);
+                    changed = true;
+                }
+            }
+        }
+        if self.endpoints.is_empty() {
+            for entry in cache
+                .http_raw_entries
+                .iter_mut()
+                .filter(|entry| entry.provider == provider && entry.id == model_id)
+            {
+                if entry.context != Some(effective) {
+                    entry.context = Some(effective);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.rebuild_entries(&mut cache);
+        }
+        changed
     }
 
     /// Reserve the one discovery task before registering it with the runner.
@@ -826,6 +929,7 @@ impl ModelCatalog {
                 let Snapshot {
                     acp_entries,
                     acp_discovered,
+                    acp_learned_context,
                     live_acp,
                     ..
                 } = &mut *cache;
@@ -833,19 +937,31 @@ impl ModelCatalog {
                     if probe.discovered {
                         acp_discovered.insert(probe.provider.clone());
                     }
+                    let static_endpoint = self.acp_endpoint(&probe.provider);
+                    let mut probe_entries = probe.entries;
+                    apply_acp_learned_context(
+                        acp_learned_context,
+                        static_endpoint,
+                        &mut probe_entries,
+                    );
                     let captured_rev = captured_revisions
                         .get(&probe.provider)
                         .copied()
                         .unwrap_or(0);
                     if let Some((live_rev, live_entries)) = live_acp.get_mut(&probe.provider) {
                         if *live_rev > captured_rev || !probe.discovered {
+                            apply_acp_learned_context(
+                                acp_learned_context,
+                                static_endpoint,
+                                live_entries,
+                            );
                             acp_entries.insert(probe.provider, live_entries.clone());
                         } else {
-                            *live_entries = probe.entries.clone();
-                            acp_entries.insert(probe.provider, probe.entries);
+                            *live_entries = probe_entries.clone();
+                            acp_entries.insert(probe.provider, probe_entries);
                         }
                     } else if probe.discovered || !acp_entries.contains_key(&probe.provider) {
-                        acp_entries.insert(probe.provider, probe.entries);
+                        acp_entries.insert(probe.provider, probe_entries);
                     }
                 }
             }
@@ -1243,6 +1359,9 @@ fn apply_acp_static_models(
                         })
                         .collect();
                 }
+                if let Some(context) = static_model.context.filter(|context| *context > 0) {
+                    existing.context = Some(context);
+                }
             } else {
                 discovered.push(acp_static_entry(&endpoint.name, static_model));
             }
@@ -1311,7 +1430,7 @@ fn acp_static_entry(provider: &str, model: &AcpModelConfig) -> ModelEntry {
         id: model.id.clone(),
         name: model.name.clone(),
         model_type: Some("chat".to_owned()),
-        context: None,
+        context: model.context.filter(|context| *context > 0),
         input: None,
         output: None,
         input_modalities: vec!["text".to_owned(), "image".to_owned()],
@@ -1326,6 +1445,80 @@ fn acp_static_entry(provider: &str, model: &AcpModelConfig) -> ModelEntry {
             })
             .collect(),
     }
+}
+
+fn static_acp_context(endpoint: &AcpCatalogEndpoint, model_id: &str) -> Option<i64> {
+    endpoint
+        .static_models
+        .iter()
+        .find(|model| model.id == model_id)
+        .and_then(|model| model.context)
+        .filter(|context| *context > 0)
+}
+
+fn learned_acp_context(
+    learned: &BTreeMap<(String, String), i64>,
+    provider: &str,
+    model_id: &str,
+) -> Option<i64> {
+    learned.iter().find_map(|((p, m), &context)| {
+        (p == provider && m == model_id && context > 0).then_some(context)
+    })
+}
+
+fn apply_acp_learned_context(
+    learned: &BTreeMap<(String, String), i64>,
+    static_endpoint: Option<&AcpCatalogEndpoint>,
+    entries: &mut [ModelEntry],
+) {
+    if learned.is_empty() && static_endpoint.is_none() {
+        return;
+    }
+    for entry in entries {
+        if let Some(context) =
+            static_endpoint.and_then(|endpoint| static_acp_context(endpoint, &entry.id))
+        {
+            entry.context = Some(context);
+        } else if let Some(context) = learned_acp_context(learned, &entry.provider, &entry.id) {
+            entry.context = Some(context);
+        }
+    }
+}
+
+fn merge_partial_acp_entries(
+    mut existing: Vec<ModelEntry>,
+    active_model: Option<&str>,
+    discovered: Vec<ModelEntry>,
+) -> Vec<ModelEntry> {
+    for incoming in discovered {
+        if let Some(current) = existing.iter_mut().find(|entry| entry.id == incoming.id) {
+            if incoming.name.is_some() {
+                current.name = incoming.name;
+            }
+            if incoming.model_type.is_some() {
+                current.model_type = incoming.model_type;
+            }
+            if !incoming.input_modalities.is_empty() {
+                current.input_modalities = incoming.input_modalities;
+            }
+            if !incoming.output_modalities.is_empty() {
+                current.output_modalities = incoming.output_modalities;
+            }
+            if incoming.temperature.is_some() {
+                current.temperature = incoming.temperature;
+            }
+            if current.context.is_none() && incoming.context.is_some_and(|context| context > 0) {
+                current.context = incoming.context;
+            }
+            if active_model.is_some_and(|active| active == current.id) {
+                current.reasoning = incoming.reasoning;
+                current.supported_reasoning_levels = incoming.supported_reasoning_levels;
+            }
+        } else {
+            existing.push(incoming);
+        }
+    }
+    existing
 }
 
 fn acp_default_entry(provider: &str) -> ModelEntry {

@@ -587,12 +587,74 @@ pub(crate) async fn compact(
         session_model: &session_model,
     };
     let (result, _) = guard.execute(ctx, job).await;
-    if result == BudgetFold::Failed && !token.is_cancelled() {
+    if result == BudgetFold::Failed
+        && !token.is_cancelled()
+        && super::acp::resolve_acp_target(ctx, &session_model).is_none()
+    {
         let _ = guard.spawn(
             ctx,
             FoldTrigger::Recovery(session_model),
             Some(token.clone()),
         );
+    }
+}
+
+pub(crate) async fn run_visible_acp_plan(
+    ctx: &DrainCtx,
+    token: &CancellationToken,
+    reason: CompactionReason,
+    input_id: Option<String>,
+    session_model: &ModelRef,
+    plan: Result<super::acp::AcpCompactPlan, SessionError>,
+) -> Result<BudgetFold, SessionError> {
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(error) => return publish_failed(ctx, reason, input_id, error).await,
+    };
+    match plan {
+        super::acp::AcpCompactPlan::Unsupported => {
+            let mut metadata = Record::new();
+            metadata.insert(
+                super::acp::ACP_NOTICE_METADATA_KEY.to_owned(),
+                serde_json::Value::Bool(true),
+            );
+            let _ = ctx
+                .bus
+                .publish(SessionEventData::SessionSynthetic {
+                    session_id: ctx.session_id.clone(),
+                    text: "Compaction is managed directly by the external ACP agent.".to_owned(),
+                    description: Some("ACP compaction notice".to_owned()),
+                    metadata: Some(metadata),
+                })
+                .await;
+            Ok(BudgetFold::Skipped)
+        }
+        super::acp::AcpCompactPlan::Ready(prepared) => {
+            publish_started(ctx, reason, input_id.clone()).await?;
+            match super::acp::execute_compact(ctx, *prepared, session_model, token).await {
+                Ok(_) if token.is_cancelled() => {
+                    publish_failed(ctx, reason, input_id, interrupted()).await
+                }
+                Ok(result) => {
+                    ctx.bus
+                        .publish(SessionEventData::CompactionEnded {
+                            session_id: ctx.session_id.clone(),
+                            reason,
+                            model: Some(session_model.clone()),
+                            provider_state: Some(responses_compaction_marker()),
+                            provider_context: None,
+                            text: result.summary,
+                            recent: String::new(),
+                            cost: Some(result.cost),
+                            tokens: Some(result.tokens),
+                        })
+                        .await
+                        .map_err(|publish| unknown_error(publish.to_string()))?;
+                    Ok(BudgetFold::Published)
+                }
+                Err(error) => publish_failed(ctx, reason, input_id, error).await,
+            }
+        }
     }
 }
 
@@ -606,16 +668,8 @@ async fn run_visible(
 ) -> Result<BudgetFold, SessionError> {
     guard_compaction_for(&ctx.db, &ctx.session_id, reason).await?;
     if turn.is_none() && super::acp::resolve_acp_target(ctx, session_model).is_some() {
-        let _ = ctx
-            .bus
-            .publish(SessionEventData::SessionSynthetic {
-                session_id: ctx.session_id.clone(),
-                text: "Compaction is managed directly by the external ACP agent.".to_owned(),
-                description: Some("ACP compaction notice".to_owned()),
-                metadata: None,
-            })
-            .await;
-        return Ok(BudgetFold::Skipped);
+        let plan = super::acp::prepare_compact(ctx, session_model, token).await;
+        return run_visible_acp_plan(ctx, token, reason, input_id, session_model, plan).await;
     }
     let model = super::model_roles::compaction_model(
         &ctx.config,

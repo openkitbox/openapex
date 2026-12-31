@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-agent-client-protocol.workspace = true
+agent-client-protocol = { workspace = true, features = ["unstable_session_fork"] }
 anyhow.workspace = true
 dashmap.workspace = true
 ox-llm.workspace = true

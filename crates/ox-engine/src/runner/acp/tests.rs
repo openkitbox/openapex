@@ -5,25 +5,33 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
+use base64::Engine as _;
 use ox_acp_client::schema::{
-    AgentCapabilities, ContentBlock, ContentChunk, Cost, LoadSessionResponse, NewSessionResponse,
-    ResumeSessionResponse, SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOption, SessionId, SessionMode, SessionModeId, SessionModeState,
-    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionResponse,
-    TextContent, ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    ToolKind, UsageUpdate,
+    AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, ContentBlock, ContentChunk, Cost,
+    CurrentModeUpdate, EmbeddedResourceResource, ForkSessionResponse, LoadSessionResponse,
+    McpCapabilities, McpServer, NewSessionResponse, PromptCapabilities, ResumeSessionResponse,
+    SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOption, SessionForkCapabilities, SessionId, SessionMode, SessionModeId,
+    SessionModeState, SessionNotification, SessionResumeCapabilities, SessionUpdate,
+    SetSessionConfigOptionResponse, TextContent, ToolCall, ToolCallId, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use ox_acp_client::{AcpConnection, AcpHub};
-use ox_core::config::Config;
+use ox_core::config::{Config, McpLocalConfig, McpRemoteConfig, McpServerConfig};
 use ox_core::event_bus::EventBus;
 use ox_db::Db;
 use ox_llm::chat_completions::router::EndpointRouter;
-use ox_llm::config::{AcpInstructionMode, AcpPermissionMode, AcpProviderConfig, AcpTimeoutConfig};
+use ox_llm::config::{
+    AcpInstructionMode, AcpPermissionMode, AcpProviderConfig, AcpTimeoutConfig, CandidateConfig,
+    ModelRouteConfig, Protocol, ProviderConfig,
+};
 use ox_llm::model_catalog::ModelCatalog;
 use ox_schema::event::SessionEventData;
-use ox_schema::inbox::{Delivery, Item, UserPayload};
-use ox_schema::message::{AssistantContent, Message, ToolState};
-use ox_schema::support::{FinishReason, Finite, LocationRef, ModelRef, Prompt};
+use ox_schema::inbox::{Delivery, Item, SyntheticPayload, UserPayload};
+use ox_schema::message::{AssistantContent, CompactionReason, Message, ToolState};
+use ox_schema::support::{
+    FileAttachment, FileSource, FinishReason, Finite, ForkBoundary, LocationRef, ModelRef, Prompt,
+};
 use ox_tools::agent;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -33,9 +41,11 @@ use tokio_util::sync::CancellationToken;
 use super::store::{self, AcpSessionBinding};
 use super::translate::AcpTranslator;
 use super::{
-    AcpTurnTarget, build_prompt_blocks, ensure_remote_session, run_turn_on_connection,
-    sync_session_options,
+    AcpCompactPlan, AcpTurnTarget, attachment_to_block, build_forwarded_mcp_servers,
+    build_prompt_blocks, ensure_remote_session, prepare_compact_on_connection,
+    run_turn_on_connection, sync_session_options,
 };
+use crate::runner::compaction::{BudgetFold, run_visible_acp_plan};
 use crate::runner::drain::{DrainCtx, TurnOutcome};
 use crate::runner::{
     AcpPermissionBridge, Chat, InstructionRootCache, Live, Runner, RunnerParts, ServiceSet,
@@ -1185,7 +1195,12 @@ async fn sync_session_options_uses_post_switch_config_and_skips_unsupported_vari
     .await?;
 
     let _ = conn
-        .new_session(tmp.path().to_path_buf(), None, Duration::from_secs(2))
+        .new_session(
+            tmp.path().to_path_buf(),
+            None,
+            Vec::new(),
+            Duration::from_secs(2),
+        )
         .await?;
     let pre_switch = conn.attached_session_config("remote-sync");
 
@@ -1315,7 +1330,12 @@ async fn sync_session_options_empty_response_clears_stale_effort_and_tracks_upda
     .await?;
 
     let _ = conn
-        .new_session(tmp.path().to_path_buf(), None, Duration::from_secs(2))
+        .new_session(
+            tmp.path().to_path_buf(),
+            None,
+            Vec::new(),
+            Duration::from_secs(2),
+        )
         .await?;
     let initial = conn
         .attached_session_config("remote-empty-opts")
@@ -1969,7 +1989,8 @@ async fn cancel_settle_timeout_interrupts_promptly_and_detaches_session() -> Res
         "cancel timeout after receiving an update must advance last_synced_seq past seq1 ({seq1}), got {}",
         binding2.last_synced_seq
     );
-    let (remaining_blocks, _) = build_prompt_blocks(&ctx, binding2.last_synced_seq).await?;
+    let (remaining_blocks, _) =
+        build_prompt_blocks(&ctx, binding2.last_synced_seq, &PromptCapabilities::new()).await?;
     assert!(
         remaining_blocks.is_empty(),
         "already-accepted prompt must not be resent after advancing watermark"
@@ -2102,7 +2123,8 @@ async fn watermark_advances_on_cancelled_and_midstream_error_but_not_zero_update
         b2.last_synced_seq, seq1,
         "zero-update prompt error must leave last_synced_seq unchanged"
     );
-    let (retry_blocks, _) = build_prompt_blocks(&ctx, b2.last_synced_seq).await?;
+    let (retry_blocks, _) =
+        build_prompt_blocks(&ctx, b2.last_synced_seq, &PromptCapabilities::new()).await?;
     assert_eq!(
         retry_blocks.len(),
         1,
@@ -2135,7 +2157,8 @@ async fn watermark_advances_on_cancelled_and_midstream_error_but_not_zero_update
         "mid-stream error after receiving update must advance last_synced_seq past seq2 ({seq2}), got {}",
         b3.last_synced_seq
     );
-    let (remaining_blocks, _) = build_prompt_blocks(&ctx, b3.last_synced_seq).await?;
+    let (remaining_blocks, _) =
+        build_prompt_blocks(&ctx, b3.last_synced_seq, &PromptCapabilities::new()).await?;
     assert!(
         remaining_blocks.is_empty(),
         "mid-stream error watermark advance must prevent resending seq2"
@@ -2377,5 +2400,1765 @@ exec /bin/sleep 60
         .await
         .expect("hub shutdown");
     assert!(!pid_exists(pid_keep));
+    Ok(())
+}
+
+fn agy_usage_update(used: u64, size: u64, turn_usage: Value) -> SessionUpdate {
+    let mut meta = serde_json::Map::new();
+    meta.insert("antigravity".to_owned(), json!({ "turnUsage": turn_usage }));
+    SessionUpdate::UsageUpdate(UsageUpdate::new(used, size).meta(meta))
+}
+
+fn agy_all_models_config_options(
+    current_model: &str,
+    effort: Option<(&str, &[&str])>,
+) -> Vec<SessionConfigOption> {
+    let model_opt = SessionConfigOption::select(
+        "model",
+        "Model",
+        current_model.to_owned(),
+        vec![
+            SessionConfigSelectOption::new("gemini-4-neon", "Gemini 4 Neon"),
+            SessionConfigSelectOption::new("claude-opus-5-5", "Claude Opus 5.5"),
+            SessionConfigSelectOption::new("gemini-pro-orchestrator", "Gemini Pro Orchestrator"),
+        ],
+    )
+    .category(SessionConfigOptionCategory::Model);
+
+    let mut out = vec![model_opt];
+    if let Some((current_effort, efforts)) = effort {
+        let effort_items: Vec<SessionConfigSelectOption> = efforts
+            .iter()
+            .map(|val| SessionConfigSelectOption::new((*val).to_owned(), (*val).to_owned()))
+            .collect();
+        out.push(
+            SessionConfigOption::select(
+                "thought_level",
+                "Thought Level",
+                current_effort.to_owned(),
+                effort_items,
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+        );
+    }
+    out
+}
+
+fn agy_available_models_json() -> Value {
+    json!({
+        "availableModels": [
+            { "modelId": "gemini-4-neon-low" },
+            { "modelId": "gemini-4-neon-medium" },
+            { "modelId": "gemini-4-neon-high" },
+            { "modelId": "gemini-4-neon-xhigh" },
+            { "modelId": "claude-opus-5-5-low" },
+            { "modelId": "claude-opus-5-5-medium" },
+            { "modelId": "claude-opus-5-5-high" },
+            { "modelId": "gemini-pro-orchestrator" }
+        ]
+    })
+}
+
+#[test]
+fn translator_multi_step_agy_turn_usage_delta_produces_last_step_context() {
+    let mut translator = AcpTranslator::new("ses-agy-delta".to_owned(), "msg-agy-delta".to_owned());
+
+    // Exact observed agy 1.6.6 3-step turn: 16046 -> 32181 -> 48362 cumulative.
+    let u1 = translator.on_update(agy_usage_update(
+        16_046,
+        1_048_576,
+        json!({
+            "inputTokens": 15_927,
+            "outputTokens": 119,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 78,
+            "totalTokens": 16_046
+        }),
+    ));
+    assert_eq!(u1.context_window, Some(1_048_576));
+
+    let u2 = translator.on_update(agy_usage_update(
+        16_135,
+        1_048_576,
+        json!({
+            "inputTokens": 18_299,
+            "outputTokens": 173,
+            "cachedReadTokens": 13_709,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 91,
+            "totalTokens": 32_181
+        }),
+    ));
+    assert_eq!(u2.context_window, Some(1_048_576));
+
+    let u3 = translator.on_update(agy_usage_update(
+        16_181,
+        1_048_576,
+        json!({
+            "inputTokens": 20_435,
+            "outputTokens": 184,
+            "cachedReadTokens": 27_743,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 100,
+            "totalTokens": 48_362
+        }),
+    ));
+    assert_eq!(u3.context_window, Some(1_048_576));
+
+    // Top-level PromptResponse.usage reports the 3-step cumulative sum (48362),
+    // which MUST NOT overwrite the last-step context (16181).
+    let raw_usage = json!({
+        "inputTokens": 20_435,
+        "outputTokens": 184,
+        "cachedReadTokens": 27_743,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 100,
+        "totalTokens": 48_362
+    });
+    let (tokens, _) = translator.final_usage_and_cost(None, Some(&raw_usage));
+    assert_eq!(tokens.input, 2_136);
+    assert_eq!(tokens.output, 2);
+    assert_eq!(tokens.reasoning, 9);
+    assert_eq!(tokens.reasoning_reported, Some(true));
+    assert_eq!(tokens.cache.read, 14_034);
+    assert_eq!(tokens.cache.write, 0);
+    let total =
+        tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write;
+    assert_eq!(
+        total, 16_181,
+        "final token total must equal last step context (16181), not cumulative 48362"
+    );
+}
+
+#[test]
+fn translator_thought_tokens_deduplication_handles_inclusive_and_exclusive_output() {
+    // Inclusive: outputTokens (119) already contains thoughtTokens (78), total == 15927 + 119 == 16046.
+    let mut inclusive = AcpTranslator::new("ses-inc".to_owned(), "msg-inc".to_owned());
+    let _ = inclusive.on_update(agy_usage_update(
+        16_046,
+        1_048_576,
+        json!({
+            "inputTokens": 15_927,
+            "outputTokens": 119,
+            "thoughtTokens": 78,
+            "totalTokens": 16_046
+        }),
+    ));
+    let (inc_tokens, _) = inclusive.final_usage_and_cost(None, None);
+    assert_eq!(inc_tokens.output, 41);
+    assert_eq!(inc_tokens.reasoning, 78);
+    assert_eq!(
+        inc_tokens.output + inc_tokens.reasoning,
+        119,
+        "inclusive outputTokens must be deduplicated so output + reasoning == outputTokens"
+    );
+
+    // Exclusive: outputTokens (41) excludes thoughtTokens (78), total == 15927 + 41 + 78 == 16046.
+    let mut exclusive = AcpTranslator::new("ses-exc".to_owned(), "msg-exc".to_owned());
+    let _ = exclusive.on_update(agy_usage_update(
+        16_046,
+        1_048_576,
+        json!({
+            "inputTokens": 15_927,
+            "outputTokens": 41,
+            "thoughtTokens": 78,
+            "totalTokens": 16_046
+        }),
+    ));
+    let (exc_tokens, _) = exclusive.final_usage_and_cost(None, None);
+    assert_eq!(exc_tokens.output, 41);
+    assert_eq!(exc_tokens.reasoning, 78);
+    assert_eq!(
+        exc_tokens.input + exc_tokens.output + exc_tokens.reasoning,
+        16_046
+    );
+}
+
+#[test]
+fn translator_usage_edge_cases_placeholder_reset_upper_bound_and_generic_agent() {
+    // 1. used == 0 placeholder frame does not overwrite valid prior usage,
+    //    and non-monotonic counter reset (after compaction) resets baseline cleanly.
+    let mut t1 = AcpTranslator::new("ses-edge-1".to_owned(), "msg-edge-1".to_owned());
+    let _ = t1.on_update(agy_usage_update(
+        10_000,
+        1_000_000,
+        json!({
+            "inputTokens": 9_900,
+            "outputTokens": 100,
+            "thoughtTokens": 20,
+            "totalTokens": 10_000
+        }),
+    ));
+    // Placeholder zero frame with no turnUsage must not wipe last_step_usage.
+    let zero_out = t1.on_update(SessionUpdate::UsageUpdate(UsageUpdate::new(0, 1_000_000)));
+    assert_eq!(zero_out.context_window, Some(1_000_000));
+    let (after_zero, _) = t1.final_usage_and_cost(None, None);
+    assert_eq!(after_zero.input, 9_900);
+    assert_eq!(after_zero.output, 80);
+    assert_eq!(after_zero.reasoning, 20);
+
+    // Counter reset (post-compaction smaller totals) uses the new snapshot as baseline.
+    let _ = t1.on_update(agy_usage_update(
+        2_500,
+        1_000_000,
+        json!({
+            "inputTokens": 2_400,
+            "outputTokens": 100,
+            "thoughtTokens": 10,
+            "totalTokens": 2_500
+        }),
+    ));
+    let (after_reset, _) = t1.final_usage_and_cost(None, None);
+    assert_eq!(after_reset.input, 2_400);
+    assert_eq!(after_reset.output, 90);
+    assert_eq!(after_reset.reasoning, 10);
+
+    // 2. delta > used upper-bound fail-closed guard falls back to context-only `used`.
+    let mut t2 = AcpTranslator::new("ses-edge-2".to_owned(), "msg-edge-2".to_owned());
+    let _ = t2.on_update(agy_usage_update(
+        5_000,
+        1_000_000,
+        json!({
+            "inputTokens": 12_000,
+            "outputTokens": 500,
+            "totalTokens": 12_500
+        }),
+    ));
+    let (bounded, _) = t2.final_usage_and_cost(None, None);
+    assert_eq!(bounded.input, 5_000);
+    assert_eq!(bounded.output, 0);
+    assert_eq!(bounded.reasoning, 0);
+
+    // 3. Generic ACP agent (no turnUsage in UsageUpdate):
+    //    - cumulative PromptResponse.usage (sum > used) fails closed to `used`.
+    let mut t3 = AcpTranslator::new("ses-edge-3".to_owned(), "msg-edge-3".to_owned());
+    let _ = t3.on_update(SessionUpdate::UsageUpdate(UsageUpdate::new(4_000, 200_000)));
+    let cumulative_raw = json!({
+        "inputTokens": 10_000,
+        "outputTokens": 300,
+        "cachedReadTokens": 2_000
+    });
+    let (generic_cum, _) = t3.final_usage_and_cost(None, Some(&cumulative_raw));
+    assert_eq!(generic_cum.input, 4_000);
+    assert_eq!(generic_cum.output, 0);
+
+    //    - single-step PromptResponse.usage (sum <= used) preserves detailed breakdown.
+    let single_step_raw = json!({
+        "inputTokens": 2_500,
+        "outputTokens": 100,
+        "cachedReadTokens": 1_400
+    });
+    let (generic_single, _) = t3.final_usage_and_cost(None, Some(&single_step_raw));
+    assert_eq!(generic_single.input, 2_500);
+    assert_eq!(generic_single.output, 100);
+    assert_eq!(generic_single.cache.read, 1_400);
+}
+
+#[tokio::test]
+async fn usage_update_context_window_updates_catalog_and_broadcasts_model_updated_only_on_change()
+-> Result<()> {
+    let tmp = TempDir::new("ctx-window");
+    let acp_cfg = acp_provider_cfg(5_000);
+    let ctx = make_drain_ctx(tmp.path(), "ses-ctx-window", "agy", acp_cfg.clone()).await?;
+    let mut bus_rx = ctx.bus.subscribe();
+
+    let conn = connect_mock_rpc(
+        "agy",
+        AgentCapabilities::new(),
+        move |method, id, _params, tx| async move {
+            match method.as_str() {
+                "session/new" => {
+                    let mut resp = serde_json::to_value(
+                        NewSessionResponse::new(SessionId::new("remote-win")).config_options(
+                            agy_all_models_config_options(
+                                "gemini-4-neon",
+                                Some(("high", &["low", "medium", "high", "xhigh"])),
+                            ),
+                        ),
+                    )
+                    .expect("serialize new_session");
+                    resp["models"] = agy_available_models_json();
+                    let _ = tx.send(jsonrpc_ok(id, resp));
+                }
+                "session/prompt" => {
+                    // Emit 3 steps with the exact same window (1_048_576).
+                    let _ = tx.send(jsonrpc_update(
+                        "remote-win",
+                        agy_usage_update(
+                            16_046,
+                            1_048_576,
+                            json!({
+                                "inputTokens": 15_927,
+                                "outputTokens": 119,
+                                "cachedReadTokens": 0,
+                                "cachedWriteTokens": 0,
+                                "thoughtTokens": 78,
+                                "totalTokens": 16_046
+                            }),
+                        ),
+                    ));
+                    let _ = tx.send(jsonrpc_update(
+                        "remote-win",
+                        agy_usage_update(
+                            16_135,
+                            1_048_576,
+                            json!({
+                                "inputTokens": 18_299,
+                                "outputTokens": 173,
+                                "cachedReadTokens": 13_709,
+                                "cachedWriteTokens": 0,
+                                "thoughtTokens": 91,
+                                "totalTokens": 32_181
+                            }),
+                        ),
+                    ));
+                    let _ = tx.send(jsonrpc_update(
+                        "remote-win",
+                        agy_usage_update(
+                            16_181,
+                            1_048_576,
+                            json!({
+                                "inputTokens": 20_435,
+                                "outputTokens": 184,
+                                "cachedReadTokens": 27_743,
+                                "cachedWriteTokens": 0,
+                                "thoughtTokens": 100,
+                                "totalTokens": 48_362
+                            }),
+                        ),
+                    ));
+                    let _ = tx.send(jsonrpc_update(
+                        "remote-win",
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                            TextContent::new("done"),
+                        ))),
+                    ));
+                    let _ = tx.send(jsonrpc_ok(
+                        id,
+                        json!({
+                            "stopReason": "end_turn",
+                            "usage": {
+                                "inputTokens": 20_435,
+                                "outputTokens": 184,
+                                "cachedReadTokens": 27_743,
+                                "cachedWriteTokens": 0,
+                                "thoughtTokens": 100,
+                                "totalTokens": 48_362
+                            }
+                        }),
+                    ));
+                }
+                _ => {
+                    let _ = tx.send(jsonrpc_err(id, -32601, "unexpected"));
+                }
+            }
+        },
+    )
+    .await?;
+
+    let _ = push_user_message(&ctx, "in-win-1", "run tools").await?;
+    let model = ModelRef {
+        id: "gemini-4-neon".to_owned(),
+        provider_id: "agy".to_owned(),
+        variant: None,
+    };
+    let token = CancellationToken::new();
+    let outcome = run_turn_on_connection(
+        &ctx,
+        &conn,
+        &token,
+        AcpTurnTarget {
+            agent_id: "apex",
+            model: &model,
+            provider: "agy",
+            acp_cfg: &acp_cfg,
+            target_model: "gemini-4-neon",
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(matches!(outcome, TurnOutcome::Ended));
+
+    assert_eq!(
+        ctx.model_catalog.window_of_for("agy", "gemini-4-neon"),
+        Some(1_048_576),
+        "UsageUpdate.size must populate ModelCatalog window_of_for"
+    );
+
+    let mut model_updated_count = 0usize;
+    while let Ok(env) = bus_rx.try_recv() {
+        if env.kind == "model.updated" {
+            model_updated_count += 1;
+            assert_eq!(
+                env.location.as_ref().map(|loc| loc.directory.as_str()),
+                Some(tmp.path().to_string_lossy().as_ref())
+            );
+        }
+    }
+    assert_eq!(
+        model_updated_count, 1,
+        "model.updated must broadcast exactly once across 3 steps with identical size"
+    );
+
+    let recent = crate::runner::step::recent_turns(&ctx.db, &ctx.session_id, 5).await?;
+    let Some(Message::Assistant(assistant)) =
+        recent.iter().find(|m| matches!(m, Message::Assistant(_)))
+    else {
+        anyhow::bail!("expected projected assistant message");
+    };
+    let tokens = assistant.tokens.expect("assistant tokens recorded");
+    assert_eq!(tokens.input, 2_136);
+    assert_eq!(tokens.output, 2);
+    assert_eq!(tokens.reasoning, 9);
+    assert_eq!(tokens.cache.read, 14_034);
+    assert_eq!(
+        tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write,
+        16_181
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn switching_to_model_without_thought_level_preserves_other_models_reasoning_and_context()
+-> Result<()> {
+    let tmp = TempDir::new("preserve-catalog");
+    let acp_cfg = acp_provider_cfg(5_000);
+    let ctx = make_drain_ctx(tmp.path(), "ses-preserve-cat", "agy", acp_cfg.clone()).await?;
+
+    let conn = connect_mock_rpc(
+        "agy",
+        AgentCapabilities::new(),
+        move |method, id, params, tx| async move {
+            match method.as_str() {
+                "session/new" => {
+                    let mut resp = serde_json::to_value(
+                        NewSessionResponse::new(SessionId::new("remote-cat")).config_options(
+                            agy_all_models_config_options(
+                                "gemini-4-neon",
+                                Some(("high", &["low", "medium", "high", "xhigh"])),
+                            ),
+                        ),
+                    )
+                    .expect("serialize new_session");
+                    resp["models"] = agy_available_models_json();
+                    let _ = tx.send(jsonrpc_ok(id, resp));
+                }
+                "session/set_config_option" => {
+                    let value = params
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("gemini-pro-orchestrator");
+                    // Orchestrator has NO thought_level config option.
+                    let opts = agy_all_models_config_options(value, None);
+                    let resp = SetSessionConfigOptionResponse::new(opts);
+                    let _ = tx.send(jsonrpc_ok(
+                        id,
+                        serde_json::to_value(resp).expect("serialize set_config_option"),
+                    ));
+                }
+                "session/prompt" => {
+                    let _ = tx.send(jsonrpc_update(
+                        "remote-cat",
+                        agy_usage_update(
+                            8_000,
+                            1_048_576,
+                            json!({
+                                "inputTokens": 7_900,
+                                "outputTokens": 100,
+                                "totalTokens": 8_000
+                            }),
+                        ),
+                    ));
+                    let _ = tx.send(jsonrpc_ok(id, json!({ "stopReason": "end_turn" })));
+                }
+                _ => {
+                    let _ = tx.send(jsonrpc_err(id, -32601, "unexpected"));
+                }
+            }
+        },
+    )
+    .await?;
+
+    let token = CancellationToken::new();
+
+    // Turn 1 on gemini-4-neon learns per-model reasoning levels and context window 1_048_576.
+    let _ = push_user_message(&ctx, "in-cat-1", "first").await?;
+    let neon_model = ModelRef {
+        id: "gemini-4-neon".to_owned(),
+        provider_id: "agy".to_owned(),
+        variant: None,
+    };
+    let res1 = run_turn_on_connection(
+        &ctx,
+        &conn,
+        &token,
+        AcpTurnTarget {
+            agent_id: "apex",
+            model: &neon_model,
+            provider: "agy",
+            acp_cfg: &acp_cfg,
+            target_model: "gemini-4-neon",
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(matches!(res1, TurnOutcome::Ended));
+    assert_eq!(
+        ctx.model_catalog.window_of_for("agy", "gemini-4-neon"),
+        Some(1_048_576)
+    );
+
+    // Turn 2 switches to gemini-pro-orchestrator (no thought_level option).
+    let _ = push_user_message(&ctx, "in-cat-2", "second").await?;
+    let orch_model = ModelRef {
+        id: "gemini-pro-orchestrator".to_owned(),
+        provider_id: "agy".to_owned(),
+        variant: None,
+    };
+    let res2 = run_turn_on_connection(
+        &ctx,
+        &conn,
+        &token,
+        AcpTurnTarget {
+            agent_id: "apex",
+            model: &orch_model,
+            provider: "agy",
+            acp_cfg: &acp_cfg,
+            target_model: "gemini-pro-orchestrator",
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(matches!(res2, TurnOutcome::Ended));
+
+    let cached = ctx.model_catalog.cached();
+    let neon = cached
+        .iter()
+        .find(|m| m.provider == "agy" && m.id == "gemini-4-neon")
+        .expect("gemini-4-neon in catalog");
+    let claude = cached
+        .iter()
+        .find(|m| m.provider == "agy" && m.id == "claude-opus-5-5")
+        .expect("claude-opus-5-5 in catalog");
+    let orch = cached
+        .iter()
+        .find(|m| m.provider == "agy" && m.id == "gemini-pro-orchestrator")
+        .expect("gemini-pro-orchestrator in catalog");
+
+    let neon_efforts: Vec<&str> = neon
+        .supported_reasoning_levels
+        .iter()
+        .map(|l| l.effort.as_str())
+        .collect();
+    let claude_efforts: Vec<&str> = claude
+        .supported_reasoning_levels
+        .iter()
+        .map(|l| l.effort.as_str())
+        .collect();
+    assert_eq!(neon_efforts, vec!["low", "medium", "high", "xhigh"]);
+    assert_eq!(claude_efforts, vec!["low", "medium", "high"]);
+    assert!(orch.supported_reasoning_levels.is_empty());
+    assert_eq!(
+        neon.context,
+        Some(1_048_576),
+        "learned context window on gemini-4-neon must survive switching models"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn current_mode_update_syncs_binding_and_persists_to_acp_session() -> Result<()> {
+    let tmp = TempDir::new("mode-update");
+    let acp_cfg = acp_provider_cfg(5_000);
+    let ctx = make_drain_ctx(tmp.path(), "ses-mode-upd", "agy", acp_cfg.clone()).await?;
+
+    let conn = connect_mock_rpc(
+        "agy",
+        AgentCapabilities::new(),
+        move |method, id, _params, tx| async move {
+            match method.as_str() {
+                "session/new" => {
+                    let resp = NewSessionResponse::new(SessionId::new("remote-mode"))
+                        .modes(mode_state("auto"));
+                    let _ = tx.send(jsonrpc_ok(
+                        id,
+                        serde_json::to_value(resp).expect("serialize new_session"),
+                    ));
+                }
+                "session/prompt" => {
+                    let _ = tx.send(jsonrpc_update(
+                        "remote-mode",
+                        SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(
+                            SessionModeId::new("plan"),
+                        )),
+                    ));
+                    let _ = tx.send(jsonrpc_update(
+                        "remote-mode",
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                            TextContent::new("switched to plan"),
+                        ))),
+                    ));
+                    let _ = tx.send(jsonrpc_ok(id, json!({ "stopReason": "end_turn" })));
+                }
+                _ => {
+                    let _ = tx.send(jsonrpc_err(id, -32601, "unexpected"));
+                }
+            }
+        },
+    )
+    .await?;
+
+    let _ = push_user_message(&ctx, "in-mode-1", "enter plan mode").await?;
+    let model = ModelRef {
+        id: "default".to_owned(),
+        provider_id: "agy".to_owned(),
+        variant: None,
+    };
+    let token = CancellationToken::new();
+    let outcome = run_turn_on_connection(
+        &ctx,
+        &conn,
+        &token,
+        AcpTurnTarget {
+            agent_id: "apex",
+            model: &model,
+            provider: "agy",
+            acp_cfg: &acp_cfg,
+            target_model: "default",
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(matches!(outcome, TurnOutcome::Ended));
+
+    let binding = store::load(&ctx.db, &ctx.session_id)
+        .await?
+        .expect("acp_session binding exists");
+    assert_eq!(binding.remote_mode.as_deref(), Some("plan"));
+    assert_eq!(
+        conn.attached_session_mode("remote-mode").as_deref(),
+        Some("plan")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn forward_mcp_maps_enabled_remote_http_servers_and_respects_gates() -> Result<()> {
+    let mut mcp_cfg = ox_core::config::McpConfig::default();
+    let mut headers = BTreeMap::new();
+    headers.insert("Authorization".to_owned(), "Bearer tok".to_owned());
+    mcp_cfg.servers.insert(
+        "remote_ok".to_owned(),
+        McpServerConfig::Remote(McpRemoteConfig {
+            url: "https://mcp.example.com/rpc".to_owned(),
+            headers: Some(headers),
+            disabled: false,
+            protocol: ox_core::config::McpProtocol::Auto,
+            timeout: ox_core::config::McpTimeout::default(),
+        }),
+    );
+    mcp_cfg.servers.insert(
+        "remote_disabled".to_owned(),
+        McpServerConfig::Remote(McpRemoteConfig {
+            url: "https://disabled.example.com/rpc".to_owned(),
+            headers: None,
+            disabled: true,
+            protocol: ox_core::config::McpProtocol::Auto,
+            timeout: ox_core::config::McpTimeout::default(),
+        }),
+    );
+    mcp_cfg.servers.insert(
+        "local_stdio".to_owned(),
+        McpServerConfig::Local(McpLocalConfig {
+            command: vec!["/bin/echo".to_owned()],
+            cwd: None,
+            environment: None,
+            disabled: false,
+            protocol: ox_core::config::McpProtocol::Auto,
+            timeout: ox_core::config::McpTimeout::default(),
+        }),
+    );
+
+    let caps_http = AgentCapabilities::new().mcp_capabilities(McpCapabilities::new().http(true));
+    let caps_no_http =
+        AgentCapabilities::new().mcp_capabilities(McpCapabilities::new().http(false));
+
+    let mut cfg_enabled = acp_provider_cfg(5_000);
+    cfg_enabled.forward_mcp = true;
+    let mut cfg_disabled = acp_provider_cfg(5_000);
+    cfg_disabled.forward_mcp = false;
+
+    // Gate 1: forward_mcp = false -> empty
+    assert!(build_forwarded_mcp_servers(&cfg_disabled, &caps_http, &mcp_cfg).is_empty());
+    // Gate 2: mcpCapabilities.http = false -> empty
+    assert!(build_forwarded_mcp_servers(&cfg_enabled, &caps_no_http, &mcp_cfg).is_empty());
+    // Gate 3: both enabled -> only enabled Remote HTTP server with headers
+    let forwarded = build_forwarded_mcp_servers(&cfg_enabled, &caps_http, &mcp_cfg);
+    assert_eq!(forwarded.len(), 1);
+    let McpServer::Http(http) = &forwarded[0] else {
+        anyhow::bail!("expected McpServer::Http");
+    };
+    assert_eq!(http.name, "remote_ok");
+    assert_eq!(http.url, "https://mcp.example.com/rpc");
+    assert_eq!(http.headers.len(), 1);
+    assert_eq!(http.headers[0].name, "Authorization");
+    assert_eq!(http.headers[0].value, "Bearer tok");
+
+    // End-to-end check on `new_session` wire params via ensure_remote_session.
+    let tmp = TempDir::new("forward-mcp");
+    let mut ctx = make_drain_ctx(tmp.path(), "ses-fwd-mcp", "agy", cfg_enabled.clone()).await?;
+    let mut new_config = (*ctx.config).clone();
+    new_config.mcp = mcp_cfg;
+    ctx.config = Arc::new(new_config);
+
+    let seen_mcp: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let seen_srv = Arc::clone(&seen_mcp);
+    let conn = connect_mock_rpc("agy", caps_http, move |method, id, params, tx| {
+        let seen = Arc::clone(&seen_srv);
+        async move {
+            if method == "session/new" {
+                *seen.lock().expect("lock") = params.get("mcpServers").cloned();
+                let resp = NewSessionResponse::new(SessionId::new("remote-mcp"));
+                let _ = tx.send(jsonrpc_ok(
+                    id,
+                    serde_json::to_value(resp).expect("serialize new_session"),
+                ));
+            } else {
+                let _ = tx.send(jsonrpc_err(id, -32601, "unexpected"));
+            }
+        }
+    })
+    .await?;
+
+    let _ = ensure_remote_session(&ctx, &conn, "agy", &cfg_enabled, Duration::from_secs(2)).await?;
+    let wire_mcp = seen_mcp
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("mcpServers field sent on session/new");
+    let items = wire_mcp.as_array().expect("mcpServers array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["type"], "http");
+    assert_eq!(items[0]["name"], "remote_ok");
+    assert_eq!(items[0]["url"], "https://mcp.example.com/rpc");
+    assert_eq!(items[0]["headers"][0]["name"], "Authorization");
+    assert_eq!(items[0]["headers"][0]["value"], "Bearer tok");
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_fork_head_inherits_remote_history_and_mid_history_falls_back_to_new() -> Result<()>
+{
+    let tmp = TempDir::new("acp-fork");
+    let acp_cfg = acp_provider_cfg(5_000);
+    let parent_ctx = make_drain_ctx(tmp.path(), "ses-parent", "agy", acp_cfg.clone()).await?;
+
+    // Turn 1 on parent: user + assistant.
+    let _user1_seq = push_user_message(&parent_ctx, "in-p-1", "remember alpha").await?;
+    let mut session_caps = SessionCapabilities::new();
+    session_caps.fork = Some(SessionForkCapabilities::new());
+    let caps = AgentCapabilities::new().session_capabilities(session_caps);
+
+    let recorded_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_srv = Arc::clone(&recorded_calls);
+    let conn = connect_mock_rpc("agy", caps, move |method, id, params, tx| {
+        let calls = Arc::clone(&calls_srv);
+        async move {
+            calls
+                .lock()
+                .expect("lock")
+                .push((method.clone(), params.clone()));
+            match method.as_str() {
+                "session/new" => {
+                    let count = calls
+                        .lock()
+                        .expect("lock")
+                        .iter()
+                        .filter(|(m, _)| m == "session/new")
+                        .count();
+                    let resp =
+                        NewSessionResponse::new(SessionId::new(format!("remote-new-{count}")));
+                    let _ = tx.send(jsonrpc_ok(
+                        id,
+                        serde_json::to_value(resp).expect("serialize new_session"),
+                    ));
+                }
+                "session/fork" => {
+                    let resp = ForkSessionResponse::new(SessionId::new("remote-forked-1"));
+                    let _ = tx.send(jsonrpc_ok(
+                        id,
+                        serde_json::to_value(resp).expect("serialize fork_session"),
+                    ));
+                }
+                "session/prompt" => {
+                    let _ = tx.send(jsonrpc_ok(id, json!({ "stopReason": "end_turn" })));
+                }
+                _ => {
+                    let _ = tx.send(jsonrpc_err(id, -32601, "unexpected"));
+                }
+            }
+        }
+    })
+    .await?;
+
+    let model = ModelRef {
+        id: "default".to_owned(),
+        provider_id: "agy".to_owned(),
+        variant: None,
+    };
+    let token = CancellationToken::new();
+    let res = run_turn_on_connection(
+        &parent_ctx,
+        &conn,
+        &token,
+        AcpTurnTarget {
+            agent_id: "apex",
+            model: &model,
+            provider: "agy",
+            acp_cfg: &acp_cfg,
+            target_model: "default",
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(matches!(res, TurnOutcome::Ended));
+
+    // Find parent's assistant message id (head of parent).
+    let parent_rows =
+        crate::runner::step::rows_after_with_seq(&parent_ctx.db, "ses-parent", 0).await?;
+    let (head_seq, head_msg_id) = parent_rows
+        .iter()
+        .rev()
+        .find_map(|(seq, val)| Some((*seq, val.get("id")?.as_str()?.to_owned())))
+        .expect("parent head message");
+
+    // 1. Fork at head (Through head_msg_id) with production-shaped <fork-notice>
+    //    (InboxEnqueued(Item::Synthetic) + InboxDelivered, so the notice projects at seq > head_seq).
+    parent_ctx
+        .bus
+        .publish_fork_with_notice(
+            SessionEventData::SessionForked {
+                session_id: "ses-child-head".to_owned(),
+                parent_id: "ses-parent".to_owned(),
+                boundary: ForkBoundary::Through {
+                    message_id: head_msg_id.clone(),
+                },
+                instructions: None,
+                instruction_entries: None,
+            },
+            SessionEventData::InboxEnqueued {
+                session_id: "ses-child-head".to_owned(),
+                inbox_id: "msg_fork_notice_ses-child-head".to_owned(),
+                item: Item::Synthetic {
+                    payload: SyntheticPayload {
+                        text: "<fork-notice>\nForked at head\n</fork-notice>".to_owned(),
+                        description: Some("Fork notice".to_owned()),
+                        metadata: None,
+                    },
+                    delivery: Delivery::Steer,
+                },
+            },
+        )
+        .await?;
+    parent_ctx
+        .bus
+        .publish(SessionEventData::InboxDelivered {
+            session_id: "ses-child-head".to_owned(),
+            inbox_id: "msg_fork_notice_ses-child-head".to_owned(),
+        })
+        .await?;
+
+    let mut child_head_ctx = parent_ctx.clone();
+    child_head_ctx.session_id = "ses-child-head".to_owned();
+    let _ = push_user_message(&child_head_ctx, "in-c-1", "what was alpha?").await?;
+
+    let child_res = run_turn_on_connection(
+        &child_head_ctx,
+        &conn,
+        &token,
+        AcpTurnTarget {
+            agent_id: "apex",
+            model: &model,
+            provider: "agy",
+            acp_cfg: &acp_cfg,
+            target_model: "default",
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(matches!(child_res, TurnOutcome::Ended));
+
+    let child_binding = store::load(&parent_ctx.db, "ses-child-head")
+        .await?
+        .expect("child binding saved");
+    assert_eq!(child_binding.remote_session_id, "remote-forked-1");
+    assert!(child_binding.last_synced_seq > head_seq);
+
+    // Inspect the exact prompt blocks sent on the forked child's first turn:
+    // MUST contain <fork-notice> and "what was alpha?", and MUST NOT resend "remember alpha"!
+    let calls = recorded_calls.lock().expect("lock").clone();
+    let fork_call = calls
+        .iter()
+        .find(|(m, _)| m == "session/fork")
+        .expect("session/fork must be invoked for head fork");
+    assert_eq!(fork_call.1["sessionId"], "remote-new-1");
+
+    let child_prompt = calls
+        .iter()
+        .rev()
+        .find(|(m, p)| m == "session/prompt" && p["sessionId"] == "remote-forked-1")
+        .expect("child session/prompt call");
+    let prompt_texts: Vec<&str> = child_prompt.1["prompt"]
+        .as_array()
+        .expect("prompt blocks")
+        .iter()
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect();
+    assert!(
+        prompt_texts.iter().any(|t| t.contains("<fork-notice>")),
+        "child prompt must include <fork-notice>: {prompt_texts:?}"
+    );
+    assert!(
+        prompt_texts.iter().any(|t| t.contains("what was alpha?")),
+        "child prompt must include new user turn: {prompt_texts:?}"
+    );
+    assert!(
+        !prompt_texts.iter().any(|t| t.contains("remember alpha")),
+        "child prompt must NOT resend copied parent history: {prompt_texts:?}"
+    );
+
+    // 2. Now advance parent with Turn 2, then fork at Turn 1's head (mid-history / diverged parent).
+    //    Must fail closed and fall back to `session/new`!
+    let _ = push_user_message(&parent_ctx, "in-p-2", "parent diverged").await?;
+    let _ = run_turn_on_connection(
+        &parent_ctx,
+        &conn,
+        &token,
+        AcpTurnTarget {
+            agent_id: "apex",
+            model: &model,
+            provider: "agy",
+            acp_cfg: &acp_cfg,
+            target_model: "default",
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+
+    parent_ctx
+        .bus
+        .publish_fork_with_notice(
+            SessionEventData::SessionForked {
+                session_id: "ses-child-mid".to_owned(),
+                parent_id: "ses-parent".to_owned(),
+                boundary: ForkBoundary::Through {
+                    message_id: head_msg_id,
+                },
+                instructions: None,
+                instruction_entries: None,
+            },
+            SessionEventData::SessionSynthetic {
+                session_id: "ses-child-mid".to_owned(),
+                text: "<fork-notice>\nMid fork\n</fork-notice>".to_owned(),
+                description: Some("Fork notice".to_owned()),
+                metadata: None,
+            },
+        )
+        .await?;
+
+    let mut child_mid_ctx = parent_ctx.clone();
+    child_mid_ctx.session_id = "ses-child-mid".to_owned();
+    let (mid_binding, _, _) = ensure_remote_session(
+        &child_mid_ctx,
+        &conn,
+        "agy",
+        &acp_cfg,
+        Duration::from_secs(2),
+    )
+    .await?;
+    assert_eq!(
+        mid_binding.remote_session_id, "remote-new-2",
+        "mid-history / diverged-parent fork must fall back to session/new"
+    );
+    assert_eq!(mid_binding.last_synced_seq, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_forwards_when_advertised_and_filters_acp_notice_when_unsupported() -> Result<()> {
+    let tmp = TempDir::new("acp-compact");
+    let acp_cfg = acp_provider_cfg(5_000);
+
+    // Case 1: Agent advertises "compact" -> sends "/compact", emits CompactionStarted +
+    // CompactionEnded, and updates context window in ModelCatalog.
+    let ctx_ok = make_drain_ctx(tmp.path(), "ses-cmp-ok", "agy", acp_cfg.clone()).await?;
+    let mut bus_rx = ctx_ok.bus.subscribe();
+    let prompt_texts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let prompt_texts_srv = Arc::clone(&prompt_texts);
+
+    let conn_ok = connect_mock_rpc(
+        "agy",
+        AgentCapabilities::new(),
+        move |method, id, params, tx| {
+            let prompts = Arc::clone(&prompt_texts_srv);
+            async move {
+                match method.as_str() {
+                    "session/new" => {
+                        let resp = NewSessionResponse::new(SessionId::new("remote-cmp-ok"))
+                            .config_options(agy_all_models_config_options(
+                                "gemini-4-neon",
+                                Some(("high", &["low", "medium", "high", "xhigh"])),
+                            ));
+                        let _ = tx.send(jsonrpc_ok(
+                            id,
+                            serde_json::to_value(resp).expect("serialize new_session"),
+                        ));
+                        // Early out-of-turn available_commands_update right after session/new.
+                        let _ = tx.send(jsonrpc_update(
+                            "remote-cmp-ok",
+                            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
+                                vec![AvailableCommand::new("compact", "Compact context")],
+                            )),
+                        ));
+                    }
+                    "session/prompt" => {
+                        if let Some(first) = params["prompt"]
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(|b| b.get("text"))
+                            .and_then(Value::as_str)
+                        {
+                            prompts.lock().expect("lock").push(first.to_owned());
+                        }
+                        let _ = tx.send(jsonrpc_update(
+                            "remote-cmp-ok",
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new("Context compacted cleanly.")),
+                            )),
+                        ));
+                        let _ = tx.send(jsonrpc_update(
+                            "remote-cmp-ok",
+                            agy_usage_update(
+                                3_200,
+                                1_048_576,
+                                json!({
+                                    "inputTokens": 3_100,
+                                    "outputTokens": 100,
+                                    "totalTokens": 3_200
+                                }),
+                            ),
+                        ));
+                        let _ = tx.send(jsonrpc_ok(id, json!({ "stopReason": "end_turn" })));
+                    }
+                    _ => {
+                        let _ = tx.send(jsonrpc_err(id, -32601, "unexpected"));
+                    }
+                }
+            }
+        },
+    )
+    .await?;
+
+    let (binding_ok, _, _) =
+        ensure_remote_session(&ctx_ok, &conn_ok, "agy", &acp_cfg, Duration::from_secs(2)).await?;
+    // Poll briefly until the out-of-turn available_commands_update lands on attached state.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while conn_ok
+        .attached_session_commands(&binding_ok.remote_session_id)
+        .is_empty()
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let model = ModelRef {
+        id: "gemini-4-neon".to_owned(),
+        provider_id: "agy".to_owned(),
+        variant: None,
+    };
+    let token = CancellationToken::new();
+    let plan_ok = prepare_compact_on_connection(
+        &ctx_ok,
+        conn_ok.clone(),
+        None,
+        "gemini-4-neon".to_owned(),
+        &acp_cfg,
+        binding_ok,
+        &token,
+    )
+    .await;
+    assert!(matches!(plan_ok, Ok(AcpCompactPlan::Ready(_))));
+
+    let fold_res = run_visible_acp_plan(
+        &ctx_ok,
+        &token,
+        CompactionReason::Manual,
+        None,
+        &model,
+        plan_ok,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!(err.message))?;
+    assert_eq!(fold_res, BudgetFold::Published);
+    assert_eq!(*prompt_texts.lock().expect("lock"), vec!["/compact"]);
+    assert_eq!(
+        ctx_ok.model_catalog.window_of_for("agy", "gemini-4-neon"),
+        Some(1_048_576)
+    );
+
+    let mut saw_started = false;
+    let mut saw_ended = false;
+    while let Ok(env) = bus_rx.try_recv() {
+        match env.kind.as_str() {
+            "session.compaction.started" => saw_started = true,
+            "session.compaction.ended" => {
+                saw_ended = true;
+                assert_eq!(env.data["text"], "Context compacted cleanly.");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_started, "CompactionStarted must be published");
+    assert!(saw_ended, "CompactionEnded must be published");
+
+    // Case 2: Agent does NOT advertise "compact" -> emits SessionSynthetic with acpNotice: true,
+    // and next user turn's build_prompt_blocks MUST skip that notice!
+    let ctx_unsup = make_drain_ctx(tmp.path(), "ses-cmp-unsup", "agy", acp_cfg.clone()).await?;
+    let conn_unsup = connect_mock_rpc(
+        "agy",
+        AgentCapabilities::new(),
+        move |method, id, _params, tx| async move {
+            if method == "session/new" {
+                let resp = NewSessionResponse::new(SessionId::new("remote-cmp-unsup"));
+                let _ = tx.send(jsonrpc_ok(
+                    id,
+                    serde_json::to_value(resp).expect("serialize new_session"),
+                ));
+            } else {
+                let _ = tx.send(jsonrpc_err(id, -32601, "unexpected"));
+            }
+        },
+    )
+    .await?;
+
+    let (binding_unsup, _, _) = ensure_remote_session(
+        &ctx_unsup,
+        &conn_unsup,
+        "agy",
+        &acp_cfg,
+        Duration::from_secs(2),
+    )
+    .await?;
+    let plan_unsup = prepare_compact_on_connection(
+        &ctx_unsup,
+        conn_unsup.clone(),
+        None,
+        "gemini-4-neon".to_owned(),
+        &acp_cfg,
+        binding_unsup,
+        &token,
+    )
+    .await;
+    assert!(matches!(plan_unsup, Ok(AcpCompactPlan::Unsupported)));
+
+    let unsup_res = run_visible_acp_plan(
+        &ctx_unsup,
+        &token,
+        CompactionReason::Manual,
+        None,
+        &model,
+        plan_unsup,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!(err.message))?;
+    assert_eq!(unsup_res, BudgetFold::Skipped);
+
+    let _ = push_user_message(&ctx_unsup, "in-unsup-1", "real user prompt").await?;
+    let (blocks, _) = build_prompt_blocks(&ctx_unsup, 0, &PromptCapabilities::new()).await?;
+    let texts: Vec<&str> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["real user prompt"],
+        "acpNotice synthetic row must never be forwarded to the external ACP agent"
+    );
+    Ok(())
+}
+
+#[test]
+fn attachment_to_block_maps_image_audio_text_blob_and_capability_fallbacks() {
+    let full_caps = PromptCapabilities::new()
+        .image(true)
+        .audio(true)
+        .embedded_context(true);
+    let no_caps = PromptCapabilities::new();
+
+    let image_file = FileAttachment {
+        data: Arc::from("iVBORw0KGgo="),
+        mime: "image/png".to_owned(),
+        source: FileSource::Inline,
+        name: Some("shot.png".to_owned()),
+        description: None,
+        mention: None,
+    };
+    assert!(matches!(
+        attachment_to_block(&image_file, &full_caps),
+        Some(ContentBlock::Image(img)) if img.mime_type == "image/png" && img.data == "iVBORw0KGgo="
+    ));
+    assert!(matches!(
+        attachment_to_block(&image_file, &no_caps),
+        Some(ContentBlock::Text(t)) if t.text.contains("[attached file: shot.png (image/png)]")
+    ));
+
+    let audio_file = FileAttachment {
+        data: Arc::from("UklGRg=="),
+        mime: "audio/wav".to_owned(),
+        source: FileSource::Inline,
+        name: Some("clip.wav".to_owned()),
+        description: None,
+        mention: None,
+    };
+    assert!(matches!(
+        attachment_to_block(&audio_file, &full_caps),
+        Some(ContentBlock::Audio(aud)) if aud.mime_type == "audio/wav" && aud.data == "UklGRg=="
+    ));
+    assert!(matches!(
+        attachment_to_block(&audio_file, &no_caps),
+        Some(ContentBlock::Text(t)) if t.text.contains("[attached file: clip.wav (audio/wav)]")
+    ));
+
+    let text_b64 = base64::engine::general_purpose::STANDARD.encode("hello json {\"a\":1}");
+    let text_file = FileAttachment {
+        data: Arc::from(text_b64),
+        mime: "application/json".to_owned(),
+        source: FileSource::Uri {
+            uri: "file:///tmp/data.json".to_owned(),
+        },
+        name: Some("data.json".to_owned()),
+        description: None,
+        mention: None,
+    };
+    match attachment_to_block(&text_file, &full_caps) {
+        Some(ContentBlock::Resource(res)) => match res.resource {
+            EmbeddedResourceResource::TextResourceContents(text) => {
+                assert_eq!(text.text, "hello json {\"a\":1}");
+                assert_eq!(text.uri, "file:///tmp/data.json");
+                assert_eq!(text.mime_type.as_deref(), Some("application/json"));
+            }
+            other => panic!("expected TextResourceContents, got {other:?}"),
+        },
+        other => panic!("expected ContentBlock::Resource, got {other:?}"),
+    }
+    assert!(matches!(
+        attachment_to_block(&text_file, &no_caps),
+        Some(ContentBlock::Text(t))
+            if t.text.contains("[attached file: file:///tmp/data.json (application/json)]")
+    ));
+
+    let bin_b64 = base64::engine::general_purpose::STANDARD.encode([0x25, 0x50, 0x44, 0x46, 0xff]);
+    let bin_file = FileAttachment {
+        data: Arc::from(bin_b64.clone()),
+        mime: "application/pdf".to_owned(),
+        source: FileSource::Inline,
+        name: Some("report.pdf".to_owned()),
+        description: None,
+        mention: None,
+    };
+    match attachment_to_block(&bin_file, &full_caps) {
+        Some(ContentBlock::Resource(res)) => match res.resource {
+            EmbeddedResourceResource::BlobResourceContents(blob) => {
+                assert_eq!(blob.blob, bin_b64);
+                assert_eq!(blob.uri, "file:///report.pdf");
+                assert_eq!(blob.mime_type.as_deref(), Some("application/pdf"));
+            }
+            other => panic!("expected BlobResourceContents, got {other:?}"),
+        },
+        other => panic!("expected ContentBlock::Resource, got {other:?}"),
+    }
+    assert!(matches!(
+        attachment_to_block(&bin_file, &no_caps),
+        Some(ContentBlock::Text(t)) if t.text.contains("[attached file: report.pdf (application/pdf)]")
+    ));
+}
+
+#[tokio::test]
+async fn generate_on_acp_session_fails_fast_without_http_call() -> Result<()> {
+    let tmp = TempDir::new("generate-acp");
+    let acp_cfg = acp_provider_cfg(5_000);
+
+    let mut config = Config::default();
+    config.magic_context.enabled = false;
+    config.magic_context.dreamer_enabled = false;
+    config.llm.providers.insert(
+        "agy".to_owned(),
+        ProviderConfig {
+            base_url: String::new(),
+            api_key: None,
+            protocol: Some(Protocol::Acp),
+            limits: Default::default(),
+        },
+    );
+    config.llm.acp_providers.insert("agy".to_owned(), acp_cfg);
+    config.llm.models.insert(
+        "aliased-agy".to_owned(),
+        ModelRouteConfig {
+            candidates: vec![CandidateConfig {
+                provider: "agy".to_owned(),
+                model: "gemini-4-neon".to_owned(),
+            }],
+        },
+    );
+    let config = Arc::new(config);
+
+    let db = Db::open_in_memory().await?;
+    let bus = EventBus::new(db.clone());
+    let chat: Arc<dyn Chat> = Arc::new(EndpointRouter::from_config(&config.llm)?);
+    let model_catalog = ModelCatalog::new(&config.llm);
+    let acp_permissions = Arc::new(AcpPermissionBridge::new());
+    let acp = Arc::new(AcpHub::new(
+        tmp.path().to_path_buf(),
+        config.llm.acp_providers.clone(),
+        None,
+    ));
+
+    let runner = Runner::from_parts(RunnerParts {
+        config,
+        directory: tmp.path().to_path_buf(),
+        db: db.clone(),
+        bus: bus.clone(),
+        chat,
+        tools: Arc::new(ToolRegistry::new()),
+        model_catalog,
+        mcp: Arc::new(ox_mcp::Hub::empty()),
+        acp,
+        acp_permissions,
+        embedder: None,
+        home: tmp.path().to_path_buf(),
+    });
+
+    // Direct ACP provider session.
+    bus.publish(SessionEventData::SessionCreated {
+        session_id: "ses-gen-direct".to_owned(),
+        project_id: "proj-1".to_owned(),
+        location: LocationRef {
+            directory: tmp.path().display().to_string(),
+            workspace_id: None,
+        },
+        subpath: None,
+        parent_id: None,
+        slug: "gen-direct".to_owned(),
+        title: None,
+        agent: Some("apex".to_owned()),
+        model: Some(ModelRef {
+            id: "gemini-4-neon".to_owned(),
+            provider_id: "agy".to_owned(),
+            variant: None,
+        }),
+        metadata: None,
+        permissions: None,
+        version: "1".to_owned(),
+    })
+    .await?;
+
+    let err_direct = runner
+        .generate("ses-gen-direct", "quick question")
+        .await
+        .expect_err("generate on direct ACP session must fail fast");
+    assert!(
+        err_direct
+            .to_string()
+            .contains("session.generate (/btw) is not supported for external ACP provider `agy`"),
+        "unexpected error: {err_direct:#}"
+    );
+
+    // Explicitly routed logical model pointing to ACP provider.
+    bus.publish(SessionEventData::SessionCreated {
+        session_id: "ses-gen-routed".to_owned(),
+        project_id: "proj-1".to_owned(),
+        location: LocationRef {
+            directory: tmp.path().display().to_string(),
+            workspace_id: None,
+        },
+        subpath: None,
+        parent_id: None,
+        slug: "gen-routed".to_owned(),
+        title: None,
+        agent: Some("apex".to_owned()),
+        model: Some(ModelRef {
+            id: "aliased-agy".to_owned(),
+            provider_id: "agy".to_owned(),
+            variant: None,
+        }),
+        metadata: None,
+        permissions: None,
+        version: "1".to_owned(),
+    })
+    .await?;
+
+    let err_routed = runner
+        .generate("ses-gen-routed", "quick question")
+        .await
+        .expect_err("generate on ACP-routed session must fail fast");
+    assert!(
+        err_routed
+            .to_string()
+            .contains("session.generate (/btw) is not supported for external ACP provider `agy`"),
+        "unexpected error: {err_routed:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fork_eligibility_fails_closed_on_zero_watermark_unsynced_turn_and_running_assistant()
+-> Result<()> {
+    let tmp = TempDir::new("fork-fail-closed");
+    let acp_cfg = acp_provider_cfg(5_000);
+    let cwd_str = tmp.path().to_string_lossy().into_owned();
+
+    let mut session_caps = SessionCapabilities::new();
+    session_caps.fork = Some(SessionForkCapabilities::new());
+    let caps = AgentCapabilities::new().session_capabilities(session_caps);
+
+    let methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let methods_srv = Arc::clone(&methods);
+    let next_id = Arc::new(AtomicUsize::new(0));
+    let next_id_srv = Arc::clone(&next_id);
+    let conn = connect_mock_rpc("agy", caps, move |method, id, _params, tx| {
+        let methods = Arc::clone(&methods_srv);
+        let next_id = Arc::clone(&next_id_srv);
+        async move {
+            methods.lock().expect("lock").push(method.clone());
+            if method == "session/new" {
+                let n = next_id.fetch_add(1, Ordering::AcqRel) + 1;
+                let resp = NewSessionResponse::new(SessionId::new(format!("remote-fallback-{n}")));
+                let _ = tx.send(jsonrpc_ok(
+                    id,
+                    serde_json::to_value(resp).expect("serialize new_session"),
+                ));
+            } else {
+                let _ = tx.send(jsonrpc_err(id, -32601, "session/fork must not be called"));
+            }
+        }
+    })
+    .await?;
+
+    // Case A: parent has an ACP binding with last_synced_seq == 0 and an unsynced user message.
+    let parent_zero = make_drain_ctx(tmp.path(), "ses-p-zero", "agy", acp_cfg.clone()).await?;
+    let _ = push_user_message(&parent_zero, "in-zero-1", "unsynced first prompt").await?;
+    store::upsert(
+        &parent_zero.db,
+        &AcpSessionBinding {
+            session_id: "ses-p-zero".to_owned(),
+            provider: "agy".to_owned(),
+            remote_session_id: "remote-empty-parent".to_owned(),
+            cwd: cwd_str.clone(),
+            remote_model: None,
+            remote_mode: None,
+            capabilities_json: None,
+            last_synced_seq: 0,
+        },
+    )
+    .await?;
+    let zero_rows =
+        crate::runner::step::rows_after_with_seq(&parent_zero.db, "ses-p-zero", 0).await?;
+    let zero_msg_id = zero_rows
+        .last()
+        .and_then(|(_, val)| val.get("id").and_then(Value::as_str))
+        .expect("parent user message")
+        .to_owned();
+    parent_zero
+        .bus
+        .publish(SessionEventData::SessionForked {
+            session_id: "ses-c-zero".to_owned(),
+            parent_id: "ses-p-zero".to_owned(),
+            boundary: ForkBoundary::Through {
+                message_id: zero_msg_id,
+            },
+            instructions: None,
+            instruction_entries: None,
+        })
+        .await?;
+    assert!(
+        store::load_fork_eligible_head(&parent_zero.db, "ses-c-zero", "agy", &cwd_str)
+            .await?
+            .is_none(),
+        "parent with last_synced_seq == 0 must fail closed"
+    );
+    let mut child_zero = parent_zero.clone();
+    child_zero.session_id = "ses-c-zero".to_owned();
+    let (b_zero, _, _) =
+        ensure_remote_session(&child_zero, &conn, "agy", &acp_cfg, Duration::from_secs(2)).await?;
+    assert_eq!(b_zero.remote_session_id, "remote-fallback-1");
+    assert_eq!(b_zero.last_synced_seq, 0);
+
+    // Case B: parent synced turn 1 (last_synced_seq == seq1), then has an unsynced user turn
+    // in (parent.last_synced_seq, copied_seq] -> must fail closed and fall back to new_session.
+    let parent_unsynced =
+        make_drain_ctx(tmp.path(), "ses-p-unsynced", "agy", acp_cfg.clone()).await?;
+    let seq1 = push_user_message(&parent_unsynced, "in-u-1", "synced turn").await?;
+    store::upsert(
+        &parent_unsynced.db,
+        &AcpSessionBinding {
+            session_id: "ses-p-unsynced".to_owned(),
+            provider: "agy".to_owned(),
+            remote_session_id: "remote-parent-u".to_owned(),
+            cwd: cwd_str.clone(),
+            remote_model: None,
+            remote_mode: None,
+            capabilities_json: None,
+            last_synced_seq: seq1,
+        },
+    )
+    .await?;
+    let _seq2 = push_user_message(&parent_unsynced, "in-u-2", "unsynced turn two").await?;
+    let unsynced_rows =
+        crate::runner::step::rows_after_with_seq(&parent_unsynced.db, "ses-p-unsynced", 0).await?;
+    let unsynced_msg_id = unsynced_rows
+        .last()
+        .and_then(|(_, val)| val.get("id").and_then(Value::as_str))
+        .expect("unsynced user message")
+        .to_owned();
+    parent_unsynced
+        .bus
+        .publish(SessionEventData::SessionForked {
+            session_id: "ses-c-unsynced".to_owned(),
+            parent_id: "ses-p-unsynced".to_owned(),
+            boundary: ForkBoundary::Through {
+                message_id: unsynced_msg_id,
+            },
+            instructions: None,
+            instruction_entries: None,
+        })
+        .await?;
+    assert!(
+        store::load_fork_eligible_head(&parent_unsynced.db, "ses-c-unsynced", "agy", &cwd_str)
+            .await?
+            .is_none(),
+        "unsynced user row in (last_synced_seq, copied_seq] must fail closed"
+    );
+    let mut child_unsynced = parent_unsynced.clone();
+    child_unsynced.session_id = "ses-c-unsynced".to_owned();
+    let (b_unsynced, _, _) = ensure_remote_session(
+        &child_unsynced,
+        &conn,
+        "agy",
+        &acp_cfg,
+        Duration::from_secs(2),
+    )
+    .await?;
+    assert_eq!(b_unsynced.remote_session_id, "remote-fallback-2");
+    assert_eq!(b_unsynced.last_synced_seq, 0);
+
+    // Case C: parent has a running (unsettled) assistant row (`time.completed` is null) at head
+    // -> must fail closed and fall back to new_session.
+    let parent_running =
+        make_drain_ctx(tmp.path(), "ses-p-running", "agy", acp_cfg.clone()).await?;
+    let run_seq = push_user_message(&parent_running, "in-r-1", "in-flight turn").await?;
+    store::upsert(
+        &parent_running.db,
+        &AcpSessionBinding {
+            session_id: "ses-p-running".to_owned(),
+            provider: "agy".to_owned(),
+            remote_session_id: "remote-parent-r".to_owned(),
+            cwd: cwd_str.clone(),
+            remote_model: None,
+            remote_mode: None,
+            capabilities_json: None,
+            last_synced_seq: run_seq,
+        },
+    )
+    .await?;
+    parent_running
+        .bus
+        .publish(SessionEventData::StepStarted {
+            session_id: "ses-p-running".to_owned(),
+            assistant_message_id: "msg-running-head".to_owned(),
+            agent: "apex".to_owned(),
+            model: ModelRef {
+                id: "default".to_owned(),
+                provider_id: "agy".to_owned(),
+                variant: None,
+            },
+            snapshot: None,
+            started: 1_000,
+        })
+        .await?;
+    parent_running
+        .bus
+        .publish(SessionEventData::SessionForked {
+            session_id: "ses-c-running".to_owned(),
+            parent_id: "ses-p-running".to_owned(),
+            boundary: ForkBoundary::Through {
+                message_id: "msg-running-head".to_owned(),
+            },
+            instructions: None,
+            instruction_entries: None,
+        })
+        .await?;
+    assert!(
+        store::load_fork_eligible_head(&parent_running.db, "ses-c-running", "agy", &cwd_str)
+            .await?
+            .is_none(),
+        "running assistant row at head must fail closed"
+    );
+    let mut child_running = parent_running.clone();
+    child_running.session_id = "ses-c-running".to_owned();
+    let (b_running, _, _) = ensure_remote_session(
+        &child_running,
+        &conn,
+        "agy",
+        &acp_cfg,
+        Duration::from_secs(2),
+    )
+    .await?;
+    assert_eq!(b_running.remote_session_id, "remote-fallback-3");
+    assert_eq!(b_running.last_synced_seq, 0);
+
+    assert_eq!(
+        *methods.lock().expect("lock"),
+        vec!["session/new", "session/new", "session/new"],
+        "none of the ineligible forks may call session/fork"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepare_compact_failure_emits_compaction_failed_and_cold_reattach_waits_for_commands()
+-> Result<()> {
+    let tmp = TempDir::new("compact-err-and-cold");
+    let acp_cfg = acp_provider_cfg(5_000);
+    let cwd_str = tmp.path().to_string_lossy().into_owned();
+    let model = ModelRef {
+        id: "gemini-4-neon".to_owned(),
+        provider_id: "agy".to_owned(),
+        variant: None,
+    };
+    let token = CancellationToken::new();
+
+    let mut session_caps = SessionCapabilities::new();
+    session_caps.resume = Some(SessionResumeCapabilities::new());
+    let caps = AgentCapabilities::new().session_capabilities(session_caps);
+
+    // Case 1: prepare_compact_on_connection returns Err (resume returns -32603) ->
+    // run_visible_acp_plan MUST publish session.compaction.failed rather than swallowing it.
+    let ctx_err = make_drain_ctx(tmp.path(), "ses-cmp-err", "agy", acp_cfg.clone()).await?;
+    let mut bus_rx = ctx_err.bus.subscribe();
+    let binding_err = AcpSessionBinding {
+        session_id: "ses-cmp-err".to_owned(),
+        provider: "agy".to_owned(),
+        remote_session_id: "remote-cmp-err".to_owned(),
+        cwd: cwd_str.clone(),
+        remote_model: Some("gemini-4-neon".to_owned()),
+        remote_mode: None,
+        capabilities_json: None,
+        last_synced_seq: 1,
+    };
+    store::upsert(&ctx_err.db, &binding_err).await?;
+
+    let conn_err = connect_mock_rpc(
+        "agy",
+        caps.clone(),
+        move |method, id, _params, tx| async move {
+            if method == "session/resume" {
+                let _ = tx.send(jsonrpc_err(id, -32603, "remote storage unavailable"));
+            } else {
+                let _ = tx.send(jsonrpc_err(id, -32601, "unexpected"));
+            }
+        },
+    )
+    .await?;
+
+    let plan_err = prepare_compact_on_connection(
+        &ctx_err,
+        conn_err,
+        None,
+        "gemini-4-neon".to_owned(),
+        &acp_cfg,
+        binding_err,
+        &token,
+    )
+    .await;
+    assert!(plan_err.is_err());
+
+    let res_err = run_visible_acp_plan(
+        &ctx_err,
+        &token,
+        CompactionReason::Manual,
+        None,
+        &model,
+        plan_err,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!(err.message))?;
+    assert_eq!(res_err, BudgetFold::Failed);
+
+    let mut saw_failed_msg: Option<String> = None;
+    while let Ok(env) = bus_rx.try_recv() {
+        if env.kind == "session.compaction.failed" {
+            saw_failed_msg = env.data["error"]["message"].as_str().map(str::to_owned);
+        }
+    }
+    let failed_msg = saw_failed_msg.expect("session.compaction.failed must be published");
+    assert!(
+        failed_msg.contains("remote storage unavailable"),
+        "CompactionFailed error must surface prepare failure: {failed_msg}"
+    );
+
+    // Case 2: Cold reattach (`session/resume`) where `AvailableCommandsUpdate` arrives
+    // shortly after the response frame -> bounded wait observes "compact" and returns Ready.
+    let ctx_cold = make_drain_ctx(tmp.path(), "ses-cmp-cold", "agy", acp_cfg.clone()).await?;
+    let binding_cold = AcpSessionBinding {
+        session_id: "ses-cmp-cold".to_owned(),
+        provider: "agy".to_owned(),
+        remote_session_id: "remote-cmp-cold".to_owned(),
+        cwd: cwd_str,
+        remote_model: Some("gemini-4-neon".to_owned()),
+        remote_mode: None,
+        capabilities_json: None,
+        last_synced_seq: 1,
+    };
+    store::upsert(&ctx_cold.db, &binding_cold).await?;
+
+    let conn_cold = connect_mock_rpc("agy", caps, move |method, id, _params, tx| async move {
+        if method == "session/resume" {
+            let resp = ResumeSessionResponse::new();
+            let _ = tx.send(jsonrpc_ok(
+                id,
+                serde_json::to_value(resp).expect("serialize resume"),
+            ));
+            // Trailing AvailableCommandsUpdate arrives 25ms after resume response.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = tx.send(jsonrpc_update(
+                "remote-cmp-cold",
+                SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
+                    AvailableCommand::new("compact", "Compact context"),
+                ])),
+            ));
+        } else {
+            let _ = tx.send(jsonrpc_err(id, -32601, "unexpected"));
+        }
+    })
+    .await?;
+
+    let plan_cold = prepare_compact_on_connection(
+        &ctx_cold,
+        conn_cold,
+        None,
+        "gemini-4-neon".to_owned(),
+        &acp_cfg,
+        binding_cold,
+        &token,
+    )
+    .await;
+    assert!(
+        matches!(plan_cold, Ok(AcpCompactPlan::Ready(_))),
+        "cold reattach must wait briefly for trailing AvailableCommandsUpdate"
+    );
     Ok(())
 }

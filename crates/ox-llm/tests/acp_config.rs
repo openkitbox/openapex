@@ -820,3 +820,311 @@ command = ["agy", "acp", "--stdio"]
     server.join().expect("mock HTTP server thread finished");
     Ok(())
 }
+
+fn acp_entry_with_reasoning(
+    provider: &str,
+    id: &str,
+    name: Option<&str>,
+    levels: &[&str],
+) -> ModelEntry {
+    let mut entry = acp_entry(provider, id, name);
+    entry.reasoning = !levels.is_empty();
+    entry.supported_reasoning_levels = levels
+        .iter()
+        .map(|effort| ReasoningLevel {
+            effort: (*effort).to_owned(),
+        })
+        .collect();
+    entry
+}
+
+#[tokio::test]
+async fn acp_static_model_context_deserializes_and_wins_over_runtime_context() -> Result<()> {
+    let raw = r#"
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+probe_models = true
+
+[[providers.agy.models]]
+id = "gemini-4-neon"
+name = "Gemini 4 Neon"
+context = 1048576
+
+[[providers.agy.models]]
+id = "static-zero"
+context = 0
+
+[[providers.agy.models]]
+id = "static-only"
+context = 500000
+"#;
+    let config: LlmConfig = toml::from_str(raw)?;
+    config.validate()?;
+
+    let acp = config.acp_provider("agy").expect("agy acp config");
+    assert_eq!(acp.models.len(), 3);
+    assert_eq!(acp.models[0].context, Some(1_048_576));
+    assert_eq!(acp.models[1].context, Some(0));
+    assert_eq!(acp.models[2].context, Some(500_000));
+
+    let catalog = ModelCatalog::new_with_discovery(
+        &config,
+        Some(Arc::new(FakeDiscovery {
+            result: Ok(vec![
+                acp_entry("agy", "gemini-4-neon", Some("Discovered Neon")),
+                acp_entry("agy", "static-zero", None),
+                acp_entry("agy", "claude-opus-5-5", Some("Claude Opus 5.5")),
+            ]),
+        })),
+    );
+    catalog.refresh().await?;
+
+    assert_eq!(
+        catalog.window_of_for("agy", "gemini-4-neon"),
+        Some(1_048_576)
+    );
+    assert_eq!(catalog.window_of_for("agy", "static-zero"), None);
+    assert_eq!(catalog.window_of_for("agy", "static-only"), Some(500_000));
+    assert_eq!(catalog.window_of_for("agy", "claude-opus-5-5"), None);
+
+    // Explicit positive static context takes precedence over runtime updates.
+    assert!(!catalog.update_provider_model_context("agy", "gemini-4-neon", 2_000_000));
+    assert_eq!(
+        catalog.window_of_for("agy", "gemini-4-neon"),
+        Some(1_048_576)
+    );
+
+    // Non-positive static context does not block runtime learning.
+    assert!(catalog.update_provider_model_context("agy", "static-zero", 256_000));
+    assert_eq!(catalog.window_of_for("agy", "static-zero"), Some(256_000));
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_provider_model_context_tracks_changes_and_rejects_non_positive() -> Result<()> {
+    let raw = r#"
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+"#;
+    let config: LlmConfig = toml::from_str(raw)?;
+    config.validate()?;
+
+    let catalog = ModelCatalog::new_with_discovery(
+        &config,
+        Some(Arc::new(FakeDiscovery {
+            result: Ok(vec![
+                acp_entry("agy", "gemini-4-neon", Some("Gemini 4 Neon")),
+                acp_entry("agy", "claude-opus-5-5", Some("Claude Opus 5.5")),
+            ]),
+        })),
+    );
+    catalog.refresh().await?;
+
+    assert_eq!(catalog.window_of_for("agy", "gemini-4-neon"), None);
+    assert!(!catalog.update_provider_model_context("agy", "gemini-4-neon", 0));
+    assert!(!catalog.update_provider_model_context("agy", "gemini-4-neon", -4096));
+    assert_eq!(catalog.window_of_for("agy", "gemini-4-neon"), None);
+
+    assert!(catalog.update_provider_model_context("agy", "gemini-4-neon", 1_048_576));
+    assert_eq!(
+        catalog.window_of_for("agy", "gemini-4-neon"),
+        Some(1_048_576)
+    );
+    assert_eq!(catalog.window_of_for("agy", "claude-opus-5-5"), None);
+
+    // Duplicate value reports no change.
+    assert!(!catalog.update_provider_model_context("agy", "gemini-4-neon", 1_048_576));
+
+    // Updated value reports change and updates window_of_for.
+    assert!(catalog.update_provider_model_context("agy", "gemini-4-neon", 1_000_000));
+    assert_eq!(
+        catalog.window_of_for("agy", "gemini-4-neon"),
+        Some(1_000_000)
+    );
+    Ok(())
+}
+
+#[test]
+fn merge_provider_options_partial_preserves_other_models_reasoning_and_context() -> Result<()> {
+    let raw = r#"
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+"#;
+    let config: LlmConfig = toml::from_str(raw)?;
+    config.validate()?;
+
+    let catalog = ModelCatalog::new(&config);
+    catalog.merge_provider_options(
+        "agy",
+        None,
+        vec![
+            acp_entry_with_reasoning(
+                "agy",
+                "gemini-4-neon",
+                Some("Gemini 4 Neon"),
+                &["low", "medium", "high", "xhigh"],
+            ),
+            acp_entry_with_reasoning(
+                "agy",
+                "claude-opus-5-5",
+                Some("Claude Opus 5.5"),
+                &["low", "medium", "high"],
+            ),
+            acp_entry_with_reasoning(
+                "agy",
+                "gemini-pro-orchestrator",
+                Some("Gemini Pro Orchestrator"),
+                &["low"],
+            ),
+        ],
+        true,
+    );
+    assert!(catalog.update_provider_model_context("agy", "gemini-4-neon", 1_048_576));
+    assert!(catalog.update_provider_model_context("agy", "claude-opus-5-5", 1_000_000));
+    assert!(catalog.update_provider_model_context("agy", "gemini-pro-orchestrator", 1_048_576));
+
+    let mut updated_neon = acp_entry("agy", "gemini-4-neon", Some("Gemini 4 Neon v2"));
+    updated_neon.input_modalities = vec!["text".to_owned(), "image".to_owned(), "audio".to_owned()];
+
+    catalog.merge_provider_options(
+        "agy",
+        Some("gemini-pro-orchestrator"),
+        vec![
+            updated_neon,
+            acp_entry("agy", "claude-opus-5-5", Some("Claude Opus 5.5")),
+            acp_entry(
+                "agy",
+                "gemini-pro-orchestrator",
+                Some("Gemini Pro Orchestrator"),
+            ),
+            acp_entry("agy", "gemini-4-flash", Some("Gemini 4 Flash")),
+        ],
+        false,
+    );
+
+    let entries = catalog.cached();
+    assert_eq!(entries.len(), 4);
+
+    let neon = entries
+        .iter()
+        .find(|entry| entry.id == "gemini-4-neon")
+        .expect("gemini-4-neon present");
+    assert_eq!(neon.name.as_deref(), Some("Gemini 4 Neon v2"));
+    assert_eq!(neon.input_modalities, vec!["text", "image", "audio"]);
+    assert!(neon.reasoning);
+    let neon_levels: Vec<&str> = neon
+        .supported_reasoning_levels
+        .iter()
+        .map(|level| level.effort.as_str())
+        .collect();
+    assert_eq!(neon_levels, vec!["low", "medium", "high", "xhigh"]);
+    assert_eq!(neon.context, Some(1_048_576));
+
+    let opus = entries
+        .iter()
+        .find(|entry| entry.id == "claude-opus-5-5")
+        .expect("claude-opus-5-5 present");
+    assert!(opus.reasoning);
+    let opus_levels: Vec<&str> = opus
+        .supported_reasoning_levels
+        .iter()
+        .map(|level| level.effort.as_str())
+        .collect();
+    assert_eq!(opus_levels, vec!["low", "medium", "high"]);
+    assert_eq!(opus.context, Some(1_000_000));
+
+    let orchestrator = entries
+        .iter()
+        .find(|entry| entry.id == "gemini-pro-orchestrator")
+        .expect("gemini-pro-orchestrator present");
+    assert!(!orchestrator.reasoning);
+    assert!(orchestrator.supported_reasoning_levels.is_empty());
+    assert_eq!(orchestrator.context, Some(1_048_576));
+
+    assert!(entries.iter().any(|entry| entry.id == "gemini-4-flash"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn blocking_refresh_preserves_learned_acp_context_windows() -> Result<()> {
+    let raw = r#"
+[providers.agy]
+protocol = "acp"
+command = ["agy", "acp", "--stdio"]
+"#;
+    let config: LlmConfig = toml::from_str(raw)?;
+    config.validate()?;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let catalog = ModelCatalog::new_with_discovery(
+        &config,
+        Some(Arc::new(SequenceDiscovery::new(
+            Arc::clone(&calls),
+            vec![
+                DiscoveryStep {
+                    delay: Duration::ZERO,
+                    result: Ok(vec![
+                        acp_entry("agy", "gemini-4-neon", Some("Gemini 4 Neon")),
+                        acp_entry("agy", "claude-opus-5-5", Some("Claude Opus 5.5")),
+                    ]),
+                },
+                DiscoveryStep {
+                    delay: Duration::ZERO,
+                    result: Ok(vec![
+                        acp_entry("agy", "gemini-4-neon", Some("Gemini 4 Neon")),
+                        acp_entry("agy", "claude-opus-5-5", Some("Claude Opus 5.5")),
+                    ]),
+                },
+                DiscoveryStep {
+                    delay: Duration::ZERO,
+                    result: Ok(vec![
+                        acp_entry("agy", "gemini-4-neon", Some("Gemini 4 Neon")),
+                        acp_entry("agy", "claude-opus-5-5", Some("Claude Opus 5.5")),
+                    ]),
+                },
+            ],
+        ))),
+    );
+
+    catalog.refresh().await?;
+    assert!(catalog.update_provider_model_context("agy", "gemini-4-neon", 1_048_576));
+    assert!(catalog.update_provider_model_context("agy", "claude-opus-5-5", 1_000_000));
+
+    // Blocking refresh replaces acp_entries from probe output; learned contexts
+    // must survive.
+    catalog.refresh().await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        catalog.window_of_for("agy", "gemini-4-neon"),
+        Some(1_048_576)
+    );
+    assert_eq!(
+        catalog.window_of_for("agy", "claude-opus-5-5"),
+        Some(1_000_000)
+    );
+
+    // Also verify survival when live_acp is populated before a blocking refresh.
+    catalog.merge_provider_options(
+        "agy",
+        Some("gemini-4-neon"),
+        vec![
+            acp_entry_with_reasoning("agy", "gemini-4-neon", Some("Gemini 4 Neon"), &["high"]),
+            acp_entry("agy", "claude-opus-5-5", Some("Claude Opus 5.5")),
+        ],
+        false,
+    );
+    catalog.refresh().await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        catalog.window_of_for("agy", "gemini-4-neon"),
+        Some(1_048_576)
+    );
+    assert_eq!(
+        catalog.window_of_for("agy", "claude-opus-5-5"),
+        Some(1_000_000)
+    );
+    Ok(())
+}

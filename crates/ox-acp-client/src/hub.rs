@@ -22,7 +22,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::connection::{
-    AcpConnection, AcpError, DiscoveredConfig, PermissionHandler, discover_from_config_options,
+    AcpConnection, AcpError, DiscoveredConfig, PermissionHandler, discover_from_session_options,
 };
 
 /// Backoff cap between repeated spawn failures.
@@ -455,11 +455,20 @@ impl AcpHub {
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| self.inner.default_cwd.clone());
-        let response = conn.new_session(probe_cwd, None, req_timeout).await?;
+        let response = conn
+            .new_session(probe_cwd, None, Vec::new(), req_timeout)
+            .await?;
         let discovered = response
             .config_options
             .as_deref()
-            .map(|opts| discover_from_config_options(provider, opts))
+            .map(|opts| {
+                discover_from_session_options(
+                    provider,
+                    opts,
+                    &response.available_models,
+                    Some(&conn.capabilities().prompt_capabilities),
+                )
+            })
             .unwrap_or_default();
 
         // Best-effort cleanup of the ephemeral probe session.
@@ -474,6 +483,7 @@ impl AcpHub {
                 "failed to close ACP probe session"
             );
         }
+        conn.mark_session_detached(response.session_id.0.as_ref());
         if cfg.process_mode == AcpProcessMode::PerSession {
             self.shutdown_session_process(provider, "__probe__").await;
         }

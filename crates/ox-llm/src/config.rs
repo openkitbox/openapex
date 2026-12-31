@@ -199,6 +199,9 @@ pub struct AcpModelConfig {
     /// Optional reasoning effort levels.
     #[serde(default)]
     pub reasoning: Vec<String>,
+    /// Optional static context window in tokens.
+    #[serde(default)]
+    pub context: Option<i64>,
 }
 
 /// How ox shares its built-in prompts and `AGENTS.md` instructions with an

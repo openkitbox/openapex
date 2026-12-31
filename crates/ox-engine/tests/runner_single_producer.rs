@@ -916,6 +916,7 @@ async fn run_acp_permission_case(
                 id: "default".to_owned(),
                 name: None,
                 reasoning: Vec::new(),
+                context: None,
             }],
         },
     );

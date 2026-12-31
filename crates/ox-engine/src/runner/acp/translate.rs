@@ -44,6 +44,52 @@ pub(crate) struct TranslatedUpdate {
     pub events: Vec<SessionEventData>,
     /// Updated ACP `configOptions`, if the agent announced a change.
     pub config_options: Option<Vec<SessionConfigOption>>,
+    /// Reported context window size in tokens (`UsageUpdate.size > 0`).
+    pub context_window: Option<i64>,
+    /// Updated session mode id, if the agent announced a mode change.
+    pub current_mode: Option<String>,
+    /// Updated slash command names, if the agent announced available commands.
+    pub available_commands: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RawUsageSnapshot {
+    input: i64,
+    output: i64,
+    reasoning: i64,
+    reasoning_reported: bool,
+    cache_read: i64,
+    cache_write: i64,
+    total: Option<i64>,
+}
+
+impl RawUsageSnapshot {
+    fn is_monotonic_from(&self, prev: &Self) -> bool {
+        self.input >= prev.input
+            && self.output >= prev.output
+            && self.reasoning >= prev.reasoning
+            && self.cache_read >= prev.cache_read
+            && self.cache_write >= prev.cache_write
+            && match (self.total, prev.total) {
+                (Some(curr_total), Some(prev_total)) => curr_total >= prev_total,
+                _ => true,
+            }
+    }
+
+    fn delta_from(&self, prev: &Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(prev.input),
+            output: self.output.saturating_sub(prev.output),
+            reasoning: self.reasoning.saturating_sub(prev.reasoning),
+            reasoning_reported: self.reasoning_reported,
+            cache_read: self.cache_read.saturating_sub(prev.cache_read),
+            cache_write: self.cache_write.saturating_sub(prev.cache_write),
+            total: match (self.total, prev.total) {
+                (Some(curr_total), Some(prev_total)) => Some(curr_total.saturating_sub(prev_total)),
+                _ => None,
+            },
+        }
+    }
 }
 
 /// Stateful per-turn reverse translator.
@@ -55,7 +101,9 @@ pub(crate) struct AcpTranslator {
     next_text_ordinal: i64,
     next_reasoning_ordinal: i64,
     tools: BTreeMap<String, TrackedTool>,
-    usage: Option<TokenUsage>,
+    last_context_used: Option<i64>,
+    prev_turn_usage: Option<RawUsageSnapshot>,
+    last_step_usage: Option<TokenUsage>,
     cost_usd: f64,
 }
 
@@ -70,7 +118,9 @@ impl AcpTranslator {
             next_text_ordinal: 0,
             next_reasoning_ordinal: 0,
             tools: BTreeMap::new(),
-            usage: None,
+            last_context_used: None,
+            prev_turn_usage: None,
+            last_step_usage: None,
             cost_usd: 0.0,
         }
     }
@@ -106,7 +156,7 @@ impl AcpTranslator {
                 self.handle_tool_update(update, &mut out.events);
             }
             SessionUpdate::UsageUpdate(usage) => {
-                self.record_usage_update(&usage);
+                out.context_window = self.record_usage_update(&usage);
             }
             SessionUpdate::SessionInfoUpdate(info) => {
                 if let Some(title) = info.title.value().and_then(|value| {
@@ -121,6 +171,23 @@ impl AcpTranslator {
             }
             SessionUpdate::ConfigOptionUpdate(cfg) => {
                 out.config_options = Some(cfg.config_options);
+            }
+            SessionUpdate::CurrentModeUpdate(mode) => {
+                let trimmed = mode.current_mode_id.0.trim();
+                if !trimmed.is_empty() {
+                    out.current_mode = Some(trimmed.to_owned());
+                }
+            }
+            SessionUpdate::AvailableCommandsUpdate(cmds) => {
+                let names: Vec<String> = cmds
+                    .available_commands
+                    .into_iter()
+                    .filter_map(|cmd| {
+                        let trimmed = cmd.name.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                    })
+                    .collect();
+                out.available_commands = Some(names);
             }
             _ => {}
         }
@@ -193,31 +260,52 @@ impl AcpTranslator {
         events
     }
 
-    /// Merge optional top-level `session/prompt` `usage` and Antigravity
-    /// `_meta.antigravity.turnUsage` into the turn's final [`TokenUsage`] and cost.
+    /// Resolve the turn's final [`TokenUsage`] and cost from per-step
+    /// `UsageUpdate` snapshots, optional top-level `session/prompt` `usage`,
+    /// and Antigravity `_meta.antigravity.turnUsage`.
     pub(crate) fn final_usage_and_cost(
         &self,
         meta: Option<&serde_json::Map<String, Value>>,
         raw_usage: Option<&Value>,
     ) -> (TokenUsage, MoneyUsd) {
-        let mut usage = self.usage.unwrap_or(TokenUsage {
-            input: 0,
-            output: 0,
-            reasoning: 0,
-            cache: TokenCache { read: 0, write: 0 },
-            estimated: None,
-            reasoning_reported: Some(false),
-        });
+        if self.prev_turn_usage.is_some()
+            && let Some(step_usage) = self.last_step_usage
+        {
+            return (step_usage, finite_cost(self.cost_usd));
+        }
+
+        let mut merged = RawUsageSnapshot::default();
+        let mut has_fields = false;
         if let Some(raw) = raw_usage {
-            merge_usage_fields(&mut usage, raw);
+            has_fields |= merge_usage_snapshot(&mut merged, raw);
         }
         if let Some(turn_usage) = meta
             .and_then(|map| map.get("antigravity"))
             .and_then(|ag| ag.get("turnUsage"))
         {
-            merge_usage_fields(&mut usage, turn_usage);
+            has_fields |= merge_usage_snapshot(&mut merged, turn_usage);
         }
-        (usage, finite_cost(self.cost_usd))
+
+        if has_fields {
+            let converted = snapshot_to_token_usage(merged, self.last_context_used);
+            if let Some(used_tokens) = self.last_context_used
+                && token_usage_total(&converted) > used_tokens
+            {
+                return (
+                    self.last_step_usage
+                        .unwrap_or_else(|| context_only_usage(used_tokens)),
+                    finite_cost(self.cost_usd),
+                );
+            }
+            return (converted, finite_cost(self.cost_usd));
+        }
+
+        (
+            self.last_step_usage
+                .or_else(|| self.last_context_used.map(context_only_usage))
+                .unwrap_or_else(zero_usage),
+            finite_cost(self.cost_usd),
+        )
     }
 
     fn push_text_delta(&mut self, delta: String, events: &mut Vec<SessionEventData>) {
@@ -485,18 +573,47 @@ impl AcpTranslator {
         }
     }
 
-    fn record_usage_update(&mut self, update: &UsageUpdate) {
+    fn record_usage_update(&mut self, update: &UsageUpdate) -> Option<i64> {
         if let Some(cost) = &update.cost {
             self.cost_usd = cost.amount;
         }
-        self.usage = Some(TokenUsage {
-            input: i64::try_from(update.used).unwrap_or(i64::MAX),
-            output: 0,
-            reasoning: 0,
-            cache: TokenCache { read: 0, write: 0 },
-            estimated: None,
-            reasoning_reported: Some(false),
-        });
+        let window = (update.size > 0).then(|| i64::try_from(update.size).unwrap_or(i64::MAX));
+        let used = (update.used > 0).then(|| i64::try_from(update.used).unwrap_or(i64::MAX));
+        if let Some(used_tokens) = used {
+            self.last_context_used = Some(used_tokens);
+        }
+
+        let turn_usage = update
+            .meta
+            .as_ref()
+            .and_then(|map| map.get("antigravity"))
+            .and_then(|ag| ag.get("turnUsage"))
+            .and_then(parse_usage_snapshot);
+
+        if let Some(curr) = turn_usage {
+            let step = match self.prev_turn_usage {
+                Some(prev) if curr.is_monotonic_from(&prev) => curr.delta_from(&prev),
+                _ => curr,
+            };
+            self.prev_turn_usage = Some(curr);
+            let step_tokens = snapshot_to_token_usage(step, used);
+            let step_sum = token_usage_total(&step_tokens);
+            if let Some(used_tokens) = used {
+                if step_sum > 0 && step_sum <= used_tokens {
+                    self.last_step_usage = Some(step_tokens);
+                } else if step_sum > used_tokens {
+                    self.last_step_usage = Some(context_only_usage(used_tokens));
+                }
+            } else if step_sum > 0 {
+                self.last_step_usage = Some(step_tokens);
+            }
+        } else if let Some(used_tokens) = used
+            && self.prev_turn_usage.is_none()
+        {
+            self.last_step_usage = Some(context_only_usage(used_tokens));
+        }
+
+        window
     }
 }
 
@@ -633,14 +750,80 @@ fn finite_cost(amount: f64) -> MoneyUsd {
     }
 }
 
-fn merge_usage_fields(usage: &mut TokenUsage, value: &Value) {
-    if let Some(input) = read_i64(value, &["inputTokens", "input_tokens", "input"]) {
-        usage.input = input;
+fn zero_usage() -> TokenUsage {
+    TokenUsage {
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cache: TokenCache { read: 0, write: 0 },
+        estimated: None,
+        reasoning_reported: Some(false),
     }
-    if let Some(output) = read_i64(value, &["outputTokens", "output_tokens", "output"]) {
-        usage.output = output;
+}
+
+fn context_only_usage(used: i64) -> TokenUsage {
+    TokenUsage {
+        input: used.max(0),
+        output: 0,
+        reasoning: 0,
+        cache: TokenCache { read: 0, write: 0 },
+        estimated: None,
+        reasoning_reported: Some(false),
     }
-    if let Some(reasoning) = read_i64(
+}
+
+fn token_usage_total(usage: &TokenUsage) -> i64 {
+    usage
+        .input
+        .saturating_add(usage.output)
+        .saturating_add(usage.reasoning)
+        .saturating_add(usage.cache.read)
+        .saturating_add(usage.cache.write)
+}
+
+fn snapshot_to_token_usage(step: RawUsageSnapshot, used: Option<i64>) -> TokenUsage {
+    let gross_total = step
+        .input
+        .saturating_add(step.cache_read)
+        .saturating_add(step.cache_write)
+        .saturating_add(step.output);
+    let output = if step.reasoning > 0
+        && step.reasoning <= step.output
+        && (step.total == Some(gross_total) || used == Some(gross_total))
+    {
+        step.output - step.reasoning
+    } else {
+        step.output
+    };
+    TokenUsage {
+        input: step.input,
+        output,
+        reasoning: step.reasoning,
+        cache: TokenCache {
+            read: step.cache_read,
+            write: step.cache_write,
+        },
+        estimated: None,
+        reasoning_reported: Some(step.reasoning_reported),
+    }
+}
+
+fn parse_usage_snapshot(value: &Value) -> Option<RawUsageSnapshot> {
+    let mut snapshot = RawUsageSnapshot::default();
+    merge_usage_snapshot(&mut snapshot, value).then_some(snapshot)
+}
+
+fn merge_usage_snapshot(snapshot: &mut RawUsageSnapshot, value: &Value) -> bool {
+    let mut matched = false;
+    if let Some(input) = read_nonneg_i64(value, &["inputTokens", "input_tokens", "input"]) {
+        snapshot.input = input;
+        matched = true;
+    }
+    if let Some(output) = read_nonneg_i64(value, &["outputTokens", "output_tokens", "output"]) {
+        snapshot.output = output;
+        matched = true;
+    }
+    if let Some(reasoning) = read_nonneg_i64(
         value,
         &[
             "reasoningTokens",
@@ -650,10 +833,11 @@ fn merge_usage_fields(usage: &mut TokenUsage, value: &Value) {
             "reasoning",
         ],
     ) {
-        usage.reasoning = reasoning;
-        usage.reasoning_reported = Some(true);
+        snapshot.reasoning = reasoning;
+        snapshot.reasoning_reported = true;
+        matched = true;
     }
-    if let Some(cache_read) = read_i64(
+    if let Some(cache_read) = read_nonneg_i64(
         value,
         &[
             "cachedReadTokens",
@@ -663,9 +847,10 @@ fn merge_usage_fields(usage: &mut TokenUsage, value: &Value) {
             "cache_read_tokens",
         ],
     ) {
-        usage.cache.read = cache_read;
+        snapshot.cache_read = cache_read;
+        matched = true;
     }
-    if let Some(cache_write) = read_i64(
+    if let Some(cache_write) = read_nonneg_i64(
         value,
         &[
             "cachedWriteTokens",
@@ -674,14 +859,20 @@ fn merge_usage_fields(usage: &mut TokenUsage, value: &Value) {
             "cache_write_tokens",
         ],
     ) {
-        usage.cache.write = cache_write;
+        snapshot.cache_write = cache_write;
+        matched = true;
     }
+    if let Some(total) = read_nonneg_i64(value, &["totalTokens", "total_tokens", "total"]) {
+        snapshot.total = Some(total);
+        matched = true;
+    }
+    matched
 }
 
-fn read_i64(value: &Value, keys: &[&str]) -> Option<i64> {
+fn read_nonneg_i64(value: &Value, keys: &[&str]) -> Option<i64> {
     for key in keys {
         if let Some(n) = value.get(*key).and_then(Value::as_i64) {
-            return Some(n);
+            return Some(n.max(0));
         }
     }
     None
