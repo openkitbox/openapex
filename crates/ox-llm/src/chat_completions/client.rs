@@ -39,58 +39,46 @@ pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
 /// A Chat Completions endpoint client.
 #[derive(Debug, Clone)]
 pub struct ChatCompletionsClient {
-    http: reqwest::Client,
-    base_url: String,
-    api_key: Option<String>,
+  http: reqwest::Client,
+  base_url: String,
+  api_key: Option<String>,
 }
 
 impl ChatCompletionsClient {
-    /// A client for the endpoint at `base_url`, authenticated with
-    /// `api_key` when present (the endpoint expects `Authorization: Bearer`).
-    pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Result<Self, ChatError> {
-        Self::with_stall_timeout(base_url, api_key, None)
-    }
+  /// A client for the endpoint at `base_url`, authenticated with
+  /// `api_key` when present (the endpoint expects `Authorization: Bearer`).
+  pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Result<Self, ChatError> {
+    Self::with_stall_timeout(base_url, api_key, None)
+  }
 
-    /// Like [`Self::new`], with an optional silence bound: when `Some`, a
-    /// request fails with [`ChatError::Transport`] after that long
-    /// without receiving a byte (response headers or any body read).
-    pub fn with_stall_timeout(
-        base_url: impl Into<String>,
-        api_key: Option<String>,
-        stall_timeout: Option<Duration>,
-    ) -> Result<Self, ChatError> {
-        let http = streaming_http_client(stall_timeout)?;
-        Ok(Self {
-            http,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
-            api_key,
-        })
-    }
+  /// Like [`Self::new`], with an optional silence bound: when `Some`, a
+  /// request fails with [`ChatError::Transport`] after that long
+  /// without receiving a byte (response headers or any body read).
+  pub fn with_stall_timeout(
+    base_url: impl Into<String>,
+    api_key: Option<String>,
+    stall_timeout: Option<Duration>,
+  ) -> Result<Self, ChatError> {
+    let http = streaming_http_client(stall_timeout)?;
+    Ok(Self { http, base_url: base_url.into().trim_end_matches('/').to_owned(), api_key })
+  }
 
-    /// Start a streaming chat completion. The request is sent wire-exact as
-    /// serialized by [`ChatRequest`].
-    pub async fn stream_chat(&self, request: &ChatRequest) -> Result<ChatStream, ChatError> {
-        let url = format!("{}{}", self.base_url, CHAT_COMPLETIONS_PATH);
-        let mut builder = self
-            .http
-            .post(url)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(request);
-        if let Some(key) = &self.api_key {
-            builder = builder.bearer_auth(key);
-        }
-        if let Some(value) = request
-            .routing_session_id
-            .as_deref()
-            .and_then(|id| reqwest::header::HeaderValue::from_str(id).ok())
-        {
-            builder = builder.header("x-session-id", value);
-        }
-        let response = builder.send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(ChatError::from_response(response).await);
-        }
-        Ok(SseChatStream::new(response, ChunkDecoder::new()))
+  /// Start a streaming chat completion. The request is sent wire-exact as
+  /// serialized by [`ChatRequest`].
+  pub async fn stream_chat(&self, request: &ChatRequest) -> Result<ChatStream, ChatError> {
+    let url = format!("{}{}", self.base_url, CHAT_COMPLETIONS_PATH);
+    let mut builder = self.http.post(url).header(reqwest::header::ACCEPT, "text/event-stream").json(request);
+    if let Some(key) = &self.api_key {
+      builder = builder.bearer_auth(key);
     }
+    if let Some(value) = request.routing_session_id.as_deref().and_then(|id| reqwest::header::HeaderValue::from_str(id).ok()) {
+      builder = builder.header("x-session-id", value);
+    }
+    let response = builder.send().await?;
+    let status = response.status();
+    if !status.is_success() {
+      return Err(ChatError::from_response(response).await);
+    }
+    Ok(SseChatStream::new(response, ChunkDecoder::new()))
+  }
 }

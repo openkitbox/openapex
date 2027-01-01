@@ -299,6 +299,19 @@ schema。ox 不启用、不协商任何 `unstable` ACP 能力；SDK 自身传递
 - provider/connect。
 - 二进制 embedded resource、音频和 resource-link prompt 会被拒绝，不会隐式下载。
 
+### Codex app-server provider
+
+Codex CLI 使用自己的 app-server 协议。可以在 `ox.toml` 中配置
+`protocol = "codex"` 和 `command = ["codex", "app-server", "--stdio"]`。
+ox 在进程边界把 Codex 的 `thread/*`、`turn/*` 消息适配成与 ACP provider
+相同的内部会话和更新契约，因此复用现有 runner 和事件投影路径。现有提示词
+组装结果会作为 Codex 的 `developerInstructions` 发送，包含 ox 工作流、项目
+`AGENTS.md`、`system_prompt` 和 `instruction_files`。
+
+适配层支持 thread 创建与恢复、模型发现、助手和推理增量、取消以及 Codex
+审批请求。MCP 服务器继续由 Codex app-server 管理，因为 Codex 协议没有 ACP
+的按会话 MCP 契约。
+
 ## Automations 与 MCP Events
 
 Automations 和 MCP Events 都默认关闭。分别启用：

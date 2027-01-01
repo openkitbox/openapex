@@ -50,145 +50,143 @@ use crate::register_server_tools;
 struct ServerNotFound;
 
 impl fmt::Display for ServerNotFound {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("MCP server not found")
-    }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("MCP server not found")
+  }
 }
 
 impl std::error::Error for ServerNotFound {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
-    Connect,
-    Disconnect,
+  Connect,
+  Disconnect,
 }
 
 /// What the closure did, so the trailing frames match it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
-    Connected,
-    Failed,
-    Disabled,
+  Connected,
+  Failed,
+  Disabled,
 }
 
 #[handler] // operation_id: mcp.connect
 pub(crate) async fn mcp_connect(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    handle(req, depot, res, Action::Connect).await;
+  handle(req, depot, res, Action::Connect).await;
 }
 
 #[handler] // operation_id: mcp.disconnect
 pub(crate) async fn mcp_disconnect(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    handle(req, depot, res, Action::Disconnect).await;
+  handle(req, depot, res, Action::Disconnect).await;
 }
 
 async fn handle(req: &mut Request, depot: &mut Depot, res: &mut Response, action: Action) {
-    let Some(state) = super::state(depot, res) else {
-        return;
-    };
-    let server = req.param::<String>("server").unwrap_or_default();
-    let directory = directory_of(req);
-    let outcome = match state
-        .runtime
-        .own({
-            let state = state.clone();
-            let server = server.clone();
-            async move { run(&state, &directory, &server, action).await }
-        })
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => Err(error),
-    };
-    match outcome {
-        Ok(()) => {
-            res.status_code(StatusCode::NO_CONTENT);
-        }
-        Err(error) if error.downcast_ref::<ServerNotFound>().is_some() => {
-            res.status_code(StatusCode::NOT_FOUND);
-            res.render(Json(json!({
-                "_tag": "McpServerNotFoundError",
-                "server": server,
-                "message": format!("MCP server not found: {server}"),
-            })));
-        }
-        Err(error) => {
-            tracing::error!(error = %format!("{error:#}"), %server, "MCP connect/disconnect failed");
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(json!({
-                "_tag": "UnknownError",
-                "message": "Unexpected server error. Check server logs for details.",
-            })));
-        }
+  let Some(state) = super::state(depot, res) else {
+    return;
+  };
+  let server = req.param::<String>("server").unwrap_or_default();
+  let directory = directory_of(req);
+  let outcome = match state
+    .runtime
+    .own({
+      let state = state.clone();
+      let server = server.clone();
+      async move { run(&state, &directory, &server, action).await }
+    })
+    .await
+  {
+    Ok(outcome) => outcome,
+    Err(error) => Err(error),
+  };
+  match outcome {
+    Ok(()) => {
+      res.status_code(StatusCode::NO_CONTENT);
     }
+    Err(error) if error.downcast_ref::<ServerNotFound>().is_some() => {
+      res.status_code(StatusCode::NOT_FOUND);
+      res.render(Json(json!({
+          "_tag": "McpServerNotFoundError",
+          "server": server,
+          "message": format!("MCP server not found: {server}"),
+      })));
+    }
+    Err(error) => {
+      tracing::error!(error = %format!("{error:#}"), %server, "MCP connect/disconnect failed");
+      res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+      res.render(Json(json!({
+          "_tag": "UnknownError",
+          "message": "Unexpected server error. Check server logs for details.",
+      })));
+    }
+  }
 }
 
 async fn run(state: &AppState, directory: &str, server: &str, action: Action) -> Result<()> {
-    let emit = |kind: &str| {
-        state
-            .bus
-            .broadcast_ephemeral(kind, json!({ "server": server }), Some(directory));
-    };
-    let mut outcome = Outcome::Disabled;
-    let outcome_slot = &mut outcome;
-    state
-        .live
-        .replace(|old| async move {
-            if !old.mcp.has_server(server) {
-                return Err(ServerNotFound.into());
-            }
-            let config = match action {
-                Action::Connect => match old.config.mcp.servers.get(server) {
-                    Some(config) => Some(config),
-                    None => return Err(ServerNotFound.into()),
-                },
-                Action::Disconnect => None,
-            };
-            let stale = old.mcp.stop(server).await;
-            if stale.is_some() {
-                emit("mcp.tools.changed");
-                emit("mcp.resources.changed");
-                emit("mcp.prompts.changed");
-            }
-            let stale = stale.unwrap_or_default();
-            let stale: Vec<&str> = stale.iter().map(String::as_str).collect();
-            let mut tools = old.tools.without(&stale);
-            match config {
-                Some(config) => {
-                    old.mcp.set_status(server, Status::Pending);
-                    emit("mcp.status.changed");
-                    match old.mcp.start(server, config, &state.directory).await {
-                        Some(offered) => {
-                            let registered = register_server_tools(&mut tools, offered);
-                            old.mcp.record_server_tools(server, registered);
-                            *outcome_slot = Outcome::Connected;
-                        }
-                        None => *outcome_slot = Outcome::Failed,
-                    }
-                }
-                None => {
-                    old.mcp.set_status(server, Status::Disabled);
-                    *outcome_slot = Outcome::Disabled;
-                }
-            }
-            Ok(ServiceSet {
-                config: Arc::clone(&old.config),
-                chat: Arc::clone(&old.chat),
-                model_catalog: Arc::clone(&old.model_catalog),
-                mcp: Arc::clone(&old.mcp),
-                acp: Arc::clone(&old.acp),
-                tools: Arc::new(tools),
-                embedder: old.embedder.clone(),
-            })
-        })
-        .await?;
-
-    if outcome == Outcome::Connected {
+  let emit = |kind: &str| {
+    state.bus.broadcast_ephemeral(kind, json!({ "server": server }), Some(directory));
+  };
+  let mut outcome = Outcome::Disabled;
+  let outcome_slot = &mut outcome;
+  state
+    .live
+    .replace(|old| async move {
+      if !old.mcp.has_server(server) {
+        return Err(ServerNotFound.into());
+      }
+      let config = match action {
+        Action::Connect => match old.config.mcp.servers.get(server) {
+          Some(config) => Some(config),
+          None => return Err(ServerNotFound.into()),
+        },
+        Action::Disconnect => None,
+      };
+      let stale = old.mcp.stop(server).await;
+      if stale.is_some() {
         emit("mcp.tools.changed");
         emit("mcp.resources.changed");
-    }
-    emit("mcp.status.changed");
-    if let Err(error) = super::mcp_events::restart(state).await {
-        tracing::warn!(%error, "MCP event subscription rebuild failed");
-    }
-    Ok(())
+        emit("mcp.prompts.changed");
+      }
+      let stale = stale.unwrap_or_default();
+      let stale: Vec<&str> = stale.iter().map(String::as_str).collect();
+      let mut tools = old.tools.without(&stale);
+      match config {
+        Some(config) => {
+          old.mcp.set_status(server, Status::Pending);
+          emit("mcp.status.changed");
+          match old.mcp.start(server, config, &state.directory).await {
+            Some(offered) => {
+              let registered = register_server_tools(&mut tools, offered);
+              old.mcp.record_server_tools(server, registered);
+              *outcome_slot = Outcome::Connected;
+            }
+            None => *outcome_slot = Outcome::Failed,
+          }
+        }
+        None => {
+          old.mcp.set_status(server, Status::Disabled);
+          *outcome_slot = Outcome::Disabled;
+        }
+      }
+      Ok(ServiceSet {
+        config: Arc::clone(&old.config),
+        chat: Arc::clone(&old.chat),
+        model_catalog: Arc::clone(&old.model_catalog),
+        mcp: Arc::clone(&old.mcp),
+        acp: Arc::clone(&old.acp),
+        tools: Arc::new(tools),
+        embedder: old.embedder.clone(),
+      })
+    })
+    .await?;
+
+  if outcome == Outcome::Connected {
+    emit("mcp.tools.changed");
+    emit("mcp.resources.changed");
+  }
+  emit("mcp.status.changed");
+  if let Err(error) = super::mcp_events::restart(state).await {
+    tracing::warn!(%error, "MCP event subscription rebuild failed");
+  }
+  Ok(())
 }

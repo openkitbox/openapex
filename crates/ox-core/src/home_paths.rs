@@ -30,11 +30,11 @@ use std::path::{Component, Path, PathBuf};
 /// byte-identical — the common case allocates nothing.
 #[must_use]
 pub fn redact_home<'a>(path: &'a Path, home: &Path) -> Cow<'a, str> {
-    match path.strip_prefix(home) {
-        Ok(rest) if rest.as_os_str().is_empty() => Cow::Borrowed("~"),
-        Ok(rest) => Cow::Owned(format!("~/{}", rest.to_string_lossy())),
-        Err(_) => path.to_string_lossy(),
-    }
+  match path.strip_prefix(home) {
+    Ok(rest) if rest.as_os_str().is_empty() => Cow::Borrowed("~"),
+    Ok(rest) => Cow::Owned(format!("~/{}", rest.to_string_lossy())),
+    Err(_) => path.to_string_lossy(),
+  }
 }
 
 /// Expand a leading `~` in a model-supplied path: `~` → `home`, `~/rest` →
@@ -49,12 +49,10 @@ pub fn redact_home<'a>(path: &'a Path, home: &Path) -> Cow<'a, str> {
 /// home); this is plain path arithmetic, not a sandbox.
 #[must_use]
 pub fn expand_tilde(path: &str, home: &Path) -> Option<PathBuf> {
-    match path {
-        "~" => Some(home.to_path_buf()),
-        _ => path
-            .strip_prefix("~/")
-            .map(|rest| home.join(rest.trim_start_matches('/'))),
-    }
+  match path {
+    "~" => Some(home.to_path_buf()),
+    _ => path.strip_prefix("~/").map(|rest| home.join(rest.trim_start_matches('/'))),
+  }
 }
 
 /// Resolve a user- or model-supplied workspace path against `base` using an
@@ -69,35 +67,31 @@ pub fn expand_tilde(path: &str, home: &Path) -> Option<PathBuf> {
 ///   are preserved intact.
 #[must_use]
 pub fn resolve_with_home(base: &Path, raw: &str, home: &Path) -> PathBuf {
-    let expanded = expand_tilde(raw, home);
-    let joined = match expanded.as_deref() {
-        Some(path) if path.is_absolute() => Cow::Borrowed(path),
-        Some(path) => Cow::Owned(base.join(path)),
-        None => {
-            let candidate = Path::new(raw);
-            if candidate.is_absolute() {
-                Cow::Borrowed(candidate)
-            } else {
-                Cow::Owned(base.join(candidate))
-            }
-        }
-    };
-    let mut normalized = PathBuf::new();
-    for component in joined.components() {
-        match component {
-            Component::CurDir => {}
-            other => normalized.push(other.as_os_str()),
-        }
+  let expanded = expand_tilde(raw, home);
+  let joined = match expanded.as_deref() {
+    Some(path) if path.is_absolute() => Cow::Borrowed(path),
+    Some(path) => Cow::Owned(base.join(path)),
+    None => {
+      let candidate = Path::new(raw);
+      if candidate.is_absolute() { Cow::Borrowed(candidate) } else { Cow::Owned(base.join(candidate)) }
     }
-    if normalized.as_os_str().is_empty() {
-        normalized.push(".");
+  };
+  let mut normalized = PathBuf::new();
+  for component in joined.components() {
+    match component {
+      Component::CurDir => {}
+      other => normalized.push(other.as_os_str()),
     }
-    normalized
+  }
+  if normalized.as_os_str().is_empty() {
+    normalized.push(".");
+  }
+  normalized
 }
 
 /// [`resolve_with_home`] using the process's configured user home directory
 /// ([`crate::config::user_home`]).
 #[must_use]
 pub fn resolve_workspace_path(base: &Path, raw: &str) -> PathBuf {
-    resolve_with_home(base, raw, &crate::config::user_home())
+  resolve_with_home(base, raw, &crate::config::user_home())
 }

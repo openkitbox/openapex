@@ -27,49 +27,49 @@ const WRAP_UP_AT: usize = 6;
 /// Outcome of observing one step's tool calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    Ok,
-    /// First time this fingerprint reached `WARN_AT`.
-    Warn,
-    /// Some fingerprint reached `WRAP_UP_AT`.
-    WrapUp,
+  Ok,
+  /// First time this fingerprint reached `WARN_AT`.
+  Warn,
+  /// Some fingerprint reached `WRAP_UP_AT`.
+  WrapUp,
 }
 
 /// Sliding-window repeat counter.
 #[derive(Debug, Default)]
 pub(crate) struct LoopGuard {
-    recent: VecDeque<u64>,
-    warned: HashSet<u64>,
+  recent: VecDeque<u64>,
+  warned: HashSet<u64>,
 }
 
 /// Hash of a tool call's name and trimmed arguments.
 pub(crate) fn fingerprint(name: &str, args: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    name.hash(&mut h);
-    // `str::hash` appends a 0xff terminator, so ("ab","c") != ("a","bc").
-    args.trim().hash(&mut h);
-    h.finish()
+  let mut h = DefaultHasher::new();
+  name.hash(&mut h);
+  // `str::hash` appends a 0xff terminator, so ("ab","c") != ("a","bc").
+  args.trim().hash(&mut h);
+  h.finish()
 }
 
 impl LoopGuard {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
+  pub(crate) fn new() -> Self {
+    Self::default()
+  }
 
-    /// Feed one step's call fingerprints in order; return the strongest verdict.
-    pub(crate) fn observe(&mut self, calls: &[u64]) -> Verdict {
-        let mut verdict = Verdict::Ok;
-        for &fp in calls {
-            if self.recent.len() == WINDOW {
-                self.recent.pop_front();
-            }
-            self.recent.push_back(fp);
-            let count = self.recent.iter().filter(|&&x| x == fp).count();
-            if count >= WRAP_UP_AT {
-                verdict = Verdict::WrapUp;
-            } else if count >= WARN_AT && verdict == Verdict::Ok && self.warned.insert(fp) {
-                verdict = Verdict::Warn;
-            }
-        }
-        verdict
+  /// Feed one step's call fingerprints in order; return the strongest verdict.
+  pub(crate) fn observe(&mut self, calls: &[u64]) -> Verdict {
+    let mut verdict = Verdict::Ok;
+    for &fp in calls {
+      if self.recent.len() == WINDOW {
+        self.recent.pop_front();
+      }
+      self.recent.push_back(fp);
+      let count = self.recent.iter().filter(|&&x| x == fp).count();
+      if count >= WRAP_UP_AT {
+        verdict = Verdict::WrapUp;
+      } else if count >= WARN_AT && verdict == Verdict::Ok && self.warned.insert(fp) {
+        verdict = Verdict::Warn;
+      }
     }
+    verdict
+  }
 }

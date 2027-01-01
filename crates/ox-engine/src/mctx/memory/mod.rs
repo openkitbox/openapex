@@ -96,56 +96,44 @@ pub const USER_SCOPE: &str = "@user";
 /// Whether `owner` is the user namespace rather than a project directory.
 #[must_use]
 pub(crate) fn is_user_scope(owner: &str) -> bool {
-    owner == USER_SCOPE
+  owner == USER_SCOPE
 }
 
 /// The owner a memory of `category` written from `project` belongs to: the
 /// user namespace for [`USER_CATEGORIES`], the project otherwise.
 #[must_use]
 pub(crate) fn owner_for<'a>(project: &'a str, category: &str) -> &'a str {
-    if USER_CATEGORIES.contains(&category) {
-        USER_SCOPE
-    } else {
-        project
-    }
+  if USER_CATEGORIES.contains(&category) { USER_SCOPE } else { project }
 }
 
 /// The categories `owner` admits.
 #[must_use]
 pub(crate) fn categories_of(owner: &str) -> &'static [&'static str] {
-    if is_user_scope(owner) {
-        &USER_CATEGORIES
-    } else {
-        &CATEGORIES
-    }
+  if is_user_scope(owner) { &USER_CATEGORIES } else { &CATEGORIES }
 }
 
 /// The id-addressed reach of a caller working in `project`: its own rows and
 /// the user's. Bound as two parameters, never interpolated.
 fn owner_match(project: &str) -> (&str, &'static str) {
-    (project, USER_SCOPE)
+  (project, USER_SCOPE)
 }
 
 /// Where a memory row came from (the `source` column).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemorySource {
-    /// Written on purpose: `ctx_memory`, the dreamer's retrospective, a merge.
-    Manual,
-    /// Promoted from a historian fold's side channel, unconfirmed by a human.
-    Historian,
+  /// Written on purpose: `ctx_memory`, the dreamer's retrospective, a merge.
+  Manual,
+  /// Promoted from a historian fold's side channel, unconfirmed by a human.
+  Historian,
 }
 
 impl MemorySource {
-    /// The column spelling, as the historian's promotion writes it.
-    pub(crate) const HISTORIAN: &'static str = "historian";
+  /// The column spelling, as the historian's promotion writes it.
+  pub(crate) const HISTORIAN: &'static str = "historian";
 
-    fn parse(value: &str) -> Self {
-        if value == Self::HISTORIAN {
-            Self::Historian
-        } else {
-            Self::Manual
-        }
-    }
+  fn parse(value: &str) -> Self {
+    if value == Self::HISTORIAN { Self::Historian } else { Self::Manual }
+  }
 }
 
 /// A note whose age reaches this many days is flagged stale in `read`
@@ -174,15 +162,15 @@ const READY_NOTE_LIMIT: usize = 10;
 /// space, trimmed — the reference's `normalize-hash.ts` steps before its md5.
 #[must_use]
 pub fn normalize_fact(content: &str) -> String {
-    let lower = content.to_lowercase();
-    let mut normalized = String::with_capacity(lower.len());
-    for word in lower.split_whitespace() {
-        if !normalized.is_empty() {
-            normalized.push(' ');
-        }
-        normalized.push_str(word);
+  let lower = content.to_lowercase();
+  let mut normalized = String::with_capacity(lower.len());
+  for word in lower.split_whitespace() {
+    if !normalized.is_empty() {
+      normalized.push(' ');
     }
-    normalized
+    normalized.push_str(word);
+  }
+  normalized
 }
 
 /// The `verify`/`curate`/dedup safety predicate, ported from
@@ -192,17 +180,17 @@ pub fn normalize_fact(content: &str) -> String {
 /// args" deliberately stay outside the gate and remain verifiable.
 #[must_use]
 pub fn directive_shaped_project_rule(category: &str, content: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    if category != CATEGORIES[0] {
-        return false;
-    }
-    let text = content.trim();
-    if text.is_empty() {
-        return false;
-    }
-    // A clone drops its lazy-DFA cache with this call (see
-    // `historian_validate.rs`'s regex section).
-    let re = RE.get_or_init(|| {
+  static RE: OnceLock<Regex> = OnceLock::new();
+  if category != CATEGORIES[0] {
+    return false;
+  }
+  let text = content.trim();
+  if text.is_empty() {
+    return false;
+  }
+  // A clone drops its lazy-DFA cache with this call (see
+  // `historian_validate.rs`'s regex section).
+  let re = RE.get_or_init(|| {
         // POLICY_SENTENCE_START alternation 3 (`do not`) and WORKFLOW_IMPERATIVE
         // are both case-sensitive in the reference; the rest are insensitive.
         // ox compiles one case-insensitive regex and spells the two remaining
@@ -213,7 +201,7 @@ pub fn directive_shaped_project_rule(category: &str, content: &str) -> bool {
         .expect("directive-shaped project rule regex")
     })
     .clone();
-    re.is_match(text)
+  re.is_match(text)
 }
 
 /// Single-producer safety check for merging memories when any member is a
@@ -231,41 +219,37 @@ pub fn directive_shaped_project_rule(category: &str, content: &str) -> bool {
 /// `Some("PROJECT_RULES")` so concurrent archival of the original lowest-id
 /// `PROJECT_RULES` row cannot demote the merged directive.
 pub(crate) fn check_directive_merge_safety<'a>(
-    requested_category: Option<&'a str>,
-    members: &[(&str, &str, &str)],
-    content: &str,
+  requested_category: Option<&'a str>,
+  members: &[(&str, &str, &str)],
+  content: &str,
 ) -> std::result::Result<Option<&'a str>, &'static str> {
-    let project_rules = CATEGORIES[0];
-    let longest_directive = members
-        .iter()
-        .copied()
-        .filter(|&(_, cat, text)| directive_shaped_project_rule(cat, text))
-        .map(|(_, _, text)| text.trim().chars().count())
-        .max();
+  let project_rules = CATEGORIES[0];
+  let longest_directive = members
+    .iter()
+    .copied()
+    .filter(|&(_, cat, text)| directive_shaped_project_rule(cat, text))
+    .map(|(_, _, text)| text.trim().chars().count())
+    .max();
 
-    let Some(longest_directive_chars) = longest_directive else {
-        return Ok(requested_category);
-    };
+  let Some(longest_directive_chars) = longest_directive else {
+    return Ok(requested_category);
+  };
 
-    let survivor_category = members
-        .iter()
-        .copied()
-        .min_by_key(|&(id, _, _)| numeric_id(id))
-        .map(|(_, cat, _)| cat);
-    let effective_category = requested_category.or(survivor_category);
+  let survivor_category = members.iter().copied().min_by_key(|&(id, _, _)| numeric_id(id)).map(|(_, cat, _)| cat);
+  let effective_category = requested_category.or(survivor_category);
 
-    if effective_category != Some(project_rules) {
-        return Err("directive-category-demotion");
-    }
-    let trimmed = content.trim();
-    if !directive_shaped_project_rule(project_rules, trimmed) {
-        return Err("directive-laundered-to-prose");
-    }
-    let content_chars = trimmed.chars().count();
-    if content_chars.saturating_mul(5) < longest_directive_chars.saturating_mul(2) {
-        return Err("directive-length-loss");
-    }
-    Ok(Some(project_rules))
+  if effective_category != Some(project_rules) {
+    return Err("directive-category-demotion");
+  }
+  let trimmed = content.trim();
+  if !directive_shaped_project_rule(project_rules, trimmed) {
+    return Err("directive-laundered-to-prose");
+  }
+  let content_chars = trimmed.chars().count();
+  if content_chars.saturating_mul(5) < longest_directive_chars.saturating_mul(2) {
+    return Err("directive-length-loss");
+  }
+  Ok(Some(project_rules))
 }
 
 mod ctx_memory_tool;

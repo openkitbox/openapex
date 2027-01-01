@@ -60,30 +60,30 @@ mod tests;
 /// One write the promotion pass makes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum PromotionAction<'a> {
-    /// The fact matches an existing stored memory (exact or semantic): count
-    /// the sighting.
-    Bump {
-        /// The stored memory's id.
-        id: &'a str,
-    },
-    /// The fact is new: insert it.
-    Insert {
-        /// The fact's category.
-        category: &'a str,
-        /// The fact text, verbatim.
-        content: &'a str,
-        /// Precomputed embedding vector, when available.
-        embedding: Option<&'a [f32]>,
-    },
+  /// The fact matches an existing stored memory (exact or semantic): count
+  /// the sighting.
+  Bump {
+    /// The stored memory's id.
+    id: &'a str,
+  },
+  /// The fact is new: insert it.
+  Insert {
+    /// The fact's category.
+    category: &'a str,
+    /// The fact text, verbatim.
+    content: &'a str,
+    /// Precomputed embedding vector, when available.
+    embedding: Option<&'a [f32]>,
+  },
 }
 
 /// What one promotion pass wrote, for the run log.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PromotionSummary {
-    /// New memories inserted.
-    pub inserted: usize,
-    /// Existing memories whose `seen_count` was bumped.
-    pub bumped: usize,
+  /// New memories inserted.
+  pub inserted: usize,
+  /// Existing memories whose `seen_count` was bumped.
+  pub bumped: usize,
 }
 
 /// Decide the write for each fact, in order.
@@ -103,48 +103,43 @@ pub(crate) struct PromotionSummary {
 /// form; facts that differ only in a secret share one key.
 #[must_use]
 pub(crate) fn plan_promotion<'a>(
-    facts: &'a [FactCandidate],
-    fact_embeddings: &[Option<&'a [f32]>],
-    existing: &'a [memory::DedupRow],
+  facts: &'a [FactCandidate],
+  fact_embeddings: &[Option<&'a [f32]>],
+  existing: &'a [memory::DedupRow],
 ) -> Vec<PromotionAction<'a>> {
-    let policy = memory::DedupPolicy::for_promotion();
-    let mut seen: HashSet<(&'a str, String)> = HashSet::new();
-    let mut bumped: HashSet<&'a str> = HashSet::new();
-    let mut actions = Vec::new();
-    for (idx, fact) in facts.iter().enumerate() {
-        let redacted = redact::redact_secrets(&fact.content);
-        let key = memory::normalize_fact(&redacted);
-        if key.is_empty() {
-            continue;
-        }
-        let category = fact.category.as_str();
-        if !seen.insert((category, key)) {
-            continue;
-        }
-        let embedding = fact_embeddings.get(idx).copied().flatten();
-        let candidate = memory::DedupCandidate {
-            category,
-            content: &redacted,
-            embedding,
-        };
-        match memory::find_duplicate(&candidate, existing, &policy) {
-            memory::WriteDedupVerdict::ExactDuplicate { id }
-            | memory::WriteDedupVerdict::NearDuplicate { id, .. } => {
-                if bumped.insert(id) {
-                    actions.push(PromotionAction::Bump { id });
-                }
-            }
-            memory::WriteDedupVerdict::SimilarHint { .. } | memory::WriteDedupVerdict::Unique => {
-                actions.push(PromotionAction::Insert {
-                    category,
-                    // Raw text is fine here: `insert_promoted_with_embedding` redacts on store.
-                    content: &fact.content,
-                    embedding,
-                });
-            }
-        }
+  let policy = memory::DedupPolicy::for_promotion();
+  let mut seen: HashSet<(&'a str, String)> = HashSet::new();
+  let mut bumped: HashSet<&'a str> = HashSet::new();
+  let mut actions = Vec::new();
+  for (idx, fact) in facts.iter().enumerate() {
+    let redacted = redact::redact_secrets(&fact.content);
+    let key = memory::normalize_fact(&redacted);
+    if key.is_empty() {
+      continue;
     }
-    actions
+    let category = fact.category.as_str();
+    if !seen.insert((category, key)) {
+      continue;
+    }
+    let embedding = fact_embeddings.get(idx).copied().flatten();
+    let candidate = memory::DedupCandidate { category, content: &redacted, embedding };
+    match memory::find_duplicate(&candidate, existing, &policy) {
+      memory::WriteDedupVerdict::ExactDuplicate { id } | memory::WriteDedupVerdict::NearDuplicate { id, .. } => {
+        if bumped.insert(id) {
+          actions.push(PromotionAction::Bump { id });
+        }
+      }
+      memory::WriteDedupVerdict::SimilarHint { .. } | memory::WriteDedupVerdict::Unique => {
+        actions.push(PromotionAction::Insert {
+          category,
+          // Raw text is fine here: `insert_promoted_with_embedding` redacts on store.
+          content: &fact.content,
+          embedding,
+        });
+      }
+    }
+  }
+  actions
 }
 
 /// The historian's user observations as promotion candidates for the user
@@ -153,14 +148,10 @@ pub(crate) fn plan_promotion<'a>(
 /// not read again after promotion.
 #[must_use]
 pub(crate) fn user_candidates(observations: Vec<String>) -> Vec<FactCandidate> {
-    observations
-        .into_iter()
-        .map(|content| FactCandidate {
-            category: memory::USER_PROFILE.to_owned(),
-            content,
-            origin_compartment_index: None,
-        })
-        .collect()
+  observations
+    .into_iter()
+    .map(|content| FactCandidate { category: memory::USER_PROFILE.to_owned(), content, origin_compartment_index: None })
+    .collect()
 }
 
 /// Promote `facts` into `owner`'s memories inside the caller's transaction,
@@ -172,56 +163,46 @@ pub(crate) fn user_candidates(observations: Vec<String>) -> Vec<FactCandidate> {
 /// computed before the transaction opens. A storage failure is returned so the
 /// caller's publish rolls back as a whole.
 pub(crate) async fn apply(
-    tx: &WriteTx<'_>,
-    project: &str,
-    facts: &[FactCandidate],
-    embeddings: Option<(&str, &[Option<Vec<f32>>])>,
-    now: i64,
+  tx: &WriteTx<'_>,
+  project: &str,
+  facts: &[FactCandidate],
+  embeddings: Option<(&str, &[Option<Vec<f32>>])>,
+  now: i64,
 ) -> Result<PromotionSummary> {
-    let result: Result<PromotionSummary> = async {
-        let embed_identity = embeddings.map(|(identity, _)| identity);
-        let rows = memory::promotion_dedup_rows(tx, project, embed_identity).await?;
-        let borrowed_embeddings: Vec<Option<&[f32]>> = match embeddings {
-            Some((_, vectors)) => vectors.iter().map(|vec| vec.as_deref()).collect(),
-            None => Vec::new(),
-        };
-        let actions = plan_promotion(facts, &borrowed_embeddings, &rows);
+  let result: Result<PromotionSummary> = async {
+    let embed_identity = embeddings.map(|(identity, _)| identity);
+    let rows = memory::promotion_dedup_rows(tx, project, embed_identity).await?;
+    let borrowed_embeddings: Vec<Option<&[f32]>> = match embeddings {
+      Some((_, vectors)) => vectors.iter().map(|vec| vec.as_deref()).collect(),
+      None => Vec::new(),
+    };
+    let actions = plan_promotion(facts, &borrowed_embeddings, &rows);
 
-        let mut summary = PromotionSummary::default();
-        let insert_count = actions
-            .iter()
-            .filter(|action| matches!(action, PromotionAction::Insert { .. }))
-            .count();
-        let mut next_id = if insert_count > 0 {
-            let count_i64 = i64::try_from(insert_count).context("promotion batch size overflow")?;
-            memory::allocate_memory_ids(tx, count_i64).await?
-        } else {
-            0
-        };
-        for action in actions {
-            match action {
-                PromotionAction::Bump { id } => {
-                    memory::bump_seen_count(tx, id, now).await?;
-                    summary.bumped += 1;
-                }
-                PromotionAction::Insert {
-                    category,
-                    content,
-                    embedding,
-                } => {
-                    let id = next_id.to_string();
-                    next_id += 1;
-                    let emb = embed_identity.zip(embedding);
-                    memory::insert_promoted_with_embedding(
-                        tx, &id, project, category, content, now, emb,
-                    )
-                    .await?;
-                    summary.inserted += 1;
-                }
-            }
+    let mut summary = PromotionSummary::default();
+    let insert_count = actions.iter().filter(|action| matches!(action, PromotionAction::Insert { .. })).count();
+    let mut next_id = if insert_count > 0 {
+      let count_i64 = i64::try_from(insert_count).context("promotion batch size overflow")?;
+      memory::allocate_memory_ids(tx, count_i64).await?
+    } else {
+      0
+    };
+    for action in actions {
+      match action {
+        PromotionAction::Bump { id } => {
+          memory::bump_seen_count(tx, id, now).await?;
+          summary.bumped += 1;
         }
-        Ok(summary)
+        PromotionAction::Insert { category, content, embedding } => {
+          let id = next_id.to_string();
+          next_id += 1;
+          let emb = embed_identity.zip(embedding);
+          memory::insert_promoted_with_embedding(tx, &id, project, category, content, now, emb).await?;
+          summary.inserted += 1;
+        }
+      }
     }
-    .await;
-    result.with_context(|| format!("promote historian facts for project {project}"))
+    Ok(summary)
+  }
+  .await;
+  result.with_context(|| format!("promote historian facts for project {project}"))
 }

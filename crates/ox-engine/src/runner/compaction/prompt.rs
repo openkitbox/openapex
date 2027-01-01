@@ -5,9 +5,11 @@ use ox_schema::message::{Compaction, Message};
 
 use super::TRUNCATION_MARKER;
 
-pub(super) const COMPACTION_SYSTEM: &str = "You summarize conversations so another agent can resume the work. Summarize only; do not continue the task.";
+pub(super) const COMPACTION_SYSTEM: &str =
+  "You summarize conversations so another agent can resume the work. Summarize only; do not continue the task.";
 
-const FIRST: &str = "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.";
+const FIRST: &str =
+  "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.";
 const UPDATE: &str = "Update the existing checkpoint in the conversation above into one consolidated summary.
 
 Newer history always takes precedence over the existing checkpoint. Remove anything it contradicts, supersedes, resolves or makes stale.
@@ -67,54 +69,52 @@ Do not continue the task or call tools.
 Return only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary."#;
 
 fn instruction(has_checkpoint: bool) -> String {
-    let intro = if has_checkpoint { UPDATE } else { FIRST };
-    format!("{intro}\n\n{TEMPLATE}")
+  let intro = if has_checkpoint { UPDATE } else { FIRST };
+  format!("{intro}\n\n{TEMPLATE}")
 }
 
 pub(super) fn for_transcript(transcript: &[ChatMessage]) -> String {
-    instruction(transcript.iter().any(|message| {
-        matches!(message, ChatMessage::User { content }
+  instruction(transcript.iter().any(|message| {
+    matches!(message, ChatMessage::User { content }
             if content.as_str().starts_with("<conversation-checkpoint>"))
-    }))
+  }))
 }
 
 /// The prefix builder renders the latest completed checkpoint, if any.
 pub(super) fn for_rows(rows: &[Message]) -> String {
-    instruction(rows.iter().rev().any(|message| {
-        matches!(message, Message::Compaction(message) if matches!(message.compaction, Compaction::Completed(_)))
-    }))
+  instruction(
+    rows
+      .iter()
+      .rev()
+      .any(|message| matches!(message, Message::Compaction(message) if matches!(message.compaction, Compaction::Completed(_)))),
+  )
 }
 
 const BUDGET: &str = "Output budget: at most ";
 const UNIT: &str = " tokens.";
 
 fn budget_echo(body: &str) -> bool {
-    body.strip_prefix(BUDGET)
-        .and_then(|text| text.strip_suffix(UNIT))
-        .is_some_and(|number| number.parse::<u64>().is_ok())
+  body.strip_prefix(BUDGET).and_then(|text| text.strip_suffix(UNIT)).is_some_and(|number| number.parse::<u64>().is_ok())
 }
 
 /// Only the final, engine-authored user message is mutable. Remove its previous
 /// target before a retry, including when the nudge becomes the new last turn.
 fn instruction_tail(request: &mut ChatRequest) -> anyhow::Result<&mut String> {
-    let Some(ChatMessage::User {
-        content: UserContent::Text(text),
-    }) = request.messages.last_mut()
-    else {
-        anyhow::bail!("missing summary instruction");
-    };
-    if let Some((base, tail)) = text.rsplit_once("\n\n")
-        && budget_echo(tail)
-    {
-        text.truncate(base.len());
-    }
-    Ok(text)
+  let Some(ChatMessage::User { content: UserContent::Text(text) }) = request.messages.last_mut() else {
+    anyhow::bail!("missing summary instruction");
+  };
+  if let Some((base, tail)) = text.rsplit_once("\n\n")
+    && budget_echo(tail)
+  {
+    text.truncate(base.len());
+  }
+  Ok(text)
 }
 
 pub(super) fn set_target(request: &mut ChatRequest, tokens: u64) -> anyhow::Result<()> {
-    use std::fmt::Write as _;
-    write!(instruction_tail(request)?, "\n\n{BUDGET}{tokens}{UNIT}")?;
-    Ok(())
+  use std::fmt::Write as _;
+  write!(instruction_tail(request)?, "\n\n{BUDGET}{tokens}{UNIT}")?;
+  Ok(())
 }
 
 /// Upstream `NUDGE` (compaction.ts): the one re-ask sent when the reply
@@ -122,93 +122,69 @@ pub(super) fn set_target(request: &mut ChatRequest, tokens: u64) -> anyhow::Resu
 const NUDGE: &str = "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template.";
 
 pub(super) fn append_nudge(request: &mut ChatRequest) -> anyhow::Result<()> {
-    instruction_tail(request)?;
-    request.messages.push(ChatMessage::user(NUDGE));
-    Ok(())
+  instruction_tail(request)?;
+  request.messages.push(ChatMessage::user(NUDGE));
+  Ok(())
 }
 
 /// One real template section, not a list of headings or a clamp marker.
 pub(super) fn filled(summary: &str) -> bool {
-    let mut section = false;
-    for line in summary.lines().map(str::trim) {
-        if line.starts_with("##") || line.starts_with("# ") {
-            section = TEMPLATE.lines().any(|heading| heading == line);
-        } else if section && summary_content(line) {
-            return true;
-        }
+  let mut section = false;
+  for line in summary.lines().map(str::trim) {
+    if line.starts_with("##") || line.starts_with("# ") {
+      section = TEMPLATE.lines().any(|heading| heading == line);
+    } else if section && summary_content(line) {
+      return true;
     }
-    false
+  }
+  false
 }
 
 fn summary_wrapper(tag: &str) -> bool {
-    let name = tag.trim_matches('/').trim();
-    [
-        "template",
-        "summary",
-        "conversation-checkpoint",
-        "recent-context",
-    ]
-    .iter()
-    .any(|known| name.eq_ignore_ascii_case(known))
+  let name = tag.trim_matches('/').trim();
+  ["template", "summary", "conversation-checkpoint", "recent-context"].iter().any(|known| name.eq_ignore_ascii_case(known))
 }
 
 /// Peel only edge decorations for validation. Each step shortens the borrowed
 /// slice; a dot inside a version or decimal is not a list delimiter.
 fn summary_body(mut body: &str) -> &str {
-    while let Some((rest, tag)) = body.strip_suffix('>').and_then(|s| s.rsplit_once('<'))
-        && summary_wrapper(tag)
+  while let Some((rest, tag)) = body.strip_suffix('>').and_then(|s| s.rsplit_once('<'))
+    && summary_wrapper(tag)
+  {
+    body = rest.trim_end();
+  }
+  loop {
+    if let Some((tag, rest)) = body.strip_prefix('<').and_then(|s| s.split_once('>'))
+      && summary_wrapper(tag)
     {
-        body = rest.trim_end();
+      body = rest.trim_start();
+      continue;
     }
-    loop {
-        if let Some((tag, rest)) = body.strip_prefix('<').and_then(|s| s.split_once('>'))
-            && summary_wrapper(tag)
-        {
-            body = rest.trim_start();
-            continue;
-        }
-        let suffix = body.trim_start_matches(|c: char| c.is_ascii_digit());
-        let item = if suffix.len() < body.len() {
-            suffix.strip_prefix(['.', ')'])
-        } else {
-            body.strip_prefix(['-', '*', '+'])
-        };
-        if let Some(rest) = item
-            && (rest.is_empty()
-                || rest.starts_with(char::is_whitespace)
-                || rest.starts_with(['<', '[', '(']))
-        {
-            body = rest.trim_start();
-        } else {
-            return body;
-        }
+    let suffix = body.trim_start_matches(|c: char| c.is_ascii_digit());
+    let item = if suffix.len() < body.len() { suffix.strip_prefix(['.', ')']) } else { body.strip_prefix(['-', '*', '+']) };
+    if let Some(rest) = item
+      && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with(['<', '[', '(']))
+    {
+      body = rest.trim_start();
+    } else {
+      return body;
     }
+  }
 }
 
 fn summary_content(line: &str) -> bool {
-    let body = summary_body(line);
-    if body == TRUNCATION_MARKER.trim()
-        || body.starts_with("```")
-        || body.starts_with("~~~")
-        || !body.chars().any(char::is_alphanumeric)
-    {
-        return false;
-    }
-    let bare = body.trim_matches(['(', ')', '[', ']', '*', ' ']);
-    if ["none", "n/a", "empty", "无", "暂无", "placeholder"]
-        .iter()
-        .any(|word| bare.eq_ignore_ascii_case(word))
-    {
-        return false;
-    }
-    !budget_echo(body)
-        && ![FIRST, UPDATE, TEMPLATE, NUDGE, COMPACTION_SYSTEM]
-            .iter()
-            .any(|prompt| {
-                prompt.lines().any(|hint| {
-                    hint == line || hint == body || hint.strip_prefix("- ") == Some(body)
-                })
-            })
+  let body = summary_body(line);
+  if body == TRUNCATION_MARKER.trim() || body.starts_with("```") || body.starts_with("~~~") || !body.chars().any(char::is_alphanumeric) {
+    return false;
+  }
+  let bare = body.trim_matches(['(', ')', '[', ']', '*', ' ']);
+  if ["none", "n/a", "empty", "无", "暂无", "placeholder"].iter().any(|word| bare.eq_ignore_ascii_case(word)) {
+    return false;
+  }
+  !budget_echo(body)
+    && ![FIRST, UPDATE, TEMPLATE, NUDGE, COMPACTION_SYSTEM]
+      .iter()
+      .any(|prompt| prompt.lines().any(|hint| hint == line || hint == body || hint.strip_prefix("- ") == Some(body)))
 }
 
 #[cfg(test)]

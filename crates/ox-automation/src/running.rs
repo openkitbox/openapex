@@ -10,50 +10,40 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// guard keeps the marker until execution settles.
 #[derive(Debug, Default)]
 pub struct RunningBook {
-    running: Mutex<HashSet<String>>,
+  running: Mutex<HashSet<String>>,
 }
 
 /// RAII marker holding one automation id in [`RunningBook`] until dropped.
 #[derive(Debug)]
 #[must_use = "dropping the guard releases the automation"]
 pub struct RunningGuard {
-    book: Arc<RunningBook>,
-    id: String,
+  book: Arc<RunningBook>,
+  id: String,
 }
 
 impl RunningBook {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
 
-    #[must_use]
-    pub fn contains(&self, id: &str) -> bool {
-        self.running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(id)
-    }
+  #[must_use]
+  pub fn contains(&self, id: &str) -> bool {
+    self.running.lock().unwrap_or_else(PoisonError::into_inner).contains(id)
+  }
 
-    #[must_use = "dropping the guard releases the automation"]
-    pub fn try_begin(self: &Arc<Self>, id: &str) -> Option<RunningGuard> {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        if !running.insert(id.to_owned()) {
-            return None;
-        }
-        Some(RunningGuard {
-            book: Arc::clone(self),
-            id: id.to_owned(),
-        })
+  #[must_use = "dropping the guard releases the automation"]
+  pub fn try_begin(self: &Arc<Self>, id: &str) -> Option<RunningGuard> {
+    let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+    if !running.insert(id.to_owned()) {
+      return None;
     }
+    Some(RunningGuard { book: Arc::clone(self), id: id.to_owned() })
+  }
 }
 
 impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        self.book
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.id);
-    }
+  fn drop(&mut self) {
+    self.book.running.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
+  }
 }

@@ -25,21 +25,19 @@ const STATUSES: [&str; 4] = ["pending", "in_progress", "completed", "cancelled"]
 pub struct TodoWriteTool;
 
 impl Tool for TodoWriteTool {
-    fn name(&self) -> &str {
-        "todowrite"
-    }
+  fn name(&self) -> &str {
+    "todowrite"
+  }
 
-    fn guidance(&self) -> Option<&'static str> {
-        Some(
-            "Track multi-step work with todowrite: send the full list on every call; it replaces the previous one.",
-        )
-    }
+  fn guidance(&self) -> Option<&'static str> {
+    Some("Track multi-step work with todowrite: send the full list on every call; it replaces the previous one.")
+  }
 
-    fn definition(&self) -> ToolDef {
-        ToolDef::function(
-            "todowrite",
-            // Upstream `packages/core/src/tool/todowrite.txt` verbatim.
-            "Create and update a todo list for the current session. The user sees it as your \
+  fn definition(&self) -> ToolDef {
+    ToolDef::function(
+      "todowrite",
+      // Upstream `packages/core/src/tool/todowrite.txt` verbatim.
+      "Create and update a todo list for the current session. The user sees it as your \
              working plan.\n\n\
              Use it proactively when a task has 3 or more distinct steps, or when the user gives \
              several tasks or asks for a todo list. Skip it for a single simple task or a purely \
@@ -48,46 +46,42 @@ impl Tool for TodoWriteTool {
              - Mark items `in_progress` when you start them and `completed` as soon as they're \
              actually done.\n\
              - Only call it when the list changes.",
-            object_param(
-                vec![(
-                    "todos",
-                    json!({
-                        "type": "array",
-                        "description": "The updated todo list",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "content": param("string", "Brief description of the task"),
-                                "status": {
-                                    "type": "string",
-                                    "enum": STATUSES,
-                                    "description": "Current status of the task: pending, \
-                                                    in_progress, completed, cancelled",
-                                },
-                            },
-                            "required": ["content", "status"],
-                            "additionalProperties": false,
-                        },
-                    }),
-                )],
-                &["todos"],
-            ),
-        )
-    }
+      object_param(
+        vec![(
+          "todos",
+          json!({
+              "type": "array",
+              "description": "The updated todo list",
+              "items": {
+                  "type": "object",
+                  "properties": {
+                      "content": param("string", "Brief description of the task"),
+                      "status": {
+                          "type": "string",
+                          "enum": STATUSES,
+                          "description": "Current status of the task: pending, \
+                                          in_progress, completed, cancelled",
+                      },
+                  },
+                  "required": ["content", "status"],
+                  "additionalProperties": false,
+              },
+          }),
+        )],
+        &["todos"],
+      ),
+    )
+  }
 
-    fn execute(
-        &self,
-        _ctx: ToolContext,
-        input: Value,
-    ) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + '_>> {
-        Box::pin(async move {
-            let todos = match decode(&input) {
-                Ok(todos) => todos,
-                Err(message) => return fail(format!("Invalid todowrite arguments: {message}")),
-            };
-            ok_text(summarize(todos)).with_metadata(json!({ "todos": todos }))
-        })
-    }
+  fn execute(&self, _ctx: ToolContext, input: Value) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + '_>> {
+    Box::pin(async move {
+      let todos = match decode(&input) {
+        Ok(todos) => todos,
+        Err(message) => return fail(format!("Invalid todowrite arguments: {message}")),
+      };
+      ok_text(summarize(todos)).with_metadata(json!({ "todos": todos }))
+    })
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -99,33 +93,30 @@ impl Tool for TodoWriteTool {
 /// the tool validates its own input; a failure is recoverable — the model
 /// retries with a valid list.
 fn decode(input: &Value) -> Result<&[Value], String> {
-    let Some(object) = input.as_object() else {
-        return Err("Expected an object".to_owned());
+  let Some(object) = input.as_object() else {
+    return Err("Expected an object".to_owned());
+  };
+  let Some(todos) = object.get("todos") else {
+    return Err("Missing `todos`".to_owned());
+  };
+  let Some(todos) = todos.as_array() else {
+    return Err("`todos` must be an array".to_owned());
+  };
+  for (index, item) in todos.iter().enumerate() {
+    let Some(row) = item.as_object() else {
+      return Err(format!("`todos[{index}]` must be an object"));
     };
-    let Some(todos) = object.get("todos") else {
-        return Err("Missing `todos`".to_owned());
-    };
-    let Some(todos) = todos.as_array() else {
-        return Err("`todos` must be an array".to_owned());
-    };
-    for (index, item) in todos.iter().enumerate() {
-        let Some(row) = item.as_object() else {
-            return Err(format!("`todos[{index}]` must be an object"));
-        };
-        if !matches!(row.get("content"), Some(Value::String(_))) {
-            return Err(format!("`todos[{index}].content` must be a string"));
-        }
-        match row.get("status").and_then(Value::as_str) {
-            Some(status) if STATUSES.contains(&status) => {}
-            _ => {
-                return Err(format!(
-                    "`todos[{index}].status` must be one of {}",
-                    STATUSES.join(", ")
-                ));
-            }
-        }
+    if !matches!(row.get("content"), Some(Value::String(_))) {
+      return Err(format!("`todos[{index}].content` must be a string"));
     }
-    Ok(todos)
+    match row.get("status").and_then(Value::as_str) {
+      Some(status) if STATUSES.contains(&status) => {}
+      _ => {
+        return Err(format!("`todos[{index}].status` must be one of {}", STATUSES.join(", ")));
+      }
+    }
+  }
+  Ok(todos)
 }
 
 /// Upstream `summarize()` verbatim: `Todos updated: 2/5 completed, 1 in
@@ -133,33 +124,25 @@ fn decode(input: &Value) -> Result<&[Value], String> {
 /// `Todos cleared`. In-progress contents are JSON-quoted (upstream
 /// `JSON.stringify`).
 fn summarize(todos: &[Value]) -> String {
-    if todos.is_empty() {
-        return "Todos cleared".to_owned();
+  if todos.is_empty() {
+    return "Todos cleared".to_owned();
+  }
+  let count = |status: &str| todos.iter().filter(|todo| todo.get("status").and_then(Value::as_str) == Some(status)).count();
+  let mut parts = vec![format!("{}/{} completed", count("completed"), todos.len())];
+  for status in ["in_progress", "pending", "cancelled"] {
+    let n = count(status);
+    if n > 0 {
+      parts.push(format!("{n} {}", status.replace('_', " ")));
     }
-    let count = |status: &str| {
-        todos
-            .iter()
-            .filter(|todo| todo.get("status").and_then(Value::as_str) == Some(status))
-            .count()
-    };
-    let mut parts = vec![format!("{}/{} completed", count("completed"), todos.len())];
-    for status in ["in_progress", "pending", "cancelled"] {
-        let n = count(status);
-        if n > 0 {
-            parts.push(format!("{n} {}", status.replace('_', " ")));
-        }
-    }
-    let active: Vec<String> = todos
-        .iter()
-        .filter(|todo| todo.get("status").and_then(Value::as_str) == Some("in_progress"))
-        .map(|todo| {
-            serde_json::to_string(todo.get("content").expect("validated string"))
-                .expect("string serialization")
-        })
-        .collect();
-    let mut out = format!("Todos updated: {}", parts.join(", "));
-    if !active.is_empty() {
-        out.push_str(&format!(". In progress: {}", active.join(", ")));
-    }
-    out
+  }
+  let active: Vec<String> = todos
+    .iter()
+    .filter(|todo| todo.get("status").and_then(Value::as_str) == Some("in_progress"))
+    .map(|todo| serde_json::to_string(todo.get("content").expect("validated string")).expect("string serialization"))
+    .collect();
+  let mut out = format!("Todos updated: {}", parts.join(", "));
+  if !active.is_empty() {
+    out.push_str(&format!(". In progress: {}", active.join(", ")));
+  }
+  out
 }

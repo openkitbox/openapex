@@ -370,6 +370,20 @@ not an ox capability.
 - Binary embedded resources, audio and resource-link prompts are rejected,
   not fetched implicitly.
 
+### Codex app-server provider
+
+Codex CLI uses its own app-server protocol. Configure it with
+`protocol = "codex"` and `command = ["codex", "app-server", "--stdio"]`.
+ox adapts Codex `thread/*` and `turn/*` messages at the process boundary into
+the same internal session/update contract used by ACP providers. The existing
+prompt assembly is sent as Codex `developerInstructions`, including the ox
+workflow, project `AGENTS.md`, `system_prompt`, and `instruction_files`.
+
+The adapter supports thread creation and resume, model discovery, streaming
+assistant/reasoning deltas, cancellation, and Codex approval requests. MCP
+servers remain managed by Codex app-server itself because its protocol does
+not expose ACP's per-session MCP contract.
+
 ## Automations and MCP Events
 
 Automations are **enabled by default**. Set the top-level `automations = false`

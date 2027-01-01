@@ -29,31 +29,24 @@ use ox_schema::id::now_millis;
 /// Mark `session_id` as carrying external content, naming the tool that
 /// brought it. Idempotent: a second mark only refreshes the timestamp.
 pub async fn mark(db: &Db, session_id: &str, tool: &str) -> Result<()> {
-    let key = ox_schema::support::session_taint_key(session_id);
-    let now = now_millis();
-    let conn = db.acquire_write().await?;
-    conn.execute(
-        "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)
+  let key = ox_schema::support::session_taint_key(session_id);
+  let now = now_millis();
+  let conn = db.acquire_write().await?;
+  conn
+    .execute(
+      "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = ?3",
-        (key, tool, now),
+      (key, tool, now),
     )
     .await
     .with_context(|| format!("mark session {session_id} as tainted by {tool}"))?;
-    Ok(())
+  Ok(())
 }
 
 /// Whether `session_id` has been marked.
 pub async fn is_tainted(db: &Db, session_id: &str) -> Result<bool> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare("SELECT 1 FROM kv WHERE key = ?1")
-        .await
-        .context("read session taint")?;
-    let row = optional(
-        &mut stmt,
-        [ox_schema::support::session_taint_key(session_id).as_str()],
-    )
-    .await
-    .context("read session taint")?;
-    Ok(row.is_some())
+  let conn = db.acquire().await?;
+  let mut stmt = conn.prepare("SELECT 1 FROM kv WHERE key = ?1").await.context("read session taint")?;
+  let row = optional(&mut stmt, [ox_schema::support::session_taint_key(session_id).as_str()]).await.context("read session taint")?;
+  Ok(row.is_some())
 }

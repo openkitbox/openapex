@@ -31,72 +31,66 @@ use tokio::task::JoinHandle;
 /// Composition-scoped registry of transport cleanup tasks.
 #[derive(Default)]
 pub struct Transports {
-    pending: Mutex<Vec<JoinHandle<()>>>,
-    sealed: AtomicBool,
+  pending: Mutex<Vec<JoinHandle<()>>>,
+  sealed: AtomicBool,
 }
 
 impl Transports {
-    /// An empty owner.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
+  /// An empty owner.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
 
-    /// Hand a cleanup task to this owner.
-    ///
-    /// # Errors
-    ///
-    /// Returns the handle back once the owner is sealed: ownership cannot be
-    /// transferred, so the caller must await it itself. Silently accepting it
-    /// would leave the task unobserved by anyone.
-    pub fn adopt(&self, cleanup: JoinHandle<()>) -> Result<(), JoinHandle<()>> {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if self.sealed.load(Ordering::Acquire) {
-            return Err(cleanup);
-        }
-        pending.push(cleanup);
-        Ok(())
+  /// Hand a cleanup task to this owner.
+  ///
+  /// # Errors
+  ///
+  /// Returns the handle back once the owner is sealed: ownership cannot be
+  /// transferred, so the caller must await it itself. Silently accepting it
+  /// would leave the task unobserved by anyone.
+  pub fn adopt(&self, cleanup: JoinHandle<()>) -> Result<(), JoinHandle<()>> {
+    let mut pending = self.pending.lock().unwrap_or_else(|poison| poison.into_inner());
+    if self.sealed.load(Ordering::Acquire) {
+      return Err(cleanup);
     }
+    pending.push(cleanup);
+    Ok(())
+  }
 
-    /// Seal and await every registered cleanup task. Idempotent: a repeat call
-    /// joins whatever was registered since the previous one.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first cleanup task that panicked (every other task is still
-    /// awaited first, so a panic cannot leave a child running unobserved).
-    pub async fn seal_and_join(&self) -> Result<(), String> {
-        let mut failure = None;
-        loop {
-            let tasks = {
-                let mut pending = self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                self.sealed.store(true, Ordering::Release);
-                std::mem::take(&mut *pending)
-            };
-            if tasks.is_empty() {
-                break;
-            }
-            for task in tasks {
-                if let Err(error) = task.await {
-                    failure.get_or_insert_with(|| format!("transport cleanup failed: {error}"));
-                }
-            }
+  /// Seal and await every registered cleanup task. Idempotent: a repeat call
+  /// joins whatever was registered since the previous one.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first cleanup task that panicked (every other task is still
+  /// awaited first, so a panic cannot leave a child running unobserved).
+  pub async fn seal_and_join(&self) -> Result<(), String> {
+    let mut failure = None;
+    loop {
+      let tasks = {
+        let mut pending = self.pending.lock().unwrap_or_else(|poison| poison.into_inner());
+        self.sealed.store(true, Ordering::Release);
+        std::mem::take(&mut *pending)
+      };
+      if tasks.is_empty() {
+        break;
+      }
+      for task in tasks {
+        if let Err(error) = task.await {
+          failure.get_or_insert_with(|| format!("transport cleanup failed: {error}"));
         }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+      }
     }
+    match failure {
+      Some(error) => Err(error),
+      None => Ok(()),
+    }
+  }
 
-    /// Whether shutdown already sealed this owner.
-    #[must_use]
-    pub fn is_sealed(&self) -> bool {
-        self.sealed.load(Ordering::Acquire)
-    }
+  /// Whether shutdown already sealed this owner.
+  #[must_use]
+  pub fn is_sealed(&self) -> bool {
+    self.sealed.load(Ordering::Acquire)
+  }
 }

@@ -38,21 +38,21 @@ pub use crate::permission::{Effect, Rule};
 /// The engine owns its meaning; fork projection preserves the stored marker.
 #[must_use]
 pub fn memory_mode_key(session_id: &str) -> String {
-    format!("mctx_memory_mode:{session_id}")
+  format!("mctx_memory_mode:{session_id}")
 }
 
 /// The `kv` key for a session's external-content marker.
 /// The engine owns its meaning; fork projection preserves the stored marker.
 #[must_use]
 pub fn session_taint_key(session_id: &str) -> String {
-    format!("mctx_tainted:{session_id}")
+  format!("mctx_tainted:{session_id}")
 }
 
 /// The `kv` key for a session's persisted tool-output Relief projection.
 /// The engine owns its payload; session deletion clears the stored row.
 #[must_use]
 pub fn tool_view_relief_key(session_id: &str) -> String {
-    format!("tool_view_relief:{session_id}")
+  format!("tool_view_relief:{session_id}")
 }
 
 /// Upstream `Snapshot.ID` (branded string). Plain string on the wire.
@@ -64,41 +64,35 @@ pub type SnapshotId = String;
 /// byte-exact round trips we preserve the distinction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Finite {
-    Int(i64),
-    Float(f64),
+  Int(i64),
+  Float(f64),
 }
 
 impl Serialize for Finite {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Finite::Int(n) => serializer.serialize_i64(*n),
-            Finite::Float(n) => serializer.serialize_f64(*n),
-        }
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    match self {
+      Finite::Int(n) => serializer.serialize_i64(*n),
+      Finite::Float(n) => serializer.serialize_f64(*n),
     }
+  }
 }
 
 impl<'de> Deserialize<'de> for Finite {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        match value {
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Ok(Finite::Int(i))
-                } else if let Some(u) = n.as_u64() {
-                    Ok(Finite::Int(
-                        i64::try_from(u).map_err(|_| serde::de::Error::custom("u64 overflow"))?,
-                    ))
-                } else {
-                    n.as_f64()
-                        .map(Finite::Float)
-                        .ok_or_else(|| serde::de::Error::custom("invalid finite number"))
-                }
-            }
-            other => Err(serde::de::Error::custom(format!(
-                "expected number, got {other}"
-            ))),
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    match value {
+      Value::Number(n) => {
+        if let Some(i) = n.as_i64() {
+          Ok(Finite::Int(i))
+        } else if let Some(u) = n.as_u64() {
+          Ok(Finite::Int(i64::try_from(u).map_err(|_| serde::de::Error::custom("u64 overflow"))?))
+        } else {
+          n.as_f64().map(Finite::Float).ok_or_else(|| serde::de::Error::custom("invalid finite number"))
         }
+      }
+      other => Err(serde::de::Error::custom(format!("expected number, got {other}"))),
     }
+  }
 }
 
 /// `Money.USD` — `Schema.Finite` on the wire.
@@ -118,18 +112,18 @@ pub type SessionMetadata = std::collections::BTreeMap<String, Value>;
 /// Upstream `SessionError.Error` (`Session.StructuredError`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionError {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub response: Option<SessionErrorResponse>,
+  #[serde(rename = "type")]
+  pub kind: String,
+  pub message: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub status: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub response: Option<SessionErrorResponse>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionErrorResponse {
-    pub body: String,
+  pub body: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -140,15 +134,15 @@ pub struct SessionErrorResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum Content {
-    #[serde(rename = "text")]
-    Text { text: String },
-    #[serde(rename = "file")]
-    File {
-        uri: String,
-        mime: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-    },
+  #[serde(rename = "text")]
+  Text { text: String },
+  #[serde(rename = "file")]
+  File {
+    uri: String,
+    mime: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+  },
 }
 
 // ---------------------------------------------------------------------------
@@ -158,18 +152,18 @@ pub enum Content {
 /// Upstream `FinishReason` literal union.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum FinishReason {
-    #[serde(rename = "stop")]
-    Stop,
-    #[serde(rename = "length")]
-    Length,
-    #[serde(rename = "tool-calls")]
-    ToolCalls,
-    #[serde(rename = "content-filter")]
-    ContentFilter,
-    #[serde(rename = "error")]
-    Error,
-    #[serde(rename = "unknown")]
-    Unknown,
+  #[serde(rename = "stop")]
+  Stop,
+  #[serde(rename = "length")]
+  Length,
+  #[serde(rename = "tool-calls")]
+  ToolCalls,
+  #[serde(rename = "content-filter")]
+  ContentFilter,
+  #[serde(rename = "error")]
+  Error,
+  #[serde(rename = "unknown")]
+  Unknown,
 }
 
 // ---------------------------------------------------------------------------
@@ -179,28 +173,28 @@ pub enum FinishReason {
 /// Upstream `TokenUsage.Info`, plus ox-only estimate and provenance extensions.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct TokenUsage {
-    pub input: i64,
-    pub output: i64,
-    pub reasoning: i64,
-    pub cache: TokenCache,
-    /// ox extension (not in upstream `TokenUsage.Info`): `Some(true)` when
-    /// `input` is an estimate from the sent request's size because the stream
-    /// carried no usage. Absent for provider-reported usage, so those rows
-    /// serialize exactly as upstream's shape.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated: Option<bool>,
-    /// `Some(true)` means the output split includes a trusted reasoning count;
-    /// `Some(false)` means no trusted reasoning split was available (including
-    /// an estimate, an absent or unmarked count, or an invalid count). `None`
-    /// is retained only for historical rows that predate this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_reported: Option<bool>,
+  pub input: i64,
+  pub output: i64,
+  pub reasoning: i64,
+  pub cache: TokenCache,
+  /// ox extension (not in upstream `TokenUsage.Info`): `Some(true)` when
+  /// `input` is an estimate from the sent request's size because the stream
+  /// carried no usage. Absent for provider-reported usage, so those rows
+  /// serialize exactly as upstream's shape.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub estimated: Option<bool>,
+  /// `Some(true)` means the output split includes a trusted reasoning count;
+  /// `Some(false)` means no trusted reasoning split was available (including
+  /// an estimate, an absent or unmarked count, or an invalid count). `None`
+  /// is retained only for historical rows that predate this field.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reasoning_reported: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct TokenCache {
-    pub read: i64,
-    pub write: i64,
+  pub read: i64,
+  pub write: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -210,11 +204,11 @@ pub struct TokenCache {
 /// Upstream `Model.Ref`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelRef {
-    pub id: String,
-    #[serde(rename = "providerID")]
-    pub provider_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub variant: Option<String>,
+  pub id: String,
+  #[serde(rename = "providerID")]
+  pub provider_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub variant: Option<String>,
 }
 
 /// The product-reserved logical model id for cheap auxiliary work: session
@@ -233,31 +227,31 @@ pub const SLIM: &str = "slim";
 /// `SessionInbox.UserPayload` (`...Prompt.fields`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Prompt {
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub files: Option<Vec<FileAttachment>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agents: Option<Vec<AgentAttachment>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skills: Option<Vec<SkillAttachment>>,
+  pub text: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub files: Option<Vec<FileAttachment>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub agents: Option<Vec<AgentAttachment>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub skills: Option<Vec<SkillAttachment>>,
 }
 
 /// Upstream `Prompt.FileSource` (tagged union on `type`: inline | uri).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum FileSource {
-    #[serde(rename = "inline")]
-    Inline,
-    #[serde(rename = "uri")]
-    Uri { uri: String },
+  #[serde(rename = "inline")]
+  Inline,
+  #[serde(rename = "uri")]
+  Uri { uri: String },
 }
 
 /// Upstream `PromptMention`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PromptMention {
-    pub start: i64,
-    pub end: i64,
-    pub text: String,
+  pub start: i64,
+  pub end: i64,
+  pub text: String,
 }
 
 /// Upstream `PromptInput.FileAttachment` — the request-side shape of a prompt
@@ -265,43 +259,43 @@ pub struct PromptMention {
 /// the server materializes `uri` into `data`/`mime`/`source` at admission.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FileInput {
-    pub uri: String,
-    /// Where the bytes came from, for a `data:` upload whose original file
-    /// the server may not be able to reopen (upstream 2.2.3). Descriptive
-    /// only: the server never reads it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<FileSource>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mention: Option<PromptMention>,
+  pub uri: String,
+  /// Where the bytes came from, for a `data:` upload whose original file
+  /// the server may not be able to reopen (upstream 2.2.3). Descriptive
+  /// only: the server never reads it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source: Option<FileSource>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub description: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub mention: Option<PromptMention>,
 }
 
 /// Upstream `Prompt.FileAttachment`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FileAttachment {
-    /// Base64 payload. `Arc<str>` because the same payload is shared by the
-    /// inbox item, the event and the projected message row instead of being
-    /// deep-cloned at each hop (a 20 MiB image is ~27 MB of base64).
-    pub data: Arc<str>,
-    pub mime: String,
-    pub source: FileSource,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mention: Option<PromptMention>,
+  /// Base64 payload. `Arc<str>` because the same payload is shared by the
+  /// inbox item, the event and the projected message row instead of being
+  /// deep-cloned at each hop (a 20 MiB image is ~27 MB of base64).
+  pub data: Arc<str>,
+  pub mime: String,
+  pub source: FileSource,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub description: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub mention: Option<PromptMention>,
 }
 
 /// Upstream `Prompt.AgentAttachment`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AgentAttachment {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mention: Option<PromptMention>,
+  pub name: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub mention: Option<PromptMention>,
 }
 
 /// Upstream `Prompt.SkillAttachment`.
@@ -316,13 +310,13 @@ pub struct AgentAttachment {
 /// is ever emitted as `null` on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkillAttachment {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mention: Option<PromptMention>,
+  pub id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub text: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub mention: Option<PromptMention>,
 }
 
 // ---------------------------------------------------------------------------
@@ -332,9 +326,9 @@ pub struct SkillAttachment {
 /// Upstream `Location.Ref`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LocationRef {
-    pub directory: String,
-    #[serde(rename = "workspaceID", skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<String>,
+  pub directory: String,
+  #[serde(rename = "workspaceID", skip_serializing_if = "Option::is_none")]
+  pub workspace_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -345,16 +339,16 @@ pub struct LocationRef {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum ForkBoundary {
-    #[serde(rename = "before")]
-    Before {
-        #[serde(rename = "messageID")]
-        message_id: String,
-    },
-    #[serde(rename = "through")]
-    Through {
-        #[serde(rename = "messageID")]
-        message_id: String,
-    },
+  #[serde(rename = "before")]
+  Before {
+    #[serde(rename = "messageID")]
+    message_id: String,
+  },
+  #[serde(rename = "through")]
+  Through {
+    #[serde(rename = "messageID")]
+    message_id: String,
+  },
 }
 
 // ---------------------------------------------------------------------------
@@ -365,46 +359,46 @@ pub enum ForkBoundary {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ShellStatus {
-    Running,
-    Exited,
-    Timeout,
-    Killed,
+  Running,
+  Exited,
+  Timeout,
+  Killed,
 }
 
 /// Upstream `Shell.Output`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ShellOutput {
-    pub output: String,
-    pub cursor: i64,
-    pub size: i64,
-    pub truncated: bool,
+  pub output: String,
+  pub cursor: i64,
+  pub size: i64,
+  pub truncated: bool,
 }
 
 /// Upstream `Shell.Info`: the wire shape of a live shell session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ShellInfo {
-    pub id: String,
-    pub status: ShellStatus,
-    pub command: String,
-    pub cwd: String,
-    pub shell: String,
-    pub file: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub signal: Option<String>,
-    pub metadata: Record,
-    pub time: ShellInfoTime,
+  pub id: String,
+  pub status: ShellStatus,
+  pub command: String,
+  pub cwd: String,
+  pub shell: String,
+  pub file: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub pid: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub exit: Option<i32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub signal: Option<String>,
+  pub metadata: Record,
+  pub time: ShellInfoTime,
 }
 
 /// Epoch milliseconds of `Shell.Info.time`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShellInfoTime {
-    pub started: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed: Option<i64>,
+  pub started: i64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub completed: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -414,20 +408,20 @@ pub struct ShellInfoTime {
 /// Upstream `SessionProviderContext.Provenance`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderProvenance {
-    #[serde(rename = "providerID")]
-    pub provider_id: String,
-    pub provider: String,
-    #[serde(rename = "modelID")]
-    pub model_id: String,
-    pub route: String,
-    pub protocol: String,
-    pub endpoint: String,
+  #[serde(rename = "providerID")]
+  pub provider_id: String,
+  pub provider: String,
+  #[serde(rename = "modelID")]
+  pub model_id: String,
+  pub route: String,
+  pub protocol: String,
+  pub endpoint: String,
 }
 
 /// Upstream `SessionProviderContext.Info`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderContext {
-    pub version: u8, // upstream: Literal(1)
-    pub provenance: ProviderProvenance,
-    pub messages: Value,
+  pub version: u8, // upstream: Literal(1)
+  pub provenance: ProviderProvenance,
+  pub messages: Value,
 }

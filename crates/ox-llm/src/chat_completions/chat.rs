@@ -27,32 +27,23 @@ pub type BoxChatStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ChatError
 
 /// The boxed future [`Chat::stream_chat`] returns (async-fn-in-trait is not
 /// dyn-compatible).
-pub type ChatFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<BoxChatStream, ChatError>> + Send + 'a>>;
+pub type ChatFuture<'a> = Pin<Box<dyn Future<Output = Result<BoxChatStream, ChatError>> + Send + 'a>>;
 
 /// The streaming chat-completions seam. See the [module docs](self).
 pub trait Chat: Send + Sync {
-    /// Start a streaming chat completion for `request`.
-    fn stream_chat<'a>(&'a self, request: &'a ChatRequest) -> ChatFuture<'a>;
+  /// Start a streaming chat completion for `request`.
+  fn stream_chat<'a>(&'a self, request: &'a ChatRequest) -> ChatFuture<'a>;
 
-    /// Start a request while selecting an internal provider without adding a
-    /// provider field to the public wire request shape.
-    fn stream_chat_for<'a>(
-        &'a self,
-        request: &'a ChatRequest,
-        provider: Option<&'a str>,
-    ) -> ChatFuture<'a> {
-        let _ = provider;
-        self.stream_chat(request)
-    }
+  /// Start a request while selecting an internal provider without adding a
+  /// provider field to the public wire request shape.
+  fn stream_chat_for<'a>(&'a self, request: &'a ChatRequest, provider: Option<&'a str>) -> ChatFuture<'a> {
+    let _ = provider;
+    self.stream_chat(request)
+  }
 }
 
 impl Chat for ChatCompletionsClient {
-    fn stream_chat<'a>(&'a self, request: &'a ChatRequest) -> ChatFuture<'a> {
-        Box::pin(async move {
-            ChatCompletionsClient::stream_chat(self, request)
-                .await
-                .map(|stream| Box::pin(stream) as BoxChatStream)
-        })
-    }
+  fn stream_chat<'a>(&'a self, request: &'a ChatRequest) -> ChatFuture<'a> {
+    Box::pin(async move { ChatCompletionsClient::stream_chat(self, request).await.map(|stream| Box::pin(stream) as BoxChatStream) })
+  }
 }

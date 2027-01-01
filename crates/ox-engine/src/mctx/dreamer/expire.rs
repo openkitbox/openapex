@@ -51,19 +51,16 @@ pub const EXPIRE_REASON: &str = "expired: unconfirmed or unused";
 /// The policy at `now`: the cut-off instants the store compares against.
 #[must_use]
 pub(super) fn policy_at(now: i64) -> ExpirePolicy<'static> {
-    ExpirePolicy {
-        unconfirmed_before: now.saturating_sub(UNCONFIRMED_TTL),
-        unused_before: now.saturating_sub(UNUSED_TTL),
-        reason: EXPIRE_REASON,
-    }
+  ExpirePolicy {
+    unconfirmed_before: now.saturating_sub(UNCONFIRMED_TTL),
+    unused_before: now.saturating_sub(UNUSED_TTL),
+    reason: EXPIRE_REASON,
+  }
 }
 
 /// Run the task for `owner`: one store call, no model. The report counts the
 /// rows archived.
 pub(super) async fn run_expire(db: &Db, owner: &str, now: i64) -> Result<ApplyReport> {
-    let archived = memory::expire_memories(db, owner, &policy_at(now), now).await?;
-    Ok(ApplyReport {
-        archived,
-        ..ApplyReport::default()
-    })
+  let archived = memory::expire_memories(db, owner, &policy_at(now), now).await?;
+  Ok(ApplyReport { archived, ..ApplyReport::default() })
 }

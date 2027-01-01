@@ -23,20 +23,19 @@ use ox_schema::support::ModelRef;
 /// runner resolves the compression model once and passes it here and to the
 /// completion, then reads the [`Budget`] fields.
 pub(crate) fn budget_for(
-    config: &ox_core::config::Config,
-    catalog: &ox_llm::model_catalog::ModelCatalog,
-    provider: &str,
-    model_id: &str,
-    compression: Option<&ModelRef>,
-    baseline_tokens: u32,
+  config: &ox_core::config::Config,
+  catalog: &ox_llm::model_catalog::ModelCatalog,
+  provider: &str,
+  model_id: &str,
+  compression: Option<&ModelRef>,
+  baseline_tokens: u32,
 ) -> budget::Budget {
-    let window = |provider: &str, id: &str| {
-        let limits = catalog.runtime_limits_for(Some(provider), id).ok()?;
-        budget::fold_window(limits)
-    };
-    let historian = compression.and_then(|model| window(&model.provider_id, &model.id));
-    budget::Budget::derive(&config.magic_context, window(provider, model_id), historian)
-        .with_baseline(baseline_tokens)
+  let window = |provider: &str, id: &str| {
+    let limits = catalog.runtime_limits_for(Some(provider), id).ok()?;
+    budget::fold_window(limits)
+  };
+  let historian = compression.and_then(|model| window(&model.provider_id, &model.id));
+  budget::Budget::derive(&config.magic_context, window(provider, model_id), historian).with_baseline(baseline_tokens)
 }
 
 /// The `ctx_*` family's shared one-line system-layer guidance. The family's

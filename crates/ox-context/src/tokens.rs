@@ -47,7 +47,7 @@
 /// budget decision goes through [`counter_fn`] instead.
 #[must_use]
 pub fn heuristic(text: &str) -> usize {
-    heuristic_bytes(text.len())
+  heuristic_bytes(text.len())
 }
 
 /// [`heuristic`] for a length already known.
@@ -58,7 +58,7 @@ pub fn heuristic(text: &str) -> usize {
 /// step. Same arithmetic, so the two agree by construction.
 #[must_use]
 pub fn heuristic_bytes(bytes: usize) -> usize {
-    bytes.div_ceil(4)
+  bytes.div_ceil(4)
 }
 
 /// The session's counter in the shape the budget walks already take.
@@ -77,16 +77,12 @@ pub fn heuristic_bytes(bytes: usize) -> usize {
 /// at most one token per counted piece (a few dozen on a 25k budget). That is
 /// the conservative direction — the fill stops earlier, never later.
 pub fn counter_fn(ratio: f64) -> impl Fn(&str) -> usize + Sync + 'static {
-    let ratio = if ratio.is_finite() && ratio > 0.0 {
-        ratio
-    } else {
-        1.0
-    };
-    move |text| {
-        let count = heuristic(text);
-        if ratio == 1.0 {
-            return count;
-        }
-        ((count as f64) * ratio).ceil() as usize
+  let ratio = if ratio.is_finite() && ratio > 0.0 { ratio } else { 1.0 };
+  move |text| {
+    let count = heuristic(text);
+    if ratio == 1.0 {
+      return count;
     }
+    ((count as f64) * ratio).ceil() as usize
+  }
 }

@@ -37,47 +37,35 @@ const SECONDS_PER_WEEK: i64 = 7 * 24 * 60 * 60;
 /// Every unit is floored, never rounded.
 #[must_use]
 pub fn format_gap(seconds: i64) -> Option<String> {
-    if seconds < TEMPORAL_THRESHOLD_SECONDS {
-        return None;
-    }
+  if seconds < TEMPORAL_THRESHOLD_SECONDS {
+    return None;
+  }
 
-    if seconds < SECONDS_PER_HOUR {
-        let minutes = seconds / SECONDS_PER_MINUTE;
-        return Some(format!("+{minutes}m"));
-    }
+  if seconds < SECONDS_PER_HOUR {
+    let minutes = seconds / SECONDS_PER_MINUTE;
+    return Some(format!("+{minutes}m"));
+  }
 
-    if seconds < SECONDS_PER_DAY {
-        let hours = seconds / SECONDS_PER_HOUR;
-        let minutes = (seconds - hours * SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
-        return Some(if minutes == 0 {
-            format!("+{hours}h")
-        } else {
-            format!("+{hours}h {minutes}m")
-        });
-    }
+  if seconds < SECONDS_PER_DAY {
+    let hours = seconds / SECONDS_PER_HOUR;
+    let minutes = (seconds - hours * SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
+    return Some(if minutes == 0 { format!("+{hours}h") } else { format!("+{hours}h {minutes}m") });
+  }
 
-    if seconds < SECONDS_PER_WEEK {
-        let days = seconds / SECONDS_PER_DAY;
-        let hours = (seconds - days * SECONDS_PER_DAY) / SECONDS_PER_HOUR;
-        return Some(if hours == 0 {
-            format!("+{days}d")
-        } else {
-            format!("+{days}d {hours}h")
-        });
-    }
+  if seconds < SECONDS_PER_WEEK {
+    let days = seconds / SECONDS_PER_DAY;
+    let hours = (seconds - days * SECONDS_PER_DAY) / SECONDS_PER_HOUR;
+    return Some(if hours == 0 { format!("+{days}d") } else { format!("+{days}d {hours}h") });
+  }
 
-    let weeks = seconds / SECONDS_PER_WEEK;
-    let days = (seconds - weeks * SECONDS_PER_WEEK) / SECONDS_PER_DAY;
-    Some(if days == 0 {
-        format!("+{weeks}w")
-    } else {
-        format!("+{weeks}w {days}d")
-    })
+  let weeks = seconds / SECONDS_PER_WEEK;
+  let days = (seconds - weeks * SECONDS_PER_WEEK) / SECONDS_PER_DAY;
+  Some(if days == 0 { format!("+{weeks}w") } else { format!("+{weeks}w {days}d") })
 }
 
 /// The HTML comment line that precedes a user turn (`<!-- +1h 5m -->\n`), or
 /// `None` when the gap is below the threshold. Upstream `temporalMarkerPrefix`.
 #[must_use]
 pub fn marker_prefix(seconds: i64) -> Option<String> {
-    Some(format!("<!-- {} -->\n", format_gap(seconds)?))
+  Some(format!("<!-- {} -->\n", format_gap(seconds)?))
 }

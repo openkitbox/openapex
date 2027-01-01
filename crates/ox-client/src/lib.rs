@@ -44,10 +44,10 @@ const PASSWORD_VAR: &str = "OPENCODE_PASSWORD";
 /// The choices the client command line offers; everything else takes its default.
 #[derive(Debug, Default)]
 pub struct TuiOptions {
-    /// A server to use as given, instead of the managed service.
-    pub server: Option<String>,
-    /// The directory to open; the process working directory when unset.
-    pub directory: Option<PathBuf>,
+  /// A server to use as given, instead of the managed service.
+  pub server: Option<String>,
+  /// The directory to open; the process working directory when unset.
+  pub directory: Option<PathBuf>,
 }
 
 /// Whether this client follows the service it connects to.
@@ -56,111 +56,89 @@ pub struct TuiOptions {
 /// again. An explicit `--server` belongs to whoever passed it, so the client
 /// neither restarts it nor claims it will resume by itself.
 fn follows(server: Option<&str>) -> bool {
-    server.is_none()
+  server.is_none()
 }
 
 /// Runs the embedded TUI against the managed service, or against `options.server`,
 /// until the terminal quits.
 pub fn run(options: TuiOptions) -> Result<()> {
-    // An explicit `--server` is the user's choice: it is neither followed nor
-    // started, so only the managed service gets the follow transport.
-    let managed = follows(options.server.as_deref());
-    let endpoint = match options.server {
-        Some(url) => Endpoint {
-            url,
-            password: server_password()?,
-        },
-        None => ensure_service()?,
-    };
-    let paths = Paths::from_env().context("failed to resolve the client's paths")?;
-    let cli_config = CliConfig::new(&paths);
-    let info = config::load_with_defaults(&cli_config);
-    let config = Resolved::new(info, |name| std::env::var(name).ok());
-    // Requests go through a transport that finds the service again when one
-    // fails, starting a replacement when it died; the plain HTTP transport it
-    // forwards to is built the usual way. An explicit `--server` is the user's
-    // choice, so it is neither followed nor started here.
-    let client = if managed {
-        let inner = Client::new(&endpoint.url)
-            .with_context(|| format!("failed to use the server at {}", endpoint.url))?
-            .transport()
-            .clone();
-        let follow = Follow::new(inner, endpoint.clone());
-        Client::with_transport(&endpoint.url, Arc::new(follow))
-            .with_context(|| format!("failed to use the server at {}", endpoint.url))?
-    } else {
-        Client::new(&endpoint.url)
-            .with_context(|| format!("failed to use the server at {}", endpoint.url))?
-    }
-    .auth(Auth::password(endpoint.password));
-    // Resolved once: the TUI takes the directory as its location and as the
-    // `cwd` of its resume command, the only pair of owned copies at startup.
-    let directory = resolve_directory(options.directory.as_deref())?;
-    let location = directory
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("the directory {} is not UTF-8", directory.display()))?
-        .to_owned();
-    let config_dir = paths.config.clone();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .thread_name("opencode-tui")
-        .build()
-        .context("failed to start the TUI's runtime")?;
-    let launch = Launch {
-        deps: Deps {
-            client,
-            directory: location.clone(),
-            config,
-            roots: Some(Roots {
-                paths,
-                storage_channel: Channels::from_env().storage,
-            }),
-            route: Route::Home,
-            continue_: false,
-            events: true,
-            builtins: vec![
-                opencode_mermaid::plugin().into(),
-                opencode_latex::plugin().into(),
-            ],
-        },
-        args: Args {
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            local: true,
-            // The follow transport restarts a service that died, so the TUI may
-            // promise automatic resumption — but only for the managed service.
-            managed,
-            server_executable: server_binary(),
-            cwd: Some(location),
-            environment: Some(opencode_store::environment::session_environment()),
-            ..Args::default()
-        },
-        keep: Box::new(()),
-        plugins: Some(External {
-            config_dir,
-            cwd: directory,
-        }),
-        resume_token: None,
-        updater: None,
-    };
-    // The TUI runs its tasks on the runtime it is entered under.
-    let _guard = runtime.enter();
-    opencode_tui::run(launch).context("the terminal client failed")?;
-    Ok(())
+  // An explicit `--server` is the user's choice: it is neither followed nor
+  // started, so only the managed service gets the follow transport.
+  let managed = follows(options.server.as_deref());
+  let endpoint = match options.server {
+    Some(url) => Endpoint { url, password: server_password()? },
+    None => ensure_service()?,
+  };
+  let paths = Paths::from_env().context("failed to resolve the client's paths")?;
+  let cli_config = CliConfig::new(&paths);
+  let info = config::load_with_defaults(&cli_config);
+  let config = Resolved::new(info, |name| std::env::var(name).ok());
+  // Requests go through a transport that finds the service again when one
+  // fails, starting a replacement when it died; the plain HTTP transport it
+  // forwards to is built the usual way. An explicit `--server` is the user's
+  // choice, so it is neither followed nor started here.
+  let client = if managed {
+    let inner = Client::new(&endpoint.url).with_context(|| format!("failed to use the server at {}", endpoint.url))?.transport().clone();
+    let follow = Follow::new(inner, endpoint.clone());
+    Client::with_transport(&endpoint.url, Arc::new(follow)).with_context(|| format!("failed to use the server at {}", endpoint.url))?
+  } else {
+    Client::new(&endpoint.url).with_context(|| format!("failed to use the server at {}", endpoint.url))?
+  }
+  .auth(Auth::password(endpoint.password));
+  // Resolved once: the TUI takes the directory as its location and as the
+  // `cwd` of its resume command, the only pair of owned copies at startup.
+  let directory = resolve_directory(options.directory.as_deref())?;
+  let location = directory.to_str().ok_or_else(|| anyhow::anyhow!("the directory {} is not UTF-8", directory.display()))?.to_owned();
+  let config_dir = paths.config.clone();
+  let runtime = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_all()
+    .thread_name("opencode-tui")
+    .build()
+    .context("failed to start the TUI's runtime")?;
+  let launch = Launch {
+    deps: Deps {
+      client,
+      directory: location.clone(),
+      config,
+      roots: Some(Roots { paths, storage_channel: Channels::from_env().storage }),
+      route: Route::Home,
+      continue_: false,
+      events: true,
+      builtins: vec![opencode_mermaid::plugin().into(), opencode_latex::plugin().into()],
+    },
+    args: Args {
+      version: env!("CARGO_PKG_VERSION").to_owned(),
+      local: true,
+      // The follow transport restarts a service that died, so the TUI may
+      // promise automatic resumption — but only for the managed service.
+      managed,
+      server_executable: server_binary(),
+      cwd: Some(location),
+      environment: Some(opencode_store::environment::session_environment()),
+      ..Args::default()
+    },
+    keep: Box::new(()),
+    plugins: Some(External { config_dir, cwd: directory }),
+    resume_token: None,
+    updater: None,
+  };
+  // The TUI runs its tasks on the runtime it is entered under.
+  let _guard = runtime.enter();
+  opencode_tui::run(launch).context("the terminal client failed")?;
+  Ok(())
 }
 
 /// The password for `options.server`, which the environment supplies.
 fn server_password() -> Result<String> {
-    std::env::var(PASSWORD_VAR)
-        .with_context(|| format!("{PASSWORD_VAR} must hold the password of the --server"))
+  std::env::var(PASSWORD_VAR).with_context(|| format!("{PASSWORD_VAR} must hold the password of the --server"))
 }
 
 /// The directory the TUI opens: `directory`, or the working directory, as the
 /// real path (one directory, one location).
 fn resolve_directory(directory: Option<&Path>) -> Result<PathBuf> {
-    match directory {
-        Some(directory) => std::fs::canonicalize(directory)
-            .with_context(|| format!("failed to resolve the directory {}", directory.display())),
-        None => std::env::current_dir().context("failed to read the current directory"),
-    }
+  match directory {
+    Some(directory) => std::fs::canonicalize(directory).with_context(|| format!("failed to resolve the directory {}", directory.display())),
+    None => std::env::current_dir().context("failed to read the current directory"),
+  }
 }

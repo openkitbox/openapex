@@ -25,32 +25,28 @@ const STOP_AFTER: u32 = 2;
 /// What the drain should do after a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmptyInputVerdict {
-    Continue,
-    Stop,
+  Continue,
+  Stop,
 }
 
 /// Consecutive-step counter for argument-free tool calls.
 #[derive(Debug, Default)]
 pub(crate) struct EmptyInputGuard {
-    streak: u32,
+  streak: u32,
 }
 
 impl EmptyInputGuard {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
+  pub(crate) fn new() -> Self {
+    Self::default()
+  }
 
-    /// Feed one step's refused-call count and return the verdict.
-    pub(crate) fn observe(&mut self, empty_calls: u32) -> EmptyInputVerdict {
-        if empty_calls == 0 {
-            self.streak = 0;
-            return EmptyInputVerdict::Continue;
-        }
-        self.streak += 1;
-        if self.streak >= STOP_AFTER {
-            EmptyInputVerdict::Stop
-        } else {
-            EmptyInputVerdict::Continue
-        }
+  /// Feed one step's refused-call count and return the verdict.
+  pub(crate) fn observe(&mut self, empty_calls: u32) -> EmptyInputVerdict {
+    if empty_calls == 0 {
+      self.streak = 0;
+      return EmptyInputVerdict::Continue;
     }
+    self.streak += 1;
+    if self.streak >= STOP_AFTER { EmptyInputVerdict::Stop } else { EmptyInputVerdict::Continue }
+  }
 }

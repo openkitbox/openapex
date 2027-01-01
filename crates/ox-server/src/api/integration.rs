@@ -34,86 +34,79 @@ use ox_llm::config::{self, BuiltinProvider};
 /// the dialog cannot disagree with the router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Connection {
-    /// The builtin is not materialized: no credential, no provider, no models.
-    None,
-    /// Materialized from the credential file (what `/connect` writes).
-    Credential,
-    /// Materialized from the provider's environment variable.
-    Environment,
+  /// The builtin is not materialized: no credential, no provider, no models.
+  None,
+  /// Materialized from the credential file (what `/connect` writes).
+  Credential,
+  /// Materialized from the provider's environment variable.
+  Environment,
 }
 
 /// `materialized` is whether the running config carries the builtin;
 /// `stored` is whether the credential file holds its key.
 fn connection_of(materialized: bool, stored: bool) -> Connection {
-    if !materialized {
-        return Connection::None;
-    }
-    if stored {
-        Connection::Credential
-    } else {
-        Connection::Environment
-    }
+  if !materialized {
+    return Connection::None;
+  }
+  if stored { Connection::Credential } else { Connection::Environment }
 }
 
 /// One `IntegrationInfo`. Only the `key` method exists, so the dialog skips
 /// its method picker and opens the key prompt directly.
 fn info(builtin: &BuiltinProvider, connection: Connection) -> Value {
-    let label = format!("{} API key", builtin.label);
-    let connections = match connection {
-        Connection::None => json!([]),
-        Connection::Credential => json!([{
-            "type": "credential",
-            "id": builtin.id,
-            "label": label,
-            "method": "key",
-        }]),
-        Connection::Environment => json!([{ "type": "env", "name": builtin.env_key }]),
-    };
-    json!({
+  let label = format!("{} API key", builtin.label);
+  let connections = match connection {
+    Connection::None => json!([]),
+    Connection::Credential => json!([{
+        "type": "credential",
         "id": builtin.id,
-        "name": builtin.label,
-        "methods": [{ "type": "key", "label": label }],
-        "connections": connections,
-    })
+        "label": label,
+        "method": "key",
+    }]),
+    Connection::Environment => json!([{ "type": "env", "name": builtin.env_key }]),
+  };
+  json!({
+      "id": builtin.id,
+      "name": builtin.label,
+      "methods": [{ "type": "key", "label": label }],
+      "connections": connections,
+  })
 }
 
 /// `GET /api/integration` — every builtin, connected or not: the dialog's
 /// purpose is to offer the ones that are not connected yet.
 #[handler] // operation_id: integration.list
 pub(crate) async fn list(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let Some(state) = super::state(depot, res) else {
-        return;
-    };
-    let directory = super::compat::directory_of(req);
-    let services = state.services();
-    let credentials = match credential::load(&state.db).await {
-        Ok(credentials) => credentials,
-        Err(error) => {
-            tracing::error!(error = %format!("{error:#}"), "reading stored credentials failed");
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(json!({
-                "_tag": "StorageError",
-                "message": format!("could not read stored credentials: {error:#}"),
-            })));
-            return;
-        }
-    };
-    let data: Vec<Value> = config::BUILTINS
-        .iter()
-        .map(|builtin| {
-            let materialized = services.config.llm.builtins.contains_key(builtin.id);
-            info(
-                builtin,
-                connection_of(materialized, credentials.key(builtin.id).is_some()),
-            )
-        })
-        .collect();
-    res.render(Json(super::compat::envelope(&directory, json!(data))));
+  let Some(state) = super::state(depot, res) else {
+    return;
+  };
+  let directory = super::compat::directory_of(req);
+  let services = state.services();
+  let credentials = match credential::load(&state.db).await {
+    Ok(credentials) => credentials,
+    Err(error) => {
+      tracing::error!(error = %format!("{error:#}"), "reading stored credentials failed");
+      res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+      res.render(Json(json!({
+          "_tag": "StorageError",
+          "message": format!("could not read stored credentials: {error:#}"),
+      })));
+      return;
+    }
+  };
+  let data: Vec<Value> = config::BUILTINS
+    .iter()
+    .map(|builtin| {
+      let materialized = services.config.llm.builtins.contains_key(builtin.id);
+      info(builtin, connection_of(materialized, credentials.key(builtin.id).is_some()))
+    })
+    .collect();
+  res.render(Json(super::compat::envelope(&directory, json!(data))));
 }
 
 #[derive(Deserialize)]
 struct ConnectKeyBody {
-    key: String,
+  key: String,
 }
 
 /// `POST /api/integration/{integrationID}/connect/key` — store the key and
@@ -121,66 +114,66 @@ struct ConnectKeyBody {
 /// anything is written; the key itself is never logged.
 #[handler] // operation_id: integration.connect.key
 pub(crate) async fn connect_key(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let Some(state) = super::state(depot, res) else {
-        return;
-    };
-    let directory = super::compat::directory_of(req);
-    let id = req.param::<String>("integrationID").unwrap_or_default();
-    let Some(builtin) = config::builtin(&id) else {
-        res.status_code(StatusCode::NOT_FOUND);
-        res.render(Json(json!({
-            "_tag": "NotFoundError",
-            "message": format!("unknown integration: {id}"),
-        })));
-        return;
-    };
-    let Ok(body) = req.parse_json::<ConnectKeyBody>().await else {
-        res.status_code(StatusCode::BAD_REQUEST);
-        res.render(Json(json!({
-            "_tag": "InvalidRequestError",
-            "message": "expected a JSON body with a \"key\" string",
-            "field": "key",
-        })));
-        return;
-    };
-    if body.key.trim().is_empty() {
-        res.status_code(StatusCode::BAD_REQUEST);
-        res.render(Json(json!({
-            "_tag": "InvalidRequestError",
-            "message": "API key must not be empty",
-            "field": "key",
-        })));
-        return;
-    }
+  let Some(state) = super::state(depot, res) else {
+    return;
+  };
+  let directory = super::compat::directory_of(req);
+  let id = req.param::<String>("integrationID").unwrap_or_default();
+  let Some(builtin) = config::builtin(&id) else {
+    res.status_code(StatusCode::NOT_FOUND);
+    res.render(Json(json!({
+        "_tag": "NotFoundError",
+        "message": format!("unknown integration: {id}"),
+    })));
+    return;
+  };
+  let Ok(body) = req.parse_json::<ConnectKeyBody>().await else {
+    res.status_code(StatusCode::BAD_REQUEST);
+    res.render(Json(json!({
+        "_tag": "InvalidRequestError",
+        "message": "expected a JSON body with a \"key\" string",
+        "field": "key",
+    })));
+    return;
+  };
+  if body.key.trim().is_empty() {
+    res.status_code(StatusCode::BAD_REQUEST);
+    res.render(Json(json!({
+        "_tag": "InvalidRequestError",
+        "message": "API key must not be empty",
+        "field": "key",
+    })));
+    return;
+  }
 
-    let id = ox_schema::id::id("cred");
-    if let Err(error) = credential::set_key(&state.db, &id, builtin.id, &body.key).await {
-        tracing::error!(error = %format!("{error:#}"), "saving the provider key failed");
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        res.render(Json(json!({
-            "_tag": "StorageError",
-            "message": format!("could not store the key: {error:#}"),
-        })));
-        return;
-    }
+  let id = ox_schema::id::id("cred");
+  if let Err(error) = credential::set_key(&state.db, &id, builtin.id, &body.key).await {
+    tracing::error!(error = %format!("{error:#}"), "saving the provider key failed");
+    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+    res.render(Json(json!({
+        "_tag": "StorageError",
+        "message": format!("could not store the key: {error:#}"),
+    })));
+    return;
+  }
 
-    match crate::reload::run(state, &directory).await {
-        Ok(()) => {
-            res.status_code(StatusCode::NO_CONTENT);
-        }
-        Err(error) => {
-            // The key is already on disk, so a retry is a no-op write; the
-            // failure only means this process is still on the old services.
-            tracing::warn!(error = %format!("{error:#}"), "provider key saved but activation failed");
-            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-            res.render(Json(json!({
-                "_tag": "ServiceUnavailableError",
-                "message": format!(
-                    "key stored, but activating {} failed: {error:#}; restart ox to use it",
-                    builtin.id,
-                ),
-                "service": "provider",
-            })));
-        }
+  match crate::reload::run(state, &directory).await {
+    Ok(()) => {
+      res.status_code(StatusCode::NO_CONTENT);
     }
+    Err(error) => {
+      // The key is already on disk, so a retry is a no-op write; the
+      // failure only means this process is still on the old services.
+      tracing::warn!(error = %format!("{error:#}"), "provider key saved but activation failed");
+      res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+      res.render(Json(json!({
+          "_tag": "ServiceUnavailableError",
+          "message": format!(
+              "key stored, but activating {} failed: {error:#}; restart ox to use it",
+              builtin.id,
+          ),
+          "service": "provider",
+      })));
+    }
+  }
 }

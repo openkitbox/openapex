@@ -18,9 +18,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
-pub use ox_schema::service::{
-    Registration, ServicePaths, read_registration, service_paths, service_paths_for,
-};
+pub use ox_schema::service::{Registration, ServicePaths, read_registration, service_paths, service_paths_for};
 
 /// The local service identity used by the native CLI's managed service.
 pub const UPSTREAM_COMPAT_VERSION: &str = "local";
@@ -33,312 +31,261 @@ static REGISTRATION_FILES: OnceLock<Mutex<()>> = OnceLock::new();
 /// Service connection settings persisted in ox's service config file.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceConfig {
-    pub hostname: String,
-    pub port: u16,
-    pub password: String,
+  pub hostname: String,
+  pub port: u16,
+  pub password: String,
 }
 
 impl std::fmt::Debug for ServiceConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ServiceConfig")
-            .field("hostname", &self.hostname)
-            .field("port", &self.port)
-            .field("password", &"[REDACTED]")
-            .finish()
-    }
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter
+      .debug_struct("ServiceConfig")
+      .field("hostname", &self.hostname)
+      .field("port", &self.port)
+      .field("password", &"[REDACTED]")
+      .finish()
+  }
 }
 
 /// The result of checking whether a registration is still owned by this server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchDecision {
-    Keep,
-    Shutdown,
+  Keep,
+  Shutdown,
 }
 
 /// A registration that can remove only its still-owned file.
 #[derive(Debug)]
 pub struct RegistrationGuard {
-    path: PathBuf,
-    registration: Registration,
+  path: PathBuf,
+  registration: Registration,
 }
 
 /// Read persisted service settings, creating a private config when absent.
 pub fn load_or_create_config(path: &Path, default_port: u16) -> io::Result<ServiceConfig> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let raw: RawServiceConfig = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            let password_missing = raw.password.as_deref().is_none_or(str::is_empty);
-            let password = raw.password.filter(|password| !password.is_empty());
-            let port_missing = raw.port.is_none();
-            let port = match raw.port {
-                None => default_port,
-                Some(value) => value
-                    .as_u64()
-                    .and_then(|port| u16::try_from(port).ok())
-                    .filter(|port| *port != 0)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "port must be an integer from 1 through 65535",
-                        )
-                    })?,
-            };
-            let config = ServiceConfig {
-                hostname: raw.hostname.unwrap_or_else(|| DEFAULT_HOSTNAME.to_owned()),
-                port: port as u16,
-                password: password.unwrap_or_else(generate_password),
-            };
-            if password_missing || port_missing {
-                write_private_json(path, &config)?;
-            }
-            Ok(config)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let config = ServiceConfig {
-                hostname: DEFAULT_HOSTNAME.to_owned(),
-                port: default_port,
-                password: generate_password(),
-            };
-            write_private_json(path, &config)?;
-            Ok(config)
-        }
-        Err(error) => Err(error),
+  match fs::read(path) {
+    Ok(bytes) => {
+      let raw: RawServiceConfig = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+      let password_missing = raw.password.as_deref().is_none_or(str::is_empty);
+      let password = raw.password.filter(|password| !password.is_empty());
+      let port_missing = raw.port.is_none();
+      let port = match raw.port {
+        None => default_port,
+        Some(value) => value
+          .as_u64()
+          .and_then(|port| u16::try_from(port).ok())
+          .filter(|port| *port != 0)
+          .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "port must be an integer from 1 through 65535"))?,
+      };
+      let config = ServiceConfig {
+        hostname: raw.hostname.unwrap_or_else(|| DEFAULT_HOSTNAME.to_owned()),
+        port: port as u16,
+        password: password.unwrap_or_else(generate_password),
+      };
+      if password_missing || port_missing {
+        write_private_json(path, &config)?;
+      }
+      Ok(config)
     }
+    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+      let config = ServiceConfig { hostname: DEFAULT_HOSTNAME.to_owned(), port: default_port, password: generate_password() };
+      write_private_json(path, &config)?;
+      Ok(config)
+    }
+    Err(error) => Err(error),
+  }
 }
 
 #[derive(Debug, Deserialize)]
 struct RawServiceConfig {
-    hostname: Option<String>,
-    port: Option<serde_json::Value>,
-    password: Option<String>,
+  hostname: Option<String>,
+  port: Option<serde_json::Value>,
+  password: Option<String>,
 }
 
 fn generate_password() -> String {
-    let mut bytes = [0_u8; 32];
-    rand::rng().fill(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
+  let mut bytes = [0_u8; 32];
+  rand::rng().fill(&mut bytes);
+  URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Generate the per-process id written into a managed-service registration.
 #[must_use]
 pub fn new_registration_id() -> String {
-    let mut bytes = [0_u8; 16];
-    rand::rng().fill(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
+  let mut bytes = [0_u8; 16];
+  rand::rng().fill(&mut bytes);
+  URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Compare the registration currently on disk with the registration owned by a
 /// watcher. A missing, malformed, or changed file always shuts down.
 #[must_use]
 pub fn ownership_decision(expected: &Registration, found: Option<&Registration>) -> WatchDecision {
-    if found == Some(expected) {
-        WatchDecision::Keep
-    } else {
-        WatchDecision::Shutdown
-    }
+  if found == Some(expected) { WatchDecision::Keep } else { WatchDecision::Shutdown }
 }
 
 /// Write a registration atomically with private-file permissions.
-pub fn write_registration(
-    path: &Path,
-    registration: Registration,
-) -> io::Result<RegistrationGuard> {
-    let _lock = REGISTRATION_FILES
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Ok(existing) = read_registration(path)
-        && existing.pid != registration.pid
-        && pid_is_alive(existing.pid)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "managed service registration is owned by a live process",
-        ));
-    }
-    let guard = RegistrationGuard {
-        path: path.to_owned(),
-        registration,
-    };
-    write_private_json(&guard.path, &guard.registration)?;
-    Ok(guard)
+pub fn write_registration(path: &Path, registration: Registration) -> io::Result<RegistrationGuard> {
+  let _lock = REGISTRATION_FILES.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+  if let Ok(existing) = read_registration(path)
+    && existing.pid != registration.pid
+    && pid_is_alive(existing.pid)
+  {
+    return Err(io::Error::new(io::ErrorKind::AlreadyExists, "managed service registration is owned by a live process"));
+  }
+  let guard = RegistrationGuard { path: path.to_owned(), registration };
+  write_private_json(&guard.path, &guard.registration)?;
+  Ok(guard)
 }
 
 fn write_private_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    fs::create_dir_all(parent)?;
-    let temporary = unique_temp_path(parent, path.file_name().unwrap_or_default());
-    let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+  let parent = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+  fs::create_dir_all(parent)?;
+  let temporary = unique_temp_path(parent, path.file_name().unwrap_or_default());
+  let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+  let mut options = OpenOptions::new();
+  options.create_new(true).write(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
+  }
+  let mut file = match options.open(&temporary) {
+    Ok(file) => file,
+    Err(error) => {
+      let _ = fs::remove_file(&temporary);
+      return Err(error);
     }
-    let mut file = match options.open(&temporary) {
-        Ok(file) => file,
-        Err(error) => {
-            let _ = fs::remove_file(&temporary);
-            return Err(error);
-        }
-    };
-    if let Err(error) = std::io::Write::write_all(&mut file, &bytes) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    if let Err(error) = file.sync_all() {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    drop(file);
-    if let Err(error) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    Ok(())
+  };
+  if let Err(error) = std::io::Write::write_all(&mut file, &bytes) {
+    let _ = fs::remove_file(&temporary);
+    return Err(error);
+  }
+  if let Err(error) = file.sync_all() {
+    let _ = fs::remove_file(&temporary);
+    return Err(error);
+  }
+  drop(file);
+  if let Err(error) = fs::rename(&temporary, path) {
+    let _ = fs::remove_file(&temporary);
+    return Err(error);
+  }
+  Ok(())
 }
 
 #[must_use]
 pub(crate) fn format_host_port(hostname: &str, port: u16) -> String {
-    let host = hostname
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(hostname);
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
+  let host = hostname.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(hostname);
+  if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
 fn unique_temp_path(parent: &Path, filename: &std::ffi::OsStr) -> PathBuf {
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    parent.join(format!(
-        ".{}.tmp-{}-{}-{}",
-        filename.to_string_lossy(),
-        std::process::id(),
-        counter,
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos())
-    ))
+  let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+  parent.join(format!(
+    ".{}.tmp-{}-{}-{}",
+    filename.to_string_lossy(),
+    std::process::id(),
+    counter,
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |duration| duration.as_nanos())
+  ))
 }
 
 impl RegistrationGuard {
-    /// Remove the registration only when its complete ownership tuple remains.
-    pub fn release(self) -> io::Result<()> {
-        let _lock = REGISTRATION_FILES
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tombstone = unique_temp_path(
-            self.path.parent().unwrap_or_else(|| Path::new(".")),
-            self.path.file_name().unwrap_or_default(),
-        );
-        match fs::rename(&self.path, &tombstone) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        let owned = read_registration(&tombstone)
-            .map(|found| found == self.registration)
-            .unwrap_or(false);
-        if owned {
-            remove_file_if_present(&tombstone)
-        } else {
-            restore_non_owned_registration(&tombstone, &self.path)
-        }
+  /// Remove the registration only when its complete ownership tuple remains.
+  pub fn release(self) -> io::Result<()> {
+    let _lock = REGISTRATION_FILES.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tombstone = unique_temp_path(self.path.parent().unwrap_or_else(|| Path::new(".")), self.path.file_name().unwrap_or_default());
+    match fs::rename(&self.path, &tombstone) {
+      Ok(()) => {}
+      Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+      Err(error) => return Err(error),
     }
+    let owned = read_registration(&tombstone).map(|found| found == self.registration).unwrap_or(false);
+    if owned { remove_file_if_present(&tombstone) } else { restore_non_owned_registration(&tombstone, &self.path) }
+  }
 
-    /// Return the registration owned by this guard.
-    #[must_use]
-    pub fn registration(&self) -> &Registration {
-        &self.registration
-    }
+  /// Return the registration owned by this guard.
+  #[must_use]
+  pub fn registration(&self) -> &Registration {
+    &self.registration
+  }
 }
 
 fn restore_non_owned_registration(tombstone: &Path, path: &Path) -> io::Result<()> {
-    if path.exists() {
-        return remove_file_if_present(tombstone);
-    }
-    match fs::hard_link(tombstone, path) {
-        Ok(()) => remove_file_if_present(tombstone),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            remove_file_if_present(tombstone)
-        }
-        Err(error) => Err(error),
-    }
+  if path.exists() {
+    return remove_file_if_present(tombstone);
+  }
+  match fs::hard_link(tombstone, path) {
+    Ok(()) => remove_file_if_present(tombstone),
+    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => remove_file_if_present(tombstone),
+    Err(error) => Err(error),
+  }
 }
 
 fn remove_file_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+  match fs::remove_file(path) {
+    Ok(()) => Ok(()),
+    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+    Err(error) => Err(error),
+  }
 }
 
 /// Return whether a process id is currently alive on Unix.
 #[must_use]
 pub fn pid_is_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        if pid == 0 {
-            return false;
-        }
-        let Ok(pid) = libc::pid_t::try_from(pid) else {
-            return false;
-        };
-        // SAFETY: `kill(pid, 0)` sends no signal and only probes process
-        // existence. The integer conversion is bounded by the platform pid type.
-        let result = unsafe { libc::kill(pid, 0) };
-        result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+  #[cfg(unix)]
+  {
+    if pid == 0 {
+      return false;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+      return false;
+    };
+    // SAFETY: `kill(pid, 0)` sends no signal and only probes process
+    // existence. The integer conversion is bounded by the platform pid type.
+    let result = unsafe { libc::kill(pid, 0) };
+    result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = pid;
+    false
+  }
 }
 
 /// Spawn a low-frequency ownership monitor. The callback is invoked when the
 /// registration disappears or changes; the task exits on cancellation.
 pub async fn watch_registration(
-    path: PathBuf,
-    expected: Registration,
-    stop: tokio_util::sync::CancellationToken,
-    on_shutdown: impl FnOnce() + Send + 'static,
+  path: PathBuf,
+  expected: Registration,
+  stop: tokio_util::sync::CancellationToken,
+  on_shutdown: impl FnOnce() + Send + 'static,
 ) {
-    watch_registration_with_interval(path, expected, stop, Duration::from_secs(5), on_shutdown)
-        .await;
+  watch_registration_with_interval(path, expected, stop, Duration::from_secs(5), on_shutdown).await;
 }
 
 async fn watch_registration_with_interval(
-    path: PathBuf,
-    expected: Registration,
-    stop: tokio_util::sync::CancellationToken,
-    interval_duration: Duration,
-    on_shutdown: impl FnOnce() + Send + 'static,
+  path: PathBuf,
+  expected: Registration,
+  stop: tokio_util::sync::CancellationToken,
+  interval_duration: Duration,
+  on_shutdown: impl FnOnce() + Send + 'static,
 ) {
-    if stop.is_cancelled() {
-        return;
-    }
-    let mut interval = tokio::time::interval(interval_duration);
-    interval.tick().await;
-    loop {
-        tokio::select! {
-            _ = stop.cancelled() => return,
-            _ = interval.tick() => {
-                let found = read_registration(&path).ok();
-                if ownership_decision(&expected, found.as_ref()) == WatchDecision::Shutdown {
-                    on_shutdown();
-                    return;
-                }
+  if stop.is_cancelled() {
+    return;
+  }
+  let mut interval = tokio::time::interval(interval_duration);
+  interval.tick().await;
+  loop {
+    tokio::select! {
+        _ = stop.cancelled() => return,
+        _ = interval.tick() => {
+            let found = read_registration(&path).ok();
+            if ownership_decision(&expected, found.as_ref()) == WatchDecision::Shutdown {
+                on_shutdown();
+                return;
             }
         }
     }
+  }
 }

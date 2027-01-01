@@ -16,14 +16,11 @@ mod types;
 
 pub(crate) use detect::SECRET_PATTERNS;
 pub use engine::Engine;
-pub use types::{
-    CustomRule, Decision, Finding, FindingKind, Inspection, PlaceholderStyle, Policy, Redaction,
-    Redactions, Segment,
-};
+pub use types::{CustomRule, Decision, Finding, FindingKind, Inspection, PlaceholderStyle, Policy, Redaction, Redactions, Segment};
 
 /// Errors that make the engine fail closed.
 #[derive(Debug, thiserror::Error)]
 pub enum PrivacyError {
-    #[error("privacy policy rejected: {0}")]
-    InvalidPolicy(String),
+  #[error("privacy policy rejected: {0}")]
+  InvalidPolicy(String),
 }

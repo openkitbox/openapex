@@ -31,64 +31,61 @@ const KEY_VALUE: &str = "key";
 /// is skipped rather than failing: one unknown row must not cost the user
 /// every provider.
 pub async fn load(db: &Db) -> Result<Credentials> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT integration_id, value FROM credential
+  let conn = db.acquire().await?;
+  let mut stmt = conn
+    .prepare(
+      "SELECT integration_id, value FROM credential
              WHERE active = 1 AND integration_id IS NOT NULL",
-        )
-        .await
-        .context("prepare credential select")?;
-    let mut rows = stmt.query(()).await.context("query credential")?;
-    let mut credentials = Credentials::default();
-    while let Some(row) = rows.next().await? {
-        let integration_id: Option<String> = row.get(0)?;
-        let raw: String = row.get(1)?;
-        let Some(integration_id) = integration_id else {
-            continue;
-        };
-        match key_of(&raw) {
-            Some(key) => credentials.set(integration_id, key),
-            None => tracing::debug!(
-                integration = %integration_id,
-                "ignoring a credential that is not an API key"
-            ),
-        }
+    )
+    .await
+    .context("prepare credential select")?;
+  let mut rows = stmt.query(()).await.context("query credential")?;
+  let mut credentials = Credentials::default();
+  while let Some(row) = rows.next().await? {
+    let integration_id: Option<String> = row.get(0)?;
+    let raw: String = row.get(1)?;
+    let Some(integration_id) = integration_id else {
+      continue;
+    };
+    match key_of(&raw) {
+      Some(key) => credentials.set(integration_id, key),
+      None => tracing::debug!(
+          integration = %integration_id,
+          "ignoring a credential that is not an API key"
+      ),
     }
-    Ok(credentials)
+  }
+  Ok(credentials)
 }
 
 /// The `key` field of a stored value, when it is a key credential.
 fn key_of(raw: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(raw).ok()?;
-    if value.get("type")?.as_str()? != KEY_VALUE {
-        return None;
-    }
-    let key = value.get("key")?.as_str()?;
-    (!key.is_empty()).then(|| key.to_owned())
+  let value: Value = serde_json::from_str(raw).ok()?;
+  if value.get("type")?.as_str()? != KEY_VALUE {
+    return None;
+  }
+  let key = value.get("key")?.as_str()?;
+  (!key.is_empty()).then(|| key.to_owned())
 }
 
 /// Store `key` as the integration's single active credential, replacing any
 /// earlier one. The replace is a delete plus an insert inside one write
 /// transaction so a concurrent [`load`] never sees two active rows.
 pub async fn set_key(db: &Db, id: &str, integration_id: &str, key: &str) -> Result<()> {
-    let now = ox_schema::id::now_millis();
-    let value = json!({ "type": KEY_VALUE, "key": key }).to_string();
-    let label = format!("{integration_id} API key");
-    let tx = db.begin().await?;
-    tx.execute(
-        "DELETE FROM credential WHERE integration_id = ?1 AND method_id = ?2",
-        (integration_id, KEY_VALUE),
-    )
+  let now = ox_schema::id::now_millis();
+  let value = json!({ "type": KEY_VALUE, "key": key }).to_string();
+  let label = format!("{integration_id} API key");
+  let tx = db.begin().await?;
+  tx.execute("DELETE FROM credential WHERE integration_id = ?1 AND method_id = ?2", (integration_id, KEY_VALUE))
     .await
     .context("delete the previous credential")?;
-    tx.execute(
-        "INSERT INTO credential
+  tx.execute(
+    "INSERT INTO credential
            (id, integration_id, label, value, connector_id, method_id, active, time_created, time_updated)
          VALUES (?1, ?2, ?3, ?4, NULL, ?5, 1, ?6, ?6)",
-        (id, integration_id, label, value, KEY_VALUE, now),
-    )
-    .await
-    .context("insert the credential")?;
-    tx.commit().await
+    (id, integration_id, label, value, KEY_VALUE, now),
+  )
+  .await
+  .context("insert the credential")?;
+  tx.commit().await
 }

@@ -40,48 +40,29 @@ pub use ox_context::calibration::Calibration;
 /// cannot leak into another's, a fresh session starts neutral and re-measures in
 /// one turn, and a forgotten session removes its entry with the rest of its
 /// state ([`forget`]).
-pub(crate) type Store =
-    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Calibration>>>;
+pub(crate) type Store = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Calibration>>>;
 
 /// The session's ratio, `1.0` when unmeasured.
 pub(crate) fn ratio_for(store: &Store, session_id: &str, provider: &str, model: &str) -> f64 {
-    lock(store)
-        .get(session_id)
-        .map_or(1.0, |calibration| calibration.ratio(provider, model))
+  lock(store).get(session_id).map_or(1.0, |calibration| calibration.ratio(provider, model))
 }
 
 /// Whether the session still needs an observation for `model` (cheap check,
 /// taken before the measurement work).
 pub(crate) fn wants_sample(store: &Store, session_id: &str, provider: &str, model: &str) -> bool {
-    lock(store)
-        .get(session_id)
-        .is_none_or(|calibration| calibration.wants_sample(provider, model))
+  lock(store).get(session_id).is_none_or(|calibration| calibration.wants_sample(provider, model))
 }
 
 /// Record one observation for the session.
-pub(crate) fn observe(
-    store: &Store,
-    session_id: &str,
-    provider_id: &str,
-    model: &str,
-    provider_tokens: u64,
-    local: usize,
-) {
-    lock(store)
-        .entry(session_id.to_owned())
-        .or_default()
-        .observe(provider_id, model, provider_tokens, local);
+pub(crate) fn observe(store: &Store, session_id: &str, provider_id: &str, model: &str, provider_tokens: u64, local: usize) {
+  lock(store).entry(session_id.to_owned()).or_default().observe(provider_id, model, provider_tokens, local);
 }
 
 /// Drop a session's calibration (idle sweep, session delete, shutdown).
 pub(crate) fn forget(store: &Store, session_id: &str) {
-    lock(store).remove(session_id);
+  lock(store).remove(session_id);
 }
 
-fn lock(
-    store: &Store,
-) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Calibration>> {
-    store
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn lock(store: &Store) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Calibration>> {
+  store.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 
 use salvo::http::HeaderValue;
 use salvo::http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, RANGE,
+  ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
+  LAST_MODIFIED, RANGE,
 };
 use salvo::prelude::*;
 use serde_json::json;
@@ -35,299 +35,243 @@ const PREFIX: &str = "/api/fs/read/";
 
 #[handler]
 pub(crate) async fn read(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let Some(app) = super::state(depot, res) else {
-        return;
-    };
-    let raw = req.uri().path().strip_prefix(PREFIX).unwrap_or_default();
-    let relative = percent_decode(raw);
-    let location = directory_of(req);
-    let path = resolve(&location, &relative);
+  let Some(app) = super::state(depot, res) else {
+    return;
+  };
+  let raw = req.uri().path().strip_prefix(PREFIX).unwrap_or_default();
+  let relative = percent_decode(raw);
+  let location = directory_of(req);
+  let path = resolve(&location, &relative);
 
-    let Ok(metadata) = tokio::fs::metadata(&path).await else {
-        return not_found(res, &relative);
-    };
-    if !metadata.is_file() {
-        return not_found(res, &relative);
-    }
+  let Ok(metadata) = tokio::fs::metadata(&path).await else {
+    return not_found(res, &relative);
+  };
+  if !metadata.is_file() {
+    return not_found(res, &relative);
+  }
 
-    let size = metadata.len();
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|elapsed| elapsed.as_millis() as i64);
-    let tag = etag(size, modified);
-    let last_modified = modified.and_then(http_date);
+  let size = metadata.len();
+  let modified =
+    metadata.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|elapsed| elapsed.as_millis() as i64);
+  let tag = etag(size, modified);
+  let last_modified = modified.and_then(http_date);
 
-    if is_not_modified(req, &tag, last_modified.as_deref()) {
-        res.status_code(StatusCode::NOT_MODIFIED);
-        validators(res, &tag, last_modified.as_deref());
-        return;
-    }
-
-    let range = match req
-        .headers()
-        .get(RANGE)
-        .and_then(|value| value.to_str().ok())
-    {
-        Some(header) if if_range_matches(req, &tag, last_modified.as_deref()) => {
-            parse_range(header, size)
-        }
-        _ => Range::Full,
-    };
-    let (status, start, length) = match range {
-        Range::Unsatisfiable => {
-            res.status_code(StatusCode::RANGE_NOT_SATISFIABLE);
-            res.headers_mut()
-                .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            set_header(res, CONTENT_RANGE, &format!("bytes */{size}"));
-            return;
-        }
-        Range::Full => (StatusCode::OK, 0, size),
-        Range::Single { start, end } => (
-            StatusCode::PARTIAL_CONTENT,
-            start,
-            end.saturating_sub(start).saturating_add(1),
-        ),
-    };
-
-    let path_clone = path.clone();
-    let bytes = match app
-        .runtime
-        .own_blocking(move || read_slice(&path_clone, start, length))
-        .await
-    {
-        Ok(Ok(bytes)) => bytes,
-        _ => return not_found(res, &relative),
-    };
-
-    res.status_code(status);
+  if is_not_modified(req, &tag, last_modified.as_deref()) {
+    res.status_code(StatusCode::NOT_MODIFIED);
     validators(res, &tag, last_modified.as_deref());
-    res.headers_mut()
-        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    set_header(res, CONTENT_TYPE, mime_for(&path));
-    set_header(res, CONTENT_LENGTH, &length.to_string());
-    if let Range::Single { start, end } = range {
-        set_header(res, CONTENT_RANGE, &format!("bytes {start}-{end}/{size}"));
+    return;
+  }
+
+  let range = match req.headers().get(RANGE).and_then(|value| value.to_str().ok()) {
+    Some(header) if if_range_matches(req, &tag, last_modified.as_deref()) => parse_range(header, size),
+    _ => Range::Full,
+  };
+  let (status, start, length) = match range {
+    Range::Unsatisfiable => {
+      res.status_code(StatusCode::RANGE_NOT_SATISFIABLE);
+      res.headers_mut().insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+      set_header(res, CONTENT_RANGE, &format!("bytes */{size}"));
+      return;
     }
-    res.body(bytes);
+    Range::Full => (StatusCode::OK, 0, size),
+    Range::Single { start, end } => (StatusCode::PARTIAL_CONTENT, start, end.saturating_sub(start).saturating_add(1)),
+  };
+
+  let path_clone = path.clone();
+  let bytes = match app.runtime.own_blocking(move || read_slice(&path_clone, start, length)).await {
+    Ok(Ok(bytes)) => bytes,
+    _ => return not_found(res, &relative),
+  };
+
+  res.status_code(status);
+  validators(res, &tag, last_modified.as_deref());
+  res.headers_mut().insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+  set_header(res, CONTENT_TYPE, mime_for(&path));
+  set_header(res, CONTENT_LENGTH, &length.to_string());
+  if let Range::Single { start, end } = range {
+    set_header(res, CONTENT_RANGE, &format!("bytes {start}-{end}/{size}"));
+  }
+  res.body(bytes);
 }
 
 fn resolve(location: &str, relative: &str) -> PathBuf {
-    ox_core::home_paths::resolve_workspace_path(Path::new(location), relative)
+  ox_core::home_paths::resolve_workspace_path(Path::new(location), relative)
 }
 
 fn read_slice(path: &Path, start: u64, length: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::with_capacity(length as usize);
-    file.take(length).read_to_end(&mut bytes)?;
-    Ok(bytes)
+  use std::io::{Read as _, Seek as _, SeekFrom};
+  let mut file = std::fs::File::open(path)?;
+  file.seek(SeekFrom::Start(start))?;
+  let mut bytes = Vec::with_capacity(length as usize);
+  file.take(length).read_to_end(&mut bytes)?;
+  Ok(bytes)
 }
 
 fn not_found(res: &mut Response, path: &str) {
-    res.status_code(StatusCode::NOT_FOUND);
-    res.render(Json(json!({
-        "_tag": "FileNotFoundError",
-        "path": path,
-        "message": format!("File not found: {path}"),
-    })));
+  res.status_code(StatusCode::NOT_FOUND);
+  res.render(Json(json!({
+      "_tag": "FileNotFoundError",
+      "path": path,
+      "message": format!("File not found: {path}"),
+  })));
 }
 
 fn set_header(res: &mut Response, name: salvo::http::header::HeaderName, value: &str) {
-    if let Ok(value) = HeaderValue::from_str(value) {
-        res.headers_mut().insert(name, value);
-    }
+  if let Ok(value) = HeaderValue::from_str(value) {
+    res.headers_mut().insert(name, value);
+  }
 }
 
 fn validators(res: &mut Response, tag: &str, last_modified: Option<&str>) {
-    set_header(res, CACHE_CONTROL, "no-cache, no-transform");
-    set_header(res, ETAG, tag);
-    if let Some(last_modified) = last_modified {
-        set_header(res, LAST_MODIFIED, last_modified);
-    }
+  set_header(res, CACHE_CONTROL, "no-cache, no-transform");
+  set_header(res, ETAG, tag);
+  if let Some(last_modified) = last_modified {
+    set_header(res, LAST_MODIFIED, last_modified);
+  }
 }
 
 /// `W/"<size hex>-<mtime millis hex>"`, absent mtime as `0`.
 fn etag(size: u64, modified: Option<i64>) -> String {
-    let stamp = modified.unwrap_or(0).max(0) as u64;
-    format!("W/\"{size:x}-{stamp:x}\"")
+  let stamp = modified.unwrap_or(0).max(0) as u64;
+  format!("W/\"{size:x}-{stamp:x}\"")
 }
 
 fn strip_weak(tag: &str) -> &str {
-    let tag = tag.trim();
-    match tag.get(..2) {
-        Some(prefix) if prefix.eq_ignore_ascii_case("w/") => tag[2..].trim(),
-        _ => tag,
-    }
+  let tag = tag.trim();
+  match tag.get(..2) {
+    Some(prefix) if prefix.eq_ignore_ascii_case("w/") => tag[2..].trim(),
+    _ => tag,
+  }
 }
 
 fn is_not_modified(req: &Request, tag: &str, last_modified: Option<&str>) -> bool {
-    if let Some(value) = req
-        .headers()
-        .get(IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-    {
-        return value
-            .split(',')
-            .any(|candidate| candidate.trim() == "*" || strip_weak(candidate) == strip_weak(tag));
-    }
-    match (
-        req.headers()
-            .get(IF_MODIFIED_SINCE)
-            .and_then(|v| v.to_str().ok()),
-        last_modified,
-    ) {
-        // Both sides are second-granular HTTP dates; the upstream comparison is
-        // `Date.parse(lastModified) <= Date.parse(ifModifiedSince)`.
-        (Some(since), Some(modified)) => {
-            match (parse_http_date(since), parse_http_date(modified)) {
-                (Some(since), Some(modified)) => modified <= since,
-                _ => false,
-            }
-        }
-        _ => false,
-    }
+  if let Some(value) = req.headers().get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+    return value.split(',').any(|candidate| candidate.trim() == "*" || strip_weak(candidate) == strip_weak(tag));
+  }
+  match (req.headers().get(IF_MODIFIED_SINCE).and_then(|v| v.to_str().ok()), last_modified) {
+    // Both sides are second-granular HTTP dates; the upstream comparison is
+    // `Date.parse(lastModified) <= Date.parse(ifModifiedSince)`.
+    (Some(since), Some(modified)) => match (parse_http_date(since), parse_http_date(modified)) {
+      (Some(since), Some(modified)) => modified <= since,
+      _ => false,
+    },
+    _ => false,
+  }
 }
 
 fn if_range_matches(req: &Request, tag: &str, last_modified: Option<&str>) -> bool {
-    let Some(condition) = req.headers().get(IF_RANGE).and_then(|v| v.to_str().ok()) else {
-        return true;
-    };
-    let trimmed = condition.trim_start();
-    if trimmed.starts_with('"')
-        || trimmed
-            .get(..2)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("w/"))
-    {
-        return strip_weak(condition) == strip_weak(tag);
-    }
-    match (
-        parse_http_date(condition),
-        last_modified.and_then(parse_http_date),
-    ) {
-        (Some(condition), Some(modified)) => condition == modified,
-        _ => false,
-    }
+  let Some(condition) = req.headers().get(IF_RANGE).and_then(|v| v.to_str().ok()) else {
+    return true;
+  };
+  let trimmed = condition.trim_start();
+  if trimmed.starts_with('"') || trimmed.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("w/")) {
+    return strip_weak(condition) == strip_weak(tag);
+  }
+  match (parse_http_date(condition), last_modified.and_then(parse_http_date)) {
+    (Some(condition), Some(modified)) => condition == modified,
+    _ => false,
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Range {
-    Full,
-    Unsatisfiable,
-    Single { start: u64, end: u64 },
+  Full,
+  Unsatisfiable,
+  Single { start: u64, end: u64 },
 }
 
 /// Upstream `parseRange`: one range only; anything malformed means "full body".
 fn parse_range(header: &str, size: u64) -> Range {
-    let Some(spec) = header.trim().strip_prefix("bytes=").or_else(|| {
-        header
-            .trim()
-            .get(..6)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("bytes="))
-            .map(|_| &header.trim()[6..])
-    }) else {
-        return Range::Full;
+  let Some(spec) = header
+    .trim()
+    .strip_prefix("bytes=")
+    .or_else(|| header.trim().get(..6).filter(|prefix| prefix.eq_ignore_ascii_case("bytes=")).map(|_| &header.trim()[6..]))
+  else {
+    return Range::Full;
+  };
+  let spec = spec.trim();
+  if spec.contains(',') {
+    return Range::Full;
+  }
+  let Some((start, end)) = spec.split_once('-') else {
+    return Range::Full;
+  };
+  let (start, end) = (start.trim(), end.trim());
+  if start.is_empty() && end.is_empty() {
+    return Range::Full;
+  }
+  if start.is_empty() {
+    let Ok(suffix) = end.parse::<u64>() else {
+      return Range::Full;
     };
-    let spec = spec.trim();
-    if spec.contains(',') {
-        return Range::Full;
+    if suffix == 0 || size == 0 {
+      return Range::Unsatisfiable;
     }
-    let Some((start, end)) = spec.split_once('-') else {
-        return Range::Full;
-    };
-    let (start, end) = (start.trim(), end.trim());
-    if start.is_empty() && end.is_empty() {
-        return Range::Full;
+    return Range::Single { start: size.saturating_sub(suffix), end: size - 1 };
+  }
+  let Ok(start) = start.parse::<u64>() else {
+    return Range::Full;
+  };
+  let end = if end.is_empty() {
+    size.saturating_sub(1)
+  } else {
+    match end.parse::<u64>() {
+      Ok(end) => end,
+      Err(_) => return Range::Full,
     }
-    if start.is_empty() {
-        let Ok(suffix) = end.parse::<u64>() else {
-            return Range::Full;
-        };
-        if suffix == 0 || size == 0 {
-            return Range::Unsatisfiable;
-        }
-        return Range::Single {
-            start: size.saturating_sub(suffix),
-            end: size - 1,
-        };
-    }
-    let Ok(start) = start.parse::<u64>() else {
-        return Range::Full;
-    };
-    let end = if end.is_empty() {
-        size.saturating_sub(1)
-    } else {
-        match end.parse::<u64>() {
-            Ok(end) => end,
-            Err(_) => return Range::Full,
-        }
-    };
-    if start > end || start >= size {
-        return Range::Unsatisfiable;
-    }
-    Range::Single {
-        start,
-        end: end.min(size.saturating_sub(1)),
-    }
+  };
+  if start > end || start >= size {
+    return Range::Unsatisfiable;
+  }
+  Range::Single { start, end: end.min(size.saturating_sub(1)) }
 }
 
 /// RFC 1123 / HTTP-date (`Sat, 09 Nov 2024 12:34:56 GMT`) for a mtime.
 fn http_date(millis: i64) -> Option<String> {
-    let timestamp = jiff::Timestamp::from_millisecond(millis).ok()?;
-    let mut bytes = Vec::with_capacity(32);
-    jiff::fmt::rfc2822::DateTimePrinter::new()
-        .print_timestamp_rfc9110(&timestamp, &mut bytes)
-        .ok()?;
-    String::from_utf8(bytes).ok()
+  let timestamp = jiff::Timestamp::from_millisecond(millis).ok()?;
+  let mut bytes = Vec::with_capacity(32);
+  jiff::fmt::rfc2822::DateTimePrinter::new().print_timestamp_rfc9110(&timestamp, &mut bytes).ok()?;
+  String::from_utf8(bytes).ok()
 }
 
 fn parse_http_date(value: &str) -> Option<i64> {
-    jiff::fmt::rfc2822::parse(value)
-        .ok()
-        .map(|zoned| zoned.timestamp().as_millisecond())
+  jiff::fmt::rfc2822::parse(value).ok().map(|zoned| zoned.timestamp().as_millisecond())
 }
 
 /// The `mime-types` table upstream looks files up in, trimmed to what a
 /// terminal client previews. Unknown extensions are `application/octet-stream`.
 fn mime_for(path: &Path) -> &'static str {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match extension.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "ico" => "image/x-icon",
-        "svg" => "image/svg+xml",
-        "avif" => "image/avif",
-        "pdf" => "application/pdf",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "ogg" => "audio/ogg",
-        "json" => "application/json",
-        "jsonl" => "application/jsonl",
-        "js" | "mjs" | "cjs" => "text/javascript",
-        "ts" | "mts" | "cts" => "text/typescript",
-        "tsx" | "jsx" => "text/jsx",
-        "css" => "text/css",
-        "html" | "htm" => "text/html",
-        "xml" => "application/xml",
-        "yaml" | "yml" => "text/yaml",
-        "toml" => "text/toml",
-        "md" | "markdown" | "mdx" => "text/markdown",
-        "txt" | "log" | "lock" | "cfg" | "ini" | "env" => "text/plain",
-        "csv" => "text/csv",
-        "rs" | "py" | "go" | "rb" | "java" | "kt" | "swift" | "c" | "h" | "cc" | "cpp" | "hpp"
-        | "cs" | "php" | "lua" | "zig" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "sql"
-        | "diff" | "patch" => "text/plain",
-        _ => "application/octet-stream",
-    }
+  let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_ascii_lowercase();
+  match extension.as_str() {
+    "png" => "image/png",
+    "jpg" | "jpeg" => "image/jpeg",
+    "gif" => "image/gif",
+    "webp" => "image/webp",
+    "bmp" => "image/bmp",
+    "ico" => "image/x-icon",
+    "svg" => "image/svg+xml",
+    "avif" => "image/avif",
+    "pdf" => "application/pdf",
+    "mp4" => "video/mp4",
+    "webm" => "video/webm",
+    "mp3" => "audio/mpeg",
+    "wav" => "audio/wav",
+    "ogg" => "audio/ogg",
+    "json" => "application/json",
+    "jsonl" => "application/jsonl",
+    "js" | "mjs" | "cjs" => "text/javascript",
+    "ts" | "mts" | "cts" => "text/typescript",
+    "tsx" | "jsx" => "text/jsx",
+    "css" => "text/css",
+    "html" | "htm" => "text/html",
+    "xml" => "application/xml",
+    "yaml" | "yml" => "text/yaml",
+    "toml" => "text/toml",
+    "md" | "markdown" | "mdx" => "text/markdown",
+    "txt" | "log" | "lock" | "cfg" | "ini" | "env" => "text/plain",
+    "csv" => "text/csv",
+    "rs" | "py" | "go" | "rb" | "java" | "kt" | "swift" | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "php" | "lua" | "zig" | "sh"
+    | "bash" | "zsh" | "fish" | "ps1" | "sql" | "diff" | "patch" => "text/plain",
+    _ => "application/octet-stream",
+  }
 }

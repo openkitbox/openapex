@@ -38,27 +38,19 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The name of the server executable, as it is installed and built.
-const SERVER_NAME: &str = if cfg!(windows) {
-    "opencode-rs.exe"
-} else {
-    "opencode-rs"
-};
+const SERVER_NAME: &str = if cfg!(windows) { "opencode-rs.exe" } else { "opencode-rs" };
 
 /// Where a client connects, and the credentials it authenticates with.
 #[derive(Clone)]
 pub struct Endpoint {
-    pub url: String,
-    pub password: String,
+  pub url: String,
+  pub password: String,
 }
 
 impl std::fmt::Debug for Endpoint {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Endpoint")
-            .field("url", &self.url)
-            .field("password", &"[REDACTED]")
-            .finish()
-    }
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.debug_struct("Endpoint").field("url", &self.url).field("password", &"[REDACTED]").finish()
+  }
 }
 
 /// The service this client should use, starting one when none answers.
@@ -70,19 +62,17 @@ impl std::fmt::Debug for Endpoint {
 /// command that starts the service, so a client never talks to a server whose
 /// registration it could not verify.
 pub fn ensure_service() -> Result<Endpoint> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("failed to start the service probe's runtime")?;
-    let registration_path = registration_path();
-    ensure_registered(
-        &registration_path,
-        &StartLock::lock_path(&registration_path),
-        |registration| runtime.block_on(answers(registration)),
-        start_service,
-        STARTUP_DEADLINE,
-        PROBE_INTERVAL,
-    )
+  let runtime =
+    tokio::runtime::Builder::new_current_thread().enable_all().build().context("failed to start the service probe's runtime")?;
+  let registration_path = registration_path();
+  ensure_registered(
+    &registration_path,
+    &StartLock::lock_path(&registration_path),
+    |registration| runtime.block_on(answers(registration)),
+    start_service,
+    STARTUP_DEADLINE,
+    PROBE_INTERVAL,
+  )
 }
 
 /// [`ensure_service`] with the registration path, its lock path, the probe, and
@@ -95,42 +85,42 @@ pub fn ensure_service() -> Result<Endpoint> {
 /// the job to the next client instead of stranding its peers until `deadline`.
 /// Either way the wait is bounded by `deadline` and polls every `step`.
 fn ensure_registered(
-    registration_path: &Path,
-    lock_path: &Path,
-    mut probe: impl FnMut(&Registration) -> bool,
-    mut start: impl FnMut() -> Result<()>,
-    deadline: Duration,
-    step: Duration,
+  registration_path: &Path,
+  lock_path: &Path,
+  mut probe: impl FnMut(&Registration) -> bool,
+  mut start: impl FnMut() -> Result<()>,
+  deadline: Duration,
+  step: Duration,
 ) -> Result<Endpoint> {
-    let began = Instant::now();
-    // Held for as long as this client is the starter, so its peers wait for the
-    // start it is making rather than racing it.
-    let mut lock: Option<StartLock> = None;
-    loop {
-        if let Some(endpoint) = registered(registration_path, &mut probe) {
-            return Ok(endpoint);
-        }
-        if lock.is_none() {
-            let acquired = StartLock::try_acquire(lock_path)?;
-            if let Some(acquired) = acquired {
-                // A peer may have finished starting between the probe above and
-                // the lock here — releasing it just as this client took it — so
-                // probe once more before starting a duplicate of its service.
-                if let Some(endpoint) = registered(registration_path, &mut probe) {
-                    return Ok(endpoint);
-                }
-                start()?;
-                lock = Some(acquired);
-            }
-        }
-        if began.elapsed() >= deadline {
-            return Err(anyhow::anyhow!(
-                "no ox service answered within {}s; start one with `opencode-rs serve --service`",
-                deadline.as_secs_f64()
-            ));
-        }
-        std::thread::sleep(step);
+  let began = Instant::now();
+  // Held for as long as this client is the starter, so its peers wait for the
+  // start it is making rather than racing it.
+  let mut lock: Option<StartLock> = None;
+  loop {
+    if let Some(endpoint) = registered(registration_path, &mut probe) {
+      return Ok(endpoint);
     }
+    if lock.is_none() {
+      let acquired = StartLock::try_acquire(lock_path)?;
+      if let Some(acquired) = acquired {
+        // A peer may have finished starting between the probe above and
+        // the lock here — releasing it just as this client took it — so
+        // probe once more before starting a duplicate of its service.
+        if let Some(endpoint) = registered(registration_path, &mut probe) {
+          return Ok(endpoint);
+        }
+        start()?;
+        lock = Some(acquired);
+      }
+    }
+    if began.elapsed() >= deadline {
+      return Err(anyhow::anyhow!(
+        "no ox service answered within {}s; start one with `opencode-rs serve --service`",
+        deadline.as_secs_f64()
+      ));
+    }
+    std::thread::sleep(step);
+  }
 }
 
 /// The lock a client takes while it starts a service.
@@ -140,74 +130,59 @@ fn ensure_registered(
 /// a second client lock a fresh inode.
 #[derive(Debug)]
 struct StartLock {
-    _file: File,
+  _file: File,
 }
 
 impl StartLock {
-    /// Where the lock for the registration at `registration_path` lives: beside
-    /// it and named after it.
-    fn lock_path(registration_path: &Path) -> PathBuf {
-        let stem = registration_path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "service".to_owned());
-        registration_path.with_file_name(format!("{stem}.start.lock"))
-    }
+  /// Where the lock for the registration at `registration_path` lives: beside
+  /// it and named after it.
+  fn lock_path(registration_path: &Path) -> PathBuf {
+    let stem = registration_path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "service".to_owned());
+    registration_path.with_file_name(format!("{stem}.start.lock"))
+  }
 
-    /// Take the lock at `path` without blocking; `None` means another client
-    /// holds it and is starting the service.
-    fn try_acquire(path: &Path) -> Result<Option<Self>> {
-        create_private_dir(path)?;
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let file = options
-            .open(path)
-            .with_context(|| format!("cannot open lock file `{}`", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => {
-                Err(error).with_context(|| format!("cannot lock `{}`", path.display()))
-            }
-        }
+  /// Take the lock at `path` without blocking; `None` means another client
+  /// holds it and is starting the service.
+  fn try_acquire(path: &Path) -> Result<Option<Self>> {
+    create_private_dir(path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::OpenOptionsExt as _;
+      options.mode(0o600);
     }
+    let file = options.open(path).with_context(|| format!("cannot open lock file `{}`", path.display()))?;
+    match file.try_lock() {
+      Ok(()) => Ok(Some(Self { _file: file })),
+      Err(TryLockError::WouldBlock) => Ok(None),
+      Err(TryLockError::Error(error)) => Err(error).with_context(|| format!("cannot lock `{}`", path.display())),
+    }
+  }
 }
 
 /// Create the parent directory of `file` (and ancestors) at 0700 if missing.
 fn create_private_dir(file: &Path) -> Result<()> {
-    let Some(dir) = file.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
-        return Ok(());
-    };
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder
-        .create(dir)
-        .with_context(|| format!("cannot create `{}`", dir.display()))
+  let Some(dir) = file.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+    return Ok(());
+  };
+  let mut builder = DirBuilder::new();
+  builder.recursive(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::DirBuilderExt as _;
+    builder.mode(0o700);
+  }
+  builder.create(dir).with_context(|| format!("cannot create `{}`", dir.display()))
 }
 
 /// The endpoint of the service whose registration at `registration_path` answers.
-fn registered(
-    registration_path: &Path,
-    probe: &mut impl FnMut(&Registration) -> bool,
-) -> Option<Endpoint> {
-    let registration = read_registration(registration_path).ok()?;
-    if !probe(&registration) {
-        return None;
-    }
-    Some(Endpoint {
-        url: registration.url,
-        password: registration.password,
-    })
+fn registered(registration_path: &Path, probe: &mut impl FnMut(&Registration) -> bool) -> Option<Endpoint> {
+  let registration = read_registration(registration_path).ok()?;
+  if !probe(&registration) {
+    return None;
+  }
+  Some(Endpoint { url: registration.url, password: registration.password })
 }
 
 /// Whether the server named by `registration` answers an authenticated request.
@@ -215,74 +190,57 @@ fn registered(
 /// Bounded by [`PROBE_TIMEOUT`] so a peer that accepts the connection and never
 /// replies cannot outlast the startup deadline.
 async fn answers(registration: &Registration) -> bool {
-    let Ok(client) = Client::new(&registration.url) else {
-        return false;
-    };
-    let client = client.auth(Auth::password(registration.password.as_str()));
-    matches!(
-        tokio::time::timeout(PROBE_TIMEOUT, client.server_info()).await,
-        Ok(Ok(_))
-    )
+  let Ok(client) = Client::new(&registration.url) else {
+    return false;
+  };
+  let client = client.auth(Auth::password(registration.password.as_str()));
+  matches!(tokio::time::timeout(PROBE_TIMEOUT, client.server_info()).await, Ok(Ok(_)))
 }
 
 /// The registration path of this process's ox home, derived exactly as the
 /// server derives it.
 fn registration_path() -> PathBuf {
-    service_paths().registration_path
+  service_paths().registration_path
 }
 
 /// Starts the server detached: `serve --service` writes its own registration,
 /// which the wait then reads.
 fn start_service() -> Result<()> {
-    let binary = server_binary().ok_or_else(|| {
-        anyhow::anyhow!(
-            "cannot find `{SERVER_NAME}` next to this binary or on PATH; start it with `opencode-rs serve --service`"
-        )
-    })?;
-    let mut command = std::process::Command::new(&binary);
-    command
-        .arg("serve")
-        .arg("--service")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // The service outlives the terminal that started it, so it gets its own
-    // process group: the terminal's SIGHUP must not reach it.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("failed to start {}", binary.display()))?;
-    // Reap it whenever it exits, so a service that stops early leaves no zombie
-    // behind this long-lived client.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+  let binary = server_binary().ok_or_else(|| {
+    anyhow::anyhow!("cannot find `{SERVER_NAME}` next to this binary or on PATH; start it with `opencode-rs serve --service`")
+  })?;
+  let mut command = std::process::Command::new(&binary);
+  command.arg("serve").arg("--service").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+  // The service outlives the terminal that started it, so it gets its own
+  // process group: the terminal's SIGHUP must not reach it.
+  #[cfg(unix)]
+  {
+    use std::os::unix::process::CommandExt as _;
+    command.process_group(0);
+  }
+  let mut child = command.spawn().with_context(|| format!("failed to start {}", binary.display()))?;
+  // Reap it whenever it exits, so a service that stops early leaves no zombie
+  // behind this long-lived client.
+  std::thread::spawn(move || {
+    let _ = child.wait();
+  });
+  Ok(())
 }
 
 /// The server executable: the one beside this binary — a build tree's
 /// `target/release` and an installed pair both have it — else one on `PATH`.
 pub(crate) fn server_binary() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok();
-    server_binary_from(exe.as_deref(), std::env::var_os("PATH").as_deref())
+  let exe = std::env::current_exe().ok();
+  server_binary_from(exe.as_deref(), std::env::var_os("PATH").as_deref())
 }
 
 /// [`server_binary`] as a decision over a starting binary and a `PATH`.
 #[must_use]
 fn server_binary_from(exe: Option<&Path>, path: Option<&OsStr>) -> Option<PathBuf> {
-    let sibling = exe
-        .and_then(Path::parent)
-        .map(|directory| directory.join(SERVER_NAME))
-        .filter(|candidate| candidate.is_file());
-    if sibling.is_some() {
-        return sibling;
-    }
-    let path = path?;
-    std::env::split_paths(path)
-        .map(|dir| dir.join(SERVER_NAME))
-        .find(|candidate| candidate.is_file())
+  let sibling = exe.and_then(Path::parent).map(|directory| directory.join(SERVER_NAME)).filter(|candidate| candidate.is_file());
+  if sibling.is_some() {
+    return sibling;
+  }
+  let path = path?;
+  std::env::split_paths(path).map(|dir| dir.join(SERVER_NAME)).find(|candidate| candidate.is_file())
 }

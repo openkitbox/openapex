@@ -698,37 +698,37 @@ ALTER TABLE automation ADD COLUMN claim_lease_token text;
 /// far the database has been migrated; each migration runs in a transaction
 /// that bumps `user_version` to its own version number.
 const MIGRATIONS: &[(u32, &str)] = &[
-    (1, MIGRATION_V1),
-    (2, MIGRATION_V2),
-    (3, MIGRATION_V3),
-    (4, MIGRATION_V4),
-    (5, MIGRATION_V5),
-    (6, MIGRATION_V6),
-    (7, MIGRATION_V7),
-    (8, MIGRATION_V8),
-    (9, MIGRATION_V9),
-    (10, MIGRATION_V10),
-    (11, MIGRATION_V11),
-    (12, MIGRATION_V12),
-    (13, MIGRATION_V13),
-    (14, MIGRATION_V14),
-    (15, MIGRATION_V15),
-    (16, MIGRATION_V16),
-    (17, MIGRATION_V17),
-    (18, MIGRATION_V18),
-    (19, MIGRATION_V19),
-    (20, MIGRATION_V20),
-    (21, MIGRATION_V21),
-    (22, MIGRATION_V22),
-    (23, MIGRATION_V23),
-    (24, MIGRATION_V24),
-    (25, MIGRATION_V25),
-    (26, MIGRATION_V26),
-    (27, MIGRATION_V27),
-    (28, MIGRATION_V28),
-    (29, MIGRATION_V29),
-    (30, MIGRATION_V30),
-    (31, MIGRATION_V31),
+  (1, MIGRATION_V1),
+  (2, MIGRATION_V2),
+  (3, MIGRATION_V3),
+  (4, MIGRATION_V4),
+  (5, MIGRATION_V5),
+  (6, MIGRATION_V6),
+  (7, MIGRATION_V7),
+  (8, MIGRATION_V8),
+  (9, MIGRATION_V9),
+  (10, MIGRATION_V10),
+  (11, MIGRATION_V11),
+  (12, MIGRATION_V12),
+  (13, MIGRATION_V13),
+  (14, MIGRATION_V14),
+  (15, MIGRATION_V15),
+  (16, MIGRATION_V16),
+  (17, MIGRATION_V17),
+  (18, MIGRATION_V18),
+  (19, MIGRATION_V19),
+  (20, MIGRATION_V20),
+  (21, MIGRATION_V21),
+  (22, MIGRATION_V22),
+  (23, MIGRATION_V23),
+  (24, MIGRATION_V24),
+  (25, MIGRATION_V25),
+  (26, MIGRATION_V26),
+  (27, MIGRATION_V27),
+  (28, MIGRATION_V28),
+  (29, MIGRATION_V29),
+  (30, MIGRATION_V30),
+  (31, MIGRATION_V31),
 ];
 
 /// Async handle to the database.
@@ -743,27 +743,27 @@ const MIGRATIONS: &[(u32, &str)] = &[
 /// [`Db::open`] refuses to run with `LIMBO_DISABLE_FILE_LOCK` set.
 #[derive(Clone)]
 pub struct Db {
-    database: turso::Database,
-    /// Idle connections, ready to hand out. A pooled [`Connection`] serves one
-    /// operation at a time: turso refuses concurrent use of a connection
-    /// ("concurrent use forbidden" — a non-blocking check in its per-connection
-    /// guard), so a connection cannot be shared the way a mutex-guarded
-    /// `sqlite3*` can.
-    idle: Arc<Mutex<Vec<Connection>>>,
-    /// Caps live connections; each carries its own page cache.
-    permits: Arc<Semaphore>,
-    /// The ephemeral database file behind [`Db::open_in_memory`], deleted when
-    /// the handle goes away.
-    ephemeral: Option<Arc<EphemeralFile>>,
-    /// Serialize autocommit writes and explicit transactions before checkout.
-    write_gate: Arc<Mutex<()>>,
-    cleanup: Arc<std::sync::Mutex<Cleanup>>,
+  database: turso::Database,
+  /// Idle connections, ready to hand out. A pooled [`Connection`] serves one
+  /// operation at a time: turso refuses concurrent use of a connection
+  /// ("concurrent use forbidden" — a non-blocking check in its per-connection
+  /// guard), so a connection cannot be shared the way a mutex-guarded
+  /// `sqlite3*` can.
+  idle: Arc<Mutex<Vec<Connection>>>,
+  /// Caps live connections; each carries its own page cache.
+  permits: Arc<Semaphore>,
+  /// The ephemeral database file behind [`Db::open_in_memory`], deleted when
+  /// the handle goes away.
+  ephemeral: Option<Arc<EphemeralFile>>,
+  /// Serialize autocommit writes and explicit transactions before checkout.
+  write_gate: Arc<Mutex<()>>,
+  cleanup: Arc<std::sync::Mutex<Cleanup>>,
 }
 
 #[derive(Default)]
 struct Cleanup {
-    handles: Vec<tokio::task::JoinHandle<Result<()>>>,
-    completion: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
+  handles: Vec<tokio::task::JoinHandle<Result<()>>>,
+  completion: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
 }
 
 /// Most connections ox will hold open at once.
@@ -805,402 +805,362 @@ const DISABLE_FILE_LOCK_ENV: &str = "LIMBO_DISABLE_FILE_LOCK";
 /// database over a permission bit would cost the user their session, and the
 /// warning names the file so it is fixable.
 fn restrict_permissions(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        let mut targets = vec![path.to_path_buf()];
-        for suffix in ["-wal", "-shm"] {
-            targets.push(path.with_file_name(format!("{name}{suffix}")));
-        }
-        for target in targets {
-            match std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => tracing::warn!(
-                    path = %target.display(),
-                    %error,
-                    "could not restrict database permissions; provider keys may be readable by other users"
-                ),
-            }
-        }
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt as _;
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let mut targets = vec![path.to_path_buf()];
+    for suffix in ["-wal", "-shm"] {
+      targets.push(path.with_file_name(format!("{name}{suffix}")));
     }
-    #[cfg(not(unix))]
-    let _ = path;
+    for target in targets {
+      match std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(
+            path = %target.display(),
+            %error,
+            "could not restrict database permissions; provider keys may be readable by other users"
+        ),
+      }
+    }
+  }
+  #[cfg(not(unix))]
+  let _ = path;
 }
 
 impl Db {
-    /// Seal and await rollback cleanup after all database users have stopped.
-    /// Callers must drop every borrowed connection before calling this method.
-    pub async fn join_cleanup(&self) -> Result<()> {
-        let mut completion = {
-            let mut cleanup = self.cleanup.lock().unwrap_or_else(|p| p.into_inner());
-            if cleanup.completion.is_none() {
-                let handles = std::mem::take(&mut cleanup.handles);
-                let (done, completion) = tokio::sync::watch::channel(None);
-                // The supervisor retains handles even if a waiter is cancelled.
-                tokio::spawn(async move {
-                    let mut failure = None;
-                    for handle in handles {
-                        match handle.await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(error)) => {
-                                failure.get_or_insert_with(|| error.to_string());
-                            }
-                            Err(error) => {
-                                failure.get_or_insert_with(|| error.to_string());
-                            }
-                        }
-                    }
-                    done.send_replace(Some(failure.map_or(Ok(()), Err)));
-                });
-                cleanup.completion = Some(completion);
+  /// Seal and await rollback cleanup after all database users have stopped.
+  /// Callers must drop every borrowed connection before calling this method.
+  pub async fn join_cleanup(&self) -> Result<()> {
+    let mut completion = {
+      let mut cleanup = self.cleanup.lock().unwrap_or_else(|p| p.into_inner());
+      if cleanup.completion.is_none() {
+        let handles = std::mem::take(&mut cleanup.handles);
+        let (done, completion) = tokio::sync::watch::channel(None);
+        // The supervisor retains handles even if a waiter is cancelled.
+        tokio::spawn(async move {
+          let mut failure = None;
+          for handle in handles {
+            match handle.await {
+              Ok(Ok(())) => {}
+              Ok(Err(error)) => {
+                failure.get_or_insert_with(|| error.to_string());
+              }
+              Err(error) => {
+                failure.get_or_insert_with(|| error.to_string());
+              }
             }
-            cleanup
-                .completion
-                .as_ref()
-                .expect("completion initialized above")
-                .clone()
-        };
-        loop {
-            if let Some(result) = completion.borrow_and_update().as_ref() {
-                return result.clone().map_err(anyhow::Error::msg);
-            }
-            completion.changed().await?;
-        }
+          }
+          done.send_replace(Some(failure.map_or(Ok(()), Err)));
+        });
+        cleanup.completion = Some(completion);
+      }
+      cleanup.completion.as_ref().expect("completion initialized above").clone()
+    };
+    loop {
+      if let Some(result) = completion.borrow_and_update().as_ref() {
+        return result.clone().map_err(anyhow::Error::msg);
+      }
+      completion.changed().await?;
     }
+  }
 
-    /// Open (creating if needed) the database at `path` and apply migrations.
-    /// Parent directories are created automatically.
-    pub async fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // turso takes the path as a `&str`; a lossy conversion would silently
-        // open a different file, so a non-UTF-8 path is an error.
-        let Some(path_str) = path.to_str() else {
-            anyhow::bail!("database path is not valid UTF-8: {}", path.display());
-        };
-        Self::open_path(path_str).await
+  /// Open (creating if needed) the database at `path` and apply migrations.
+  /// Parent directories are created automatically.
+  pub async fn open(path: &Path) -> Result<Self> {
+    if let Some(parent) = path.parent() {
+      std::fs::create_dir_all(parent)?;
     }
+    // turso takes the path as a `&str`; a lossy conversion would silently
+    // open a different file, so a non-UTF-8 path is an error.
+    let Some(path_str) = path.to_str() else {
+      anyhow::bail!("database path is not valid UTF-8: {}", path.display());
+    };
+    Self::open_path(path_str).await
+  }
 
-    /// Open a throwaway database (for tests and ephemeral runs).
-    ///
-    /// A file rather than `:memory:`: a turso in-memory database is one
-    /// database *per connection*, so a pool of connections would each see an
-    /// empty look-alike. The directory is removed when the handle drops.
-    pub async fn open_in_memory() -> Result<Self> {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "ox-db-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir)?;
-        let ephemeral = Arc::new(EphemeralFile(dir.clone()));
-        let mut db = Self::open_path(dir.join("ox.db").to_str().unwrap_or_default()).await?;
-        db.ephemeral = Some(ephemeral);
-        Ok(db)
-    }
+  /// Open a throwaway database (for tests and ephemeral runs).
+  ///
+  /// A file rather than `:memory:`: a turso in-memory database is one
+  /// database *per connection*, so a pool of connections would each see an
+  /// empty look-alike. The directory is removed when the handle drops.
+  pub async fn open_in_memory() -> Result<Self> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir =
+      std::env::temp_dir().join(format!("ox-db-{}-{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir)?;
+    let ephemeral = Arc::new(EphemeralFile(dir.clone()));
+    let mut db = Self::open_path(dir.join("ox.db").to_str().unwrap_or_default()).await?;
+    db.ephemeral = Some(ephemeral);
+    Ok(db)
+  }
 
-    async fn open_path(path: &str) -> Result<Self> {
-        // turso skips its exclusive file lock whenever this variable is set
-        // (`std::env::var(..).is_err()` gates `lock_file` in turso_core's
-        // io/unix.rs). Checking `var_os` refuses even a non-UTF-8 value, so
-        // the guard is at least as strict as turso's own test.
-        if std::env::var_os(DISABLE_FILE_LOCK_ENV).is_some() {
-            anyhow::bail!(
-                "{DISABLE_FILE_LOCK_ENV} is set, refusing to open {path}: \
+  async fn open_path(path: &str) -> Result<Self> {
+    // turso skips its exclusive file lock whenever this variable is set
+    // (`std::env::var(..).is_err()` gates `lock_file` in turso_core's
+    // io/unix.rs). Checking `var_os` refuses even a non-UTF-8 value, so
+    // the guard is at least as strict as turso's own test.
+    if std::env::var_os(DISABLE_FILE_LOCK_ENV).is_some() {
+      anyhow::bail!(
+        "{DISABLE_FILE_LOCK_ENV} is set, refusing to open {path}: \
                  mctx crash recovery requires exclusive database ownership"
-            );
-        }
-        // `experimental_index_method` is required for `CREATE INDEX … USING
-        // fts`, which is how the search indexes are declared.
-        let database = Builder::new_local(path)
-            .experimental_index_method(true)
-            .build()
-            .await?;
-        let db = Self {
-            database,
-            idle: Arc::new(Mutex::new(Vec::new())),
-            permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-            ephemeral: None,
-            write_gate: Arc::new(Mutex::new(())),
-            cleanup: Arc::new(std::sync::Mutex::new(Cleanup::default())),
-        };
-        db.migrate().await?;
-        restrict_permissions(Path::new(path));
-        Ok(db)
+      );
     }
+    // `experimental_index_method` is required for `CREATE INDEX … USING
+    // fts`, which is how the search indexes are declared.
+    let database = Builder::new_local(path).experimental_index_method(true).build().await?;
+    let db = Self {
+      database,
+      idle: Arc::new(Mutex::new(Vec::new())),
+      permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+      ephemeral: None,
+      write_gate: Arc::new(Mutex::new(())),
+      cleanup: Arc::new(std::sync::Mutex::new(Cleanup::default())),
+    };
+    db.migrate().await?;
+    restrict_permissions(Path::new(path));
+    Ok(db)
+  }
 
-    /// Borrow a connection for a read, without waiting for the write gate.
-    ///
-    /// The guard derefs to [`Connection`] and returns the connection to the
-    /// pool on drop; holding it longer than a single operation is what makes
-    /// concurrent use impossible.
-    pub async fn acquire(&self) -> Result<Conn<'_>> {
-        self.checkout(None).await
+  /// Borrow a connection for a read, without waiting for the write gate.
+  ///
+  /// The guard derefs to [`Connection`] and returns the connection to the
+  /// pool on drop; holding it longer than a single operation is what makes
+  /// concurrent use impossible.
+  pub async fn acquire(&self) -> Result<Conn<'_>> {
+    self.checkout(None).await
+  }
+
+  /// Borrow a connection for an autocommit write. Drop it before requesting
+  /// another write or transaction: both wait for the same non-reentrant gate.
+  pub async fn acquire_write(&self) -> Result<Conn<'_>> {
+    // Queued writers must not consume the pool's read capacity.
+    let gate = Arc::clone(&self.write_gate).lock_owned().await;
+    self.checkout(Some(gate)).await
+  }
+
+  async fn checkout(&self, gate: Option<OwnedMutexGuard<()>>) -> Result<Conn<'_>> {
+    let permit = Arc::clone(&self.permits).acquire_owned().await.map_err(|_| anyhow::anyhow!("connection pool closed"))?;
+    let idle = {
+      let mut idle = self.idle.lock().await;
+      idle.pop()
+    };
+    let conn = match idle {
+      Some(conn) => conn,
+      None => self.connect().await?,
+    };
+    // A transaction left open by a writer that failed mid-way must not be
+    // handed to the next user: statements would run inside it and either
+    // commit with the next COMMIT or vanish with a later rollback.
+    if !conn.is_autocommit()? {
+      // `execute`, not `query`: turso answers a non-returning statement
+      // sent through `query` with success and does nothing.
+      conn.execute("ROLLBACK", ()).await?;
     }
+    Ok(Conn { db: self, lease: Some(Lease { conn, _permit: permit, gate }) })
+  }
 
-    /// Borrow a connection for an autocommit write. Drop it before requesting
-    /// another write or transaction: both wait for the same non-reentrant gate.
-    pub async fn acquire_write(&self) -> Result<Conn<'_>> {
-        // Queued writers must not consume the pool's read capacity.
-        let gate = Arc::clone(&self.write_gate).lock_owned().await;
-        self.checkout(Some(gate)).await
+  /// One fresh connection with ox's pragmas. WAL is persistent in the file,
+  /// but the busy timeout and foreign keys are per connection, so every
+  /// connection sets them.
+  async fn connect(&self) -> Result<Connection> {
+    let conn = self.database.connect()?;
+    conn.pragma_update("journal_mode", "'wal'").await?;
+    // turso defaults to FULL (an fsync of the WAL on every COMMIT). The
+    // event bus commits one transaction per durable event — around ten per
+    // model step — so that fsync is the floor of every step's latency.
+    // NORMAL syncs the WAL only at checkpoint: in WAL mode a power loss
+    // can roll back the last few commits but never corrupts the file, and
+    // every ox write is replayable (the next turn re-derives what a lost
+    // event would have projected). Per connection, like the pragmas
+    // around it.
+    conn.pragma_update("synchronous", "NORMAL").await?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.pragma_update("foreign_keys", "ON").await?;
+    // Per connection, like the pragmas above: turso's 2000-page default is
+    // 8 MiB that each pooled connection would otherwise keep resident.
+    // See [`PAGE_CACHE_PAGES`] for the measurement.
+    conn.pragma_update("cache_size", PAGE_CACHE_PAGES).await?;
+    Ok(conn)
+  }
+
+  /// Begin a write transaction, waiting for any other writer.
+  pub async fn begin(&self) -> Result<WriteTx<'_>> {
+    let conn = self.acquire_write().await?;
+    conn.execute("BEGIN IMMEDIATE", ()).await?;
+    Ok(WriteTx { conn })
+  }
+
+  /// Apply pending migrations in version order. Each migration runs in a
+  /// transaction that bumps `PRAGMA user_version`, so re-running is a no-op
+  /// once the database is current. After the static migrations, the V11
+  /// data rewrite runs (its SQL depends on whether a `project` table
+  /// exists, which static migration SQL cannot branch on).
+  pub async fn migrate(&self) -> Result<()> {
+    let current = self.user_version().await?;
+    for &(version, sql) in MIGRATIONS {
+      if version <= current {
+        continue;
+      }
+      let tx = self.begin().await?;
+      tx.execute_batch(sql).await?;
+      tx.pragma_update("user_version", version).await?;
+      tx.commit().await?;
+      tracing::info!(version, "applied db migration");
     }
-
-    async fn checkout(&self, gate: Option<OwnedMutexGuard<()>>) -> Result<Conn<'_>> {
-        let permit = Arc::clone(&self.permits)
-            .acquire_owned()
-            .await
-            .map_err(|_| anyhow::anyhow!("connection pool closed"))?;
-        let idle = {
-            let mut idle = self.idle.lock().await;
-            idle.pop()
-        };
-        let conn = match idle {
-            Some(conn) => conn,
-            None => self.connect().await?,
-        };
-        // A transaction left open by a writer that failed mid-way must not be
-        // handed to the next user: statements would run inside it and either
-        // commit with the next COMMIT or vanish with a later rollback.
-        if !conn.is_autocommit()? {
-            // `execute`, not `query`: turso answers a non-returning statement
-            // sent through `query` with success and does nothing.
-            conn.execute("ROLLBACK", ()).await?;
-        }
-        Ok(Conn {
-            db: self,
-            lease: Some(Lease {
-                conn,
-                _permit: permit,
-                gate,
-            }),
-        })
+    if current < 11 {
+      self.backfill_root_paths().await?;
     }
+    Ok(())
+  }
 
-    /// One fresh connection with ox's pragmas. WAL is persistent in the file,
-    /// but the busy timeout and foreign keys are per connection, so every
-    /// connection sets them.
-    async fn connect(&self) -> Result<Connection> {
-        let conn = self.database.connect()?;
-        conn.pragma_update("journal_mode", "'wal'").await?;
-        // turso defaults to FULL (an fsync of the WAL on every COMMIT). The
-        // event bus commits one transaction per durable event — around ten per
-        // model step — so that fsync is the floor of every step's latency.
-        // NORMAL syncs the WAL only at checkpoint: in WAL mode a power loss
-        // can roll back the last few commits but never corrupts the file, and
-        // every ox write is replayable (the next turn re-derives what a lost
-        // event would have projected). Per connection, like the pragmas
-        // around it.
-        conn.pragma_update("synchronous", "NORMAL").await?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        conn.pragma_update("foreign_keys", "ON").await?;
-        // Per connection, like the pragmas above: turso's 2000-page default is
-        // 8 MiB that each pooled connection would otherwise keep resident.
-        // See [`PAGE_CACHE_PAGES`] for the measurement.
-        conn.pragma_update("cache_size", PAGE_CACHE_PAGES).await?;
-        Ok(conn)
-    }
-
-    /// Begin a write transaction, waiting for any other writer.
-    pub async fn begin(&self) -> Result<WriteTx<'_>> {
-        let conn = self.acquire_write().await?;
-        conn.execute("BEGIN IMMEDIATE", ()).await?;
-        Ok(WriteTx { conn })
-    }
-
-    /// Apply pending migrations in version order. Each migration runs in a
-    /// transaction that bumps `PRAGMA user_version`, so re-running is a no-op
-    /// once the database is current. After the static migrations, the V11
-    /// data rewrite runs (its SQL depends on whether a `project` table
-    /// exists, which static migration SQL cannot branch on).
-    pub async fn migrate(&self) -> Result<()> {
-        let current = self.user_version().await?;
-        for &(version, sql) in MIGRATIONS {
-            if version <= current {
-                continue;
-            }
-            let tx = self.begin().await?;
-            tx.execute_batch(sql).await?;
-            tx.pragma_update("user_version", version).await?;
-            tx.commit().await?;
-            tracing::info!(version, "applied db migration");
-        }
-        if current < 11 {
-            self.backfill_root_paths().await?;
-        }
-        Ok(())
-    }
-
-    /// MIGRATION_V11's data rewrite: NULL root paths become `''` (see the
-    /// constant's doc comment). Idempotent and bounded by the same
-    /// `user_version < 11` gate as the static migrations.
-    async fn backfill_root_paths(&self) -> Result<()> {
-        let tx = self.begin().await?;
-        // With a shared upstream `project` table, only a directory equal to
-        // its project's worktree is a root; without one, every row's directory
-        // is the synthetic project's root by construction. A subpath that
-        // genuinely nests keeps its NULL (upstream also stores nested paths,
-        // never NULL, so this branch is defensive for malformed rows only).
-        if self.table_exists("project").await.unwrap_or(false) {
-            tx.execute(
-                "UPDATE session_v2 SET path = ''
+  /// MIGRATION_V11's data rewrite: NULL root paths become `''` (see the
+  /// constant's doc comment). Idempotent and bounded by the same
+  /// `user_version < 11` gate as the static migrations.
+  async fn backfill_root_paths(&self) -> Result<()> {
+    let tx = self.begin().await?;
+    // With a shared upstream `project` table, only a directory equal to
+    // its project's worktree is a root; without one, every row's directory
+    // is the synthetic project's root by construction. A subpath that
+    // genuinely nests keeps its NULL (upstream also stores nested paths,
+    // never NULL, so this branch is defensive for malformed rows only).
+    if self.table_exists("project").await.unwrap_or(false) {
+      tx.execute(
+        "UPDATE session_v2 SET path = ''
                  WHERE path IS NULL
                    AND directory = (SELECT worktree FROM project WHERE project.id = session_v2.project_id)",
-                (),
-            )
-            .await?;
-        } else {
-            tx.execute("UPDATE session_v2 SET path = '' WHERE path IS NULL", ())
-                .await?;
-        }
-        tx.commit().await?;
-        Ok(())
+        (),
+      )
+      .await?;
+    } else {
+      tx.execute("UPDATE session_v2 SET path = '' WHERE path IS NULL", ()).await?;
     }
+    tx.commit().await?;
+    Ok(())
+  }
 
-    /// Current `PRAGMA user_version` (migration level).
-    async fn user_version(&self) -> Result<u32> {
-        let conn = self.acquire().await?;
-        let mut stmt = conn.prepare("PRAGMA user_version").await?;
-        let mut rows = stmt.query(()).await?;
-        match rows.next().await? {
-            Some(row) => Ok(row.get::<i64>(0)? as u32),
-            None => Ok(0),
-        }
+  /// Current `PRAGMA user_version` (migration level).
+  async fn user_version(&self) -> Result<u32> {
+    let conn = self.acquire().await?;
+    let mut stmt = conn.prepare("PRAGMA user_version").await?;
+    let mut rows = stmt.query(()).await?;
+    match rows.next().await? {
+      Some(row) => Ok(row.get::<i64>(0)? as u32),
+      None => Ok(0),
     }
+  }
 
-    /// Check whether a table exists.
-    pub async fn table_exists(&self, name: &'static str) -> Result<bool> {
-        let conn = self.acquire().await?;
-        let mut stmt = conn
-            .prepare("SELECT count(*) FROM sqlite_master WHERE type='table' AND name = ?1")
-            .await?;
-        let mut rows = stmt.query([name]).await?;
-        match rows.next().await? {
-            Some(row) => Ok(row.get::<i64>(0)? > 0),
-            None => Ok(false),
-        }
+  /// Check whether a table exists.
+  pub async fn table_exists(&self, name: &'static str) -> Result<bool> {
+    let conn = self.acquire().await?;
+    let mut stmt = conn.prepare("SELECT count(*) FROM sqlite_master WHERE type='table' AND name = ?1").await?;
+    let mut rows = stmt.query([name]).await?;
+    match rows.next().await? {
+      Some(row) => Ok(row.get::<i64>(0)? > 0),
+      None => Ok(false),
     }
+  }
 }
 
 /// Removes a throwaway database's directory on drop.
 struct EphemeralFile(std::path::PathBuf);
 
 impl Drop for EphemeralFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
 }
 
 /// A pooled connection, borrowed for one operation.
 pub struct Conn<'a> {
-    db: &'a Db,
-    lease: Option<Lease>,
+  db: &'a Db,
+  lease: Option<Lease>,
 }
 
 // Move these together into cleanup. Field order closes the connection before
 // releasing the permit and gate even if the task is cancelled before polling.
 struct Lease {
-    conn: Connection,
-    _permit: OwnedSemaphorePermit,
-    gate: Option<OwnedMutexGuard<()>>,
+  conn: Connection,
+  _permit: OwnedSemaphorePermit,
+  gate: Option<OwnedMutexGuard<()>>,
 }
 
 impl Lease {
-    async fn rollback(
-        self,
-        idle: Arc<Mutex<Vec<Connection>>>,
-        _ephemeral: Option<Arc<EphemeralFile>>,
-    ) -> Result<()> {
-        self.conn.execute("ROLLBACK", ()).await?;
-        drop(self.gate);
-        let mut idle = idle.lock().await;
-        Self::recycle(self.conn, &mut idle);
-        Ok(())
-    }
+  async fn rollback(self, idle: Arc<Mutex<Vec<Connection>>>, _ephemeral: Option<Arc<EphemeralFile>>) -> Result<()> {
+    self.conn.execute("ROLLBACK", ()).await?;
+    drop(self.gate);
+    let mut idle = idle.lock().await;
+    Self::recycle(self.conn, &mut idle);
+    Ok(())
+  }
 
-    fn recycle(conn: Connection, idle: &mut Vec<Connection>) {
-        if idle.len() < MAX_IDLE {
-            idle.push(conn);
-        }
+  fn recycle(conn: Connection, idle: &mut Vec<Connection>) {
+    if idle.len() < MAX_IDLE {
+      idle.push(conn);
     }
+  }
 }
 
 impl std::ops::Deref for Conn<'_> {
-    type Target = Connection;
+  type Target = Connection;
 
-    fn deref(&self) -> &Connection {
-        &self
-            .lease
-            .as_ref()
-            .expect("connection present until drop")
-            .conn
-    }
+  fn deref(&self) -> &Connection {
+    &self.lease.as_ref().expect("connection present until drop").conn
+  }
 }
 
 impl Drop for Conn<'_> {
-    fn drop(&mut self) {
-        let Some(lease) = self.lease.take() else {
-            return;
-        };
-        let Ok(autocommit) = lease.conn.is_autocommit() else {
-            // Never pool a connection whose transaction state is unknown.
-            return;
-        };
-        if !autocommit {
-            // The database lock outlives the caller on an error or cancellation.
-            // Without a runtime, close the connection rather than pooling it.
-            let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                return;
-            };
-            let task =
-                handle.spawn(lease.rollback(Arc::clone(&self.db.idle), self.db.ephemeral.clone()));
-            self.db
-                .cleanup
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .handles
-                .push(task);
-            return;
-        }
-        // `try_lock` is enough: an idle slot is an optimisation.
-        if let Ok(mut idle) = self.db.idle.try_lock() {
-            Lease::recycle(lease.conn, &mut idle);
-        }
+  fn drop(&mut self) {
+    let Some(lease) = self.lease.take() else {
+      return;
+    };
+    let Ok(autocommit) = lease.conn.is_autocommit() else {
+      // Never pool a connection whose transaction state is unknown.
+      return;
+    };
+    if !autocommit {
+      // The database lock outlives the caller on an error or cancellation.
+      // Without a runtime, close the connection rather than pooling it.
+      let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+      };
+      let task = handle.spawn(lease.rollback(Arc::clone(&self.db.idle), self.db.ephemeral.clone()));
+      self.db.cleanup.lock().unwrap_or_else(|p| p.into_inner()).handles.push(task);
+      return;
     }
+    // `try_lock` is enough: an idle slot is an optimisation.
+    if let Ok(mut idle) = self.db.idle.try_lock() {
+      Lease::recycle(lease.conn, &mut idle);
+    }
+  }
 }
 
 /// A write transaction. Its connection holds the gate through commit or rollback.
 pub struct WriteTx<'a> {
-    conn: Conn<'a>,
+  conn: Conn<'a>,
 }
 
 impl WriteTx<'_> {
-    /// Commit and release the connection.
-    pub async fn commit(self) -> Result<()> {
-        self.conn.execute("COMMIT", ()).await?;
-        Ok(())
-    }
+  /// Commit and release the connection.
+  pub async fn commit(self) -> Result<()> {
+    self.conn.execute("COMMIT", ()).await?;
+    Ok(())
+  }
 
-    /// Roll back and release the connection.
-    pub async fn rollback(self) -> Result<()> {
-        self.conn.execute("ROLLBACK", ()).await?;
-        Ok(())
-    }
+  /// Roll back and release the connection.
+  pub async fn rollback(self) -> Result<()> {
+    self.conn.execute("ROLLBACK", ()).await?;
+    Ok(())
+  }
 }
 
 impl std::ops::Deref for WriteTx<'_> {
-    type Target = Connection;
+  type Target = Connection;
 
-    fn deref(&self) -> &Connection {
-        &self.conn
-    }
+  fn deref(&self) -> &Connection {
+    &self.conn
+  }
 }
 
 /// Read an optional row from a prepared statement.
@@ -1209,13 +1169,10 @@ impl std::ops::Deref for WriteTx<'_> {
 /// 33 rusqlite call sites used `OptionalExtension::optional` for exactly this
 /// distinction. Keeping it in one place is what makes that distinction
 /// impossible to get wrong: a real error must not be read as an absent row.
-pub async fn optional(
-    stmt: &mut turso::Statement,
-    params: impl turso::IntoParams,
-) -> Result<Option<turso::Row>> {
-    match stmt.query_row(params).await {
-        Ok(row) => Ok(Some(row)),
-        Err(turso::Error::QueryReturnedNoRows) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+pub async fn optional(stmt: &mut turso::Statement, params: impl turso::IntoParams) -> Result<Option<turso::Row>> {
+  match stmt.query_row(params).await {
+    Ok(row) => Ok(Some(row)),
+    Err(turso::Error::QueryReturnedNoRows) => Ok(None),
+    Err(error) => Err(error.into()),
+  }
 }

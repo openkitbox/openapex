@@ -45,6 +45,16 @@ stall_timeout_secs = 600
 # system_prompt = ""
 # instruction_files = []
 
+# Codex app-server example. Codex is adapted at the process boundary to the
+# same session/update contract as ACP, so the runner and prompt injection path
+# remain shared.
+# [providers.codex]
+# protocol = "codex"
+# command = ["codex", "app-server", "--stdio"]
+# permission_mode = "auto_allow"       # auto_allow | bridge | deny
+# process_mode = "shared"              # shared | per_session
+# inject_instructions = "ox_workflow"  # ox_workflow | instructions | none
+
 # Logical model routes map catalogue ids to ordered provider candidates.
 # Add more candidates to enable stream-open failover. Omit [models] entirely to
 # expose every model reported by the providers and select the wire ids directly.

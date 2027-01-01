@@ -1,13 +1,7 @@
 //! Closed memory category vocabulary, independent of storage and ownership.
 
 /// The closed project category set, in pinboard render order.
-pub const CATEGORIES: [&str; 5] = [
-    "PROJECT_RULES",
-    "ARCHITECTURE",
-    "CONSTRAINTS",
-    "CONFIG_VALUES",
-    "NAMING",
-];
+pub const CATEGORIES: [&str; 5] = ["PROJECT_RULES", "ARCHITECTURE", "CONSTRAINTS", "CONFIG_VALUES", "NAMING"];
 
 /// The one user-owned category: universal observations about how the user
 /// works, independent of any project.
@@ -18,23 +12,23 @@ pub const USER_CATEGORIES: [&str; 1] = [USER_PROFILE];
 /// Whether `category` is one a memory may carry, in either owner.
 #[must_use]
 pub fn is_known_category(category: &str) -> bool {
-    CATEGORIES.contains(&category) || USER_CATEGORIES.contains(&category)
+  CATEGORIES.contains(&category) || USER_CATEGORIES.contains(&category)
 }
 
 /// The fields the pinboard selection needs from a memory row.
 ///
 /// The row owns its data; selection only borrows it and performs no I/O.
 pub trait MemoryCandidate {
-    /// Whether the row is confirmed and may ride every request.
-    fn is_confirmed(&self) -> bool;
-    /// Selection weight from the classify task.
-    fn importance(&self) -> f64;
-    /// Latest of the row's write, verification and retrieval watermarks.
-    fn last_touch(&self) -> i64;
-    /// `#N` handle body, used as the numeric tie-break.
-    fn id(&self) -> &str;
-    /// Fact text, the only part the token budget bounds.
-    fn content(&self) -> &str;
+  /// Whether the row is confirmed and may ride every request.
+  fn is_confirmed(&self) -> bool;
+  /// Selection weight from the classify task.
+  fn importance(&self) -> f64;
+  /// Latest of the row's write, verification and retrieval watermarks.
+  fn last_touch(&self) -> i64;
+  /// `#N` handle body, used as the numeric tie-break.
+  fn id(&self) -> &str;
+  /// Fact text, the only part the token budget bounds.
+  fn content(&self) -> &str;
 }
 
 /// Choose which memories a budget can carry.
@@ -48,42 +42,39 @@ pub trait MemoryCandidate {
 /// Pure: no I/O and no content copy — the result is a list of borrows.
 #[must_use]
 pub fn select_memories<'a, M: MemoryCandidate>(
-    memories: &'a [M],
-    budget_tokens: usize,
-    count_tokens: &dyn Fn(&str) -> usize,
+  memories: &'a [M],
+  budget_tokens: usize,
+  count_tokens: &dyn Fn(&str) -> usize,
 ) -> Vec<&'a M> {
-    let mut ordered: Vec<&M> = memories
-        .iter()
-        .filter(|memory| memory.is_confirmed())
-        .collect();
-    ordered.sort_by(|left, right| selection_order(*left, *right));
+  let mut ordered: Vec<&M> = memories.iter().filter(|memory| memory.is_confirmed()).collect();
+  ordered.sort_by(|left, right| selection_order(*left, *right));
 
-    let mut used = 0usize;
-    let mut selected = Vec::new();
-    for memory in ordered {
-        let cost = count_tokens(memory.content());
-        if used + cost > budget_tokens {
-            continue;
-        }
-        used += cost;
-        selected.push(memory);
+  let mut used = 0usize;
+  let mut selected = Vec::new();
+  for memory in ordered {
+    let cost = count_tokens(memory.content());
+    if used + cost > budget_tokens {
+      continue;
     }
-    selected
+    used += cost;
+    selected.push(memory);
+  }
+  selected
 }
 
 fn selection_order<M: MemoryCandidate>(left: &M, right: &M) -> std::cmp::Ordering {
-    right
-        .importance()
-        .total_cmp(&left.importance())
-        .then_with(|| right.last_touch().cmp(&left.last_touch()))
-        .then_with(|| numeric_id(left.id()).cmp(&numeric_id(right.id())))
-        // Non-numeric ids must not make the selection depend on row order.
-        .then_with(|| left.id().cmp(right.id()))
+  right
+    .importance()
+    .total_cmp(&left.importance())
+    .then_with(|| right.last_touch().cmp(&left.last_touch()))
+    .then_with(|| numeric_id(left.id()).cmp(&numeric_id(right.id())))
+    // Non-numeric ids must not make the selection depend on row order.
+    .then_with(|| left.id().cmp(right.id()))
 }
 
 /// Sort key for a handle id: numeric ids order numerically, anything else
 /// sorts after them.
 #[must_use]
 pub fn numeric_id(id: &str) -> i64 {
-    id.parse().unwrap_or(i64::MAX)
+  id.parse().unwrap_or(i64::MAX)
 }

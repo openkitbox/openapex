@@ -7,23 +7,18 @@ use std::time::Duration;
 /// callers that allow unbounded runs pass `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Wall-clock budget for the whole script; `None` means no deadline.
-    pub timeout: Option<Duration>,
-    /// Maximum bytes of captured log output kept in the result.
-    pub output_bytes: usize,
-    /// QuickJS heap ceiling.
-    pub memory_bytes: usize,
-    /// QuickJS stack ceiling.
-    pub stack_bytes: usize,
+  /// Wall-clock budget for the whole script; `None` means no deadline.
+  pub timeout: Option<Duration>,
+  /// Maximum bytes of captured log output kept in the result.
+  pub output_bytes: usize,
+  /// QuickJS heap ceiling.
+  pub memory_bytes: usize,
+  /// QuickJS stack ceiling.
+  pub stack_bytes: usize,
 }
 
 impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            timeout: Some(Duration::from_secs(30)),
-            output_bytes: 32 * 1024,
-            memory_bytes: 64 * 1024 * 1024,
-            stack_bytes: 256 * 1024,
-        }
-    }
+  fn default() -> Self {
+    Self { timeout: Some(Duration::from_secs(30)), output_bytes: 32 * 1024, memory_bytes: 64 * 1024 * 1024, stack_bytes: 256 * 1024 }
+  }
 }

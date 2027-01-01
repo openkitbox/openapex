@@ -39,22 +39,22 @@ const SURFACE_TURN_CHARS: usize = 600;
 /// Directories whose pending notes have a condition to evaluate, independently
 /// of whether the project has ever produced a memory.
 pub(super) async fn projects_with_parked_notes(db: &Db) -> Result<Vec<String>> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT DISTINCT s.directory FROM mc_note n
+  let conn = db.acquire().await?;
+  let mut stmt = conn
+    .prepare(
+      "SELECT DISTINCT s.directory FROM mc_note n
                JOIN session_v2 s ON s.id = n.session_id
               WHERE n.status = 'pending'
                 AND n.surface_condition IS NOT NULL AND n.surface_condition <> ''
               ORDER BY s.directory",
-        )
-        .await?;
-    let mut rows = stmt.query(()).await?;
-    let mut owners = Vec::new();
-    while let Some(row) = rows.next().await? {
-        owners.push(row.get(0)?);
-    }
-    Ok(owners)
+    )
+    .await?;
+  let mut rows = stmt.query(()).await?;
+  let mut owners = Vec::new();
+  while let Some(row) = rows.next().await? {
+    owners.push(row.get(0)?);
+  }
+  Ok(owners)
 }
 
 // ---------------------------------------------------------------------------
@@ -64,12 +64,12 @@ pub(super) async fn projects_with_parked_notes(db: &Db) -> Result<Vec<String>> {
 /// One parked smart note as the checker reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SurfaceNote {
-    /// `#N` handle body.
-    pub(super) id: String,
-    title: String,
-    body: String,
-    /// The condition the note was parked on, verbatim.
-    condition: String,
+  /// `#N` handle body.
+  pub(super) id: String,
+  title: String,
+  body: String,
+  /// The condition the note was parked on, verbatim.
+  condition: String,
 }
 
 /// The cheap gate: how many of this project's notes are parked on a usable
@@ -81,22 +81,22 @@ pub(super) struct SurfaceNote {
 /// condition is not a condition: `write_note` drops a blank one, and a row that
 /// somehow carries one has nothing to judge.
 pub(super) async fn parked_note_count(db: &Db, project: &str) -> Result<i64> {
-    let context = format!("count parked notes for project {project}");
-    let result: Result<i64> = async {
-        let conn = db.acquire().await?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT count(*) FROM mc_note n
+  let context = format!("count parked notes for project {project}");
+  let result: Result<i64> = async {
+    let conn = db.acquire().await?;
+    let mut stmt = conn
+      .prepare(
+        "SELECT count(*) FROM mc_note n
                    JOIN session_v2 s ON s.id = n.session_id
                   WHERE s.directory = ?1 AND n.status = 'pending'
                     AND n.surface_condition IS NOT NULL AND n.surface_condition <> ''",
-            )
-            .await?;
-        let row = stmt.query_row([project]).await?;
-        Ok(row.get(0)?)
-    }
-    .await;
-    result.with_context(|| context)
+      )
+      .await?;
+    let row = stmt.query_row([project]).await?;
+    Ok(row.get(0)?)
+  }
+  .await;
+  result.with_context(|| context)
 }
 
 /// The parked notes one `surface_notes` completion covers: the lowest handles
@@ -104,33 +104,28 @@ pub(super) async fn parked_note_count(db: &Db, project: &str) -> Result<i64> {
 /// slices. `session_id` is deliberately not selected — handles are unique across
 /// the table and the apply is guarded by id alone.
 pub(super) async fn parked_notes(db: &Db, project: &str) -> Result<Vec<SurfaceNote>> {
-    let context = format!("read parked notes for project {project}");
-    let result: Result<Vec<SurfaceNote>> = async {
-        let conn = db.acquire().await?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT n.id, n.title, n.body, n.surface_condition FROM mc_note n
+  let context = format!("read parked notes for project {project}");
+  let result: Result<Vec<SurfaceNote>> = async {
+    let conn = db.acquire().await?;
+    let mut stmt = conn
+      .prepare(
+        "SELECT n.id, n.title, n.body, n.surface_condition FROM mc_note n
                    JOIN session_v2 s ON s.id = n.session_id
                   WHERE s.directory = ?1 AND n.status = 'pending'
                     AND n.surface_condition IS NOT NULL AND n.surface_condition <> ''
                   ORDER BY CAST(n.id AS INTEGER)
                   LIMIT ?2",
-            )
-            .await?;
-        let mut rows = stmt.query((project, SURFACE_BATCH as i64)).await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            out.push(SurfaceNote {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                body: row.get(2)?,
-                condition: row.get(3)?,
-            });
-        }
-        Ok(out)
+      )
+      .await?;
+    let mut rows = stmt.query((project, SURFACE_BATCH as i64)).await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+      out.push(SurfaceNote { id: row.get(0)?, title: row.get(1)?, body: row.get(2)?, condition: row.get(3)? });
     }
-    .await;
-    result.with_context(|| context)
+    Ok(out)
+  }
+  .await;
+  result.with_context(|| context)
 }
 
 /// The `surface_notes` user prompt: the parked notes, then the user's turns.
@@ -138,34 +133,27 @@ pub(super) async fn parked_notes(db: &Db, project: &str) -> Result<Vec<SurfaceNo
 /// `turns` arrives newest-first (the query's order) and the prompt reads them in
 /// the order they happened, so a condition about "after X" is read against a
 /// transcript that runs forwards.
-pub(super) fn render_surface_prompt(
-    project: &str,
-    batch: &[SurfaceNote],
-    turns: &[String],
-) -> String {
-    let mut parts = vec![format!(
-        "## Project: {project}\n\nThese notes are parked on a condition. Decide which conditions hold NOW, on the evidence of the user's own turns below.\n\n<notes>"
-    )];
-    for note in batch {
-        parts.push(format!("<note id=\"{}\">", note.id));
-        parts.push(format!("<condition>{}</condition>", note.condition));
-        parts.push(format!("<title>{}</title>", note.title));
-        let body = head_chars(note.body.trim(), SURFACE_BODY_CHARS);
-        if !body.is_empty() {
-            parts.push(body.to_owned());
-        }
-        parts.push("</note>".to_owned());
+pub(super) fn render_surface_prompt(project: &str, batch: &[SurfaceNote], turns: &[String]) -> String {
+  let mut parts = vec![format!(
+    "## Project: {project}\n\nThese notes are parked on a condition. Decide which conditions hold NOW, on the evidence of the user's own turns below.\n\n<notes>"
+  )];
+  for note in batch {
+    parts.push(format!("<note id=\"{}\">", note.id));
+    parts.push(format!("<condition>{}</condition>", note.condition));
+    parts.push(format!("<title>{}</title>", note.title));
+    let body = head_chars(note.body.trim(), SURFACE_BODY_CHARS);
+    if !body.is_empty() {
+      parts.push(body.to_owned());
     }
-    parts.push("</notes>".to_owned());
-    parts.push("<turns>".to_owned());
-    for turn in turns.iter().rev() {
-        parts.push(format!(
-            "<turn>{}</turn>",
-            head_chars(turn.trim(), SURFACE_TURN_CHARS)
-        ));
-    }
-    parts.push("</turns>".to_owned());
-    parts.join("\n")
+    parts.push("</note>".to_owned());
+  }
+  parts.push("</notes>".to_owned());
+  parts.push("<turns>".to_owned());
+  for turn in turns.iter().rev() {
+    parts.push(format!("<turn>{}</turn>", head_chars(turn.trim(), SURFACE_TURN_CHARS)));
+  }
+  parts.push("</turns>".to_owned());
+  parts.join("\n")
 }
 
 /// Parse the `<ready id="N"/>` list.
@@ -181,54 +169,47 @@ pub(super) fn render_surface_prompt(
 /// surfacing a guessed subset. No `<ready` at all is the contract's "no
 /// condition holds".
 pub(super) fn parse_ready_ids(text: &str, batch_ids: &[&str]) -> Result<Vec<String>, String> {
-    // A `<ready` opener without a complete element is a truncated answer: the
-    // ids that did arrive would be a prefix of the verdict, never the verdict.
-    if ready_open_regex().find_iter(text).count() > ready_element_regex().find_iter(text).count() {
-        return Err("surface answer carries an unclosed <ready> element".to_owned());
+  // A `<ready` opener without a complete element is a truncated answer: the
+  // ids that did arrive would be a prefix of the verdict, never the verdict.
+  if ready_open_regex().find_iter(text).count() > ready_element_regex().find_iter(text).count() {
+    return Err("surface answer carries an unclosed <ready> element".to_owned());
+  }
+  let mut ids: Vec<String> = Vec::new();
+  let mut unknown = 0usize;
+  let mut unaddressed = false;
+  for captures in ready_element_regex().captures_iter(text) {
+    let attrs = captures.get(1).map_or("", |group| group.as_str());
+    let Some(id) = ready_id_attr(attrs) else {
+      unaddressed = true;
+      continue;
+    };
+    if !batch_ids.contains(&id.as_str()) {
+      unknown += 1;
+      continue;
     }
-    let mut ids: Vec<String> = Vec::new();
-    let mut unknown = 0usize;
-    let mut unaddressed = false;
-    for captures in ready_element_regex().captures_iter(text) {
-        let attrs = captures.get(1).map_or("", |group| group.as_str());
-        let Some(id) = ready_id_attr(attrs) else {
-            unaddressed = true;
-            continue;
-        };
-        if !batch_ids.contains(&id.as_str()) {
-            unknown += 1;
-            continue;
-        }
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
+    if !ids.contains(&id) {
+      ids.push(id);
     }
-    if unaddressed {
-        return Err("surface answer carries a <ready> element without an id".to_owned());
-    }
-    if unknown > 0 {
-        tracing::warn!(
-            unknown,
-            "surface answer named notes outside the batch; dropped"
-        );
-    }
-    Ok(ids)
+  }
+  if unaddressed {
+    return Err("surface answer carries a <ready> element without an id".to_owned());
+  }
+  if unknown > 0 {
+    tracing::warn!(unknown, "surface answer named notes outside the batch; dropped");
+  }
+  Ok(ids)
 }
 
 /// The `id` attribute of one `<ready>` element, in either quote style. `None`
 /// covers a missing attribute and an empty value: neither addresses a note.
 fn ready_id_attr(attrs: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    // A clone drops its lazy-DFA cache with this call (see
-    // `historian_validate.rs`'s regex section).
-    let re = RE
-        .get_or_init(|| {
-            Regex::new(r#"(?i)\bid\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("ready id attr regex")
-        })
-        .clone();
-    let captures = re.captures(attrs)?;
-    let value = captures.get(1).or_else(|| captures.get(2))?.as_str().trim();
-    (!value.is_empty()).then(|| value.to_owned())
+  static RE: OnceLock<Regex> = OnceLock::new();
+  // A clone drops its lazy-DFA cache with this call (see
+  // `historian_validate.rs`'s regex section).
+  let re = RE.get_or_init(|| Regex::new(r#"(?i)\bid\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("ready id attr regex")).clone();
+  let captures = re.captures(attrs)?;
+  let value = captures.get(1).or_else(|| captures.get(2))?.as_str().trim();
+  (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// Apply a surface verdict: one transaction, one status flip per id, each
@@ -238,43 +219,41 @@ fn ready_id_attr(attrs: &str) -> Option<String> {
 /// `at` is the run's start (see [`crate::mctx::dreamer`]'s watermark rules); it
 /// becomes the row's `updated_at`, which is what the `ctx_note read` page ages.
 pub(super) async fn apply_surfaced(db: &Db, ids: &[String], at: i64) -> Result<usize> {
-    if ids.is_empty() {
-        return Ok(0);
-    }
-    let context = format!("surface {} notes", ids.len());
-    let result: Result<usize> = async {
-        let tx = db.begin().await?;
-        let mut applied = 0;
-        {
-            let mut stmt = tx
-                .prepare(
-                    "UPDATE mc_note SET status = 'ready', updated_at = ?2
+  if ids.is_empty() {
+    return Ok(0);
+  }
+  let context = format!("surface {} notes", ids.len());
+  let result: Result<usize> = async {
+    let tx = db.begin().await?;
+    let mut applied = 0;
+    {
+      let mut stmt = tx
+        .prepare(
+          "UPDATE mc_note SET status = 'ready', updated_at = ?2
                       WHERE id = ?1 AND status = 'pending'",
-                )
-                .await?;
-            for id in ids {
-                applied += stmt.execute((id.as_str(), at)).await? as usize;
-            }
-        }
-        tx.commit().await?;
-        Ok(applied)
+        )
+        .await?;
+      for id in ids {
+        applied += stmt.execute((id.as_str(), at)).await? as usize;
+      }
     }
-    .await;
-    result.with_context(|| context)
+    tx.commit().await?;
+    Ok(applied)
+  }
+  .await;
+  result.with_context(|| context)
 }
 
 // Regex accessors return a clone so the lazy-DFA cache is dropped after the
 // call instead of living on per worker thread (see `historian_validate.rs`).
 /// The `<ready` opener (any of `/>`, `>`, or a truncated element).
 fn ready_open_regex() -> Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<ready\b").expect("ready open regex"))
-        .clone()
+  static RE: OnceLock<Regex> = OnceLock::new();
+  RE.get_or_init(|| Regex::new(r"(?is)<ready\b").expect("ready open regex")).clone()
 }
 
 /// One complete `<ready …>` element's attribute string.
 fn ready_element_regex() -> Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<ready\b([^>]*?)/?>").expect("ready element regex"))
-        .clone()
+  static RE: OnceLock<Regex> = OnceLock::new();
+  RE.get_or_init(|| Regex::new(r"(?is)<ready\b([^>]*?)/?>").expect("ready element regex")).clone()
 }

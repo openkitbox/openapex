@@ -29,101 +29,86 @@ type Ensure = fn() -> anyhow::Result<Endpoint>;
 
 /// A transport that finds the service again after it stops answering.
 pub(crate) struct Follow {
-    inner: Arc<dyn Transport>,
-    /// The endpoint this transport was built for. A resolution that disagrees
-    /// with it means the service moved, which this transport cannot follow.
-    endpoint: Endpoint,
-    /// Held while the service is resolved, so concurrent failures start one
-    /// service between them instead of racing.
-    resolving: tokio::sync::Mutex<()>,
-    ensure: Ensure,
+  inner: Arc<dyn Transport>,
+  /// The endpoint this transport was built for. A resolution that disagrees
+  /// with it means the service moved, which this transport cannot follow.
+  endpoint: Endpoint,
+  /// Held while the service is resolved, so concurrent failures start one
+  /// service between them instead of racing.
+  resolving: tokio::sync::Mutex<()>,
+  ensure: Ensure,
 }
 
 impl Follow {
-    /// The transport of a client that should keep the managed service alive:
-    /// resolving goes through [`ensure_service`].
-    pub(crate) fn new(inner: Arc<dyn Transport>, endpoint: Endpoint) -> Self {
-        Self::with_ensure(inner, endpoint, ensure_service)
-    }
+  /// The transport of a client that should keep the managed service alive:
+  /// resolving goes through [`ensure_service`].
+  pub(crate) fn new(inner: Arc<dyn Transport>, endpoint: Endpoint) -> Self {
+    Self::with_ensure(inner, endpoint, ensure_service)
+  }
 
-    /// [`Follow::new`] with the resolution passed in, so tests need no service.
-    fn with_ensure(inner: Arc<dyn Transport>, endpoint: Endpoint, ensure: Ensure) -> Self {
-        Self {
-            inner,
-            endpoint,
-            resolving: tokio::sync::Mutex::new(()),
-            ensure,
-        }
-    }
+  /// [`Follow::new`] with the resolution passed in, so tests need no service.
+  fn with_ensure(inner: Arc<dyn Transport>, endpoint: Endpoint, ensure: Ensure) -> Self {
+    Self { inner, endpoint, resolving: tokio::sync::Mutex::new(()), ensure }
+  }
 
-    /// Finds the service once, for the requests that follow.
-    ///
-    /// `true` when the service is where this transport expects it; `false` when
-    /// none could be resolved, or it is somewhere this client cannot follow.
-    ///
-    /// Resolving blocks — for as long as a service that had to be started takes
-    /// to register — so it runs on a blocking thread: the caller is the TUI's
-    /// event loop, which must keep running while a service starts.
-    async fn resolve(&self) -> bool {
-        let _resolving = self.resolving.lock().await;
-        let ensure = self.ensure;
-        match tokio::task::spawn_blocking(ensure).await {
-            Ok(Ok(endpoint)) => {
-                if endpoint.url == self.endpoint.url && endpoint.password == self.endpoint.password
-                {
-                    return true;
-                }
-                if endpoint.url == self.endpoint.url {
-                    eprintln!(
-                        "opencode: the service at {} now uses another password; restart the client to use it",
-                        endpoint.url
-                    );
-                } else {
-                    eprintln!(
-                        "opencode: the service is now at {} instead of {}; restart the client to use it",
-                        endpoint.url, self.endpoint.url
-                    );
-                }
-                false
-            }
-            Ok(Err(error)) => {
-                eprintln!("opencode: cannot resolve the service: {error:#}");
-                false
-            }
-            Err(error) => {
-                eprintln!("opencode: cannot resolve the service: {error}");
-                false
-            }
+  /// Finds the service once, for the requests that follow.
+  ///
+  /// `true` when the service is where this transport expects it; `false` when
+  /// none could be resolved, or it is somewhere this client cannot follow.
+  ///
+  /// Resolving blocks — for as long as a service that had to be started takes
+  /// to register — so it runs on a blocking thread: the caller is the TUI's
+  /// event loop, which must keep running while a service starts.
+  async fn resolve(&self) -> bool {
+    let _resolving = self.resolving.lock().await;
+    let ensure = self.ensure;
+    match tokio::task::spawn_blocking(ensure).await {
+      Ok(Ok(endpoint)) => {
+        if endpoint.url == self.endpoint.url && endpoint.password == self.endpoint.password {
+          return true;
         }
+        if endpoint.url == self.endpoint.url {
+          eprintln!("opencode: the service at {} now uses another password; restart the client to use it", endpoint.url);
+        } else {
+          eprintln!("opencode: the service is now at {} instead of {}; restart the client to use it", endpoint.url, self.endpoint.url);
+        }
+        false
+      }
+      Ok(Err(error)) => {
+        eprintln!("opencode: cannot resolve the service: {error:#}");
+        false
+      }
+      Err(error) => {
+        eprintln!("opencode: cannot resolve the service: {error}");
+        false
+      }
     }
+  }
 }
 
 impl Transport for Follow {
-    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
-        Box::pin(async move {
-            // Forwarded once, and never replayed: a request that failed may have
-            // been applied already, so the ones after it are what retry.
-            let result = self.inner.send(request).await;
-            // A transport error means nothing answered; a 401 means the service
-            // that answered is not the one this client authenticated with.
-            let failed = match &result {
-                Ok(response) => response.status == 401,
-                Err(_) => true,
-            };
-            if failed {
-                eprintln!(
-                    "opencode: the service at {} did not answer; resolving it for the requests that follow",
-                    self.endpoint.url
-                );
-                self.resolve().await;
-            }
-            result
-        })
-    }
+  fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+    Box::pin(async move {
+      // Forwarded once, and never replayed: a request that failed may have
+      // been applied already, so the ones after it are what retry.
+      let result = self.inner.send(request).await;
+      // A transport error means nothing answered; a 401 means the service
+      // that answered is not the one this client authenticated with.
+      let failed = match &result {
+        Ok(response) => response.status == 401,
+        Err(_) => true,
+      };
+      if failed {
+        eprintln!("opencode: the service at {} did not answer; resolving it for the requests that follow", self.endpoint.url);
+        self.resolve().await;
+      }
+      result
+    })
+  }
 
-    fn reconnect(&self) -> BoxFuture<'_, bool> {
-        // The event loop runs this between stream attempts, outside its connect
-        // timeout, so waiting here for a service that has to start is intended.
-        Box::pin(async move { self.resolve().await })
-    }
+  fn reconnect(&self) -> BoxFuture<'_, bool> {
+    // The event loop runs this between stream attempts, outside its connect
+    // timeout, so waiting here for a service that has to start is intended.
+    Box::pin(async move { self.resolve().await })
+  }
 }

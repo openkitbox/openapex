@@ -16,59 +16,59 @@ pub(crate) const CANCEL_METHOD: &str = "request.cancel";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ErrorCode {
-    ParseError,
-    InvalidRequest,
-    MethodNotFound,
-    InvalidParams,
-    InternalError,
-    SessionNotFound,
-    PermissionNotFound,
-    Conflict,
+  ParseError,
+  InvalidRequest,
+  MethodNotFound,
+  InvalidParams,
+  InternalError,
+  SessionNotFound,
+  PermissionNotFound,
+  Conflict,
 }
 
 impl ErrorCode {
-    pub(crate) fn rpc_code(self) -> i64 {
-        match self {
-            Self::ParseError => -32700,
-            Self::InvalidRequest => -32600,
-            Self::MethodNotFound => -32601,
-            Self::InvalidParams => -32602,
-            Self::InternalError => -32603,
-            Self::SessionNotFound => -32001,
-            Self::PermissionNotFound => -32002,
-            Self::Conflict => -32003,
-        }
+  pub(crate) fn rpc_code(self) -> i64 {
+    match self {
+      Self::ParseError => -32700,
+      Self::InvalidRequest => -32600,
+      Self::MethodNotFound => -32601,
+      Self::InvalidParams => -32602,
+      Self::InternalError => -32603,
+      Self::SessionNotFound => -32001,
+      Self::PermissionNotFound => -32002,
+      Self::Conflict => -32003,
     }
+  }
 
-    fn message(self) -> &'static str {
-        match self {
-            Self::ParseError => "parse error",
-            Self::InvalidRequest => "invalid request",
-            Self::MethodNotFound => "method not found",
-            Self::InvalidParams => "invalid params",
-            Self::InternalError => "internal error",
-            Self::SessionNotFound => "session not found",
-            Self::PermissionNotFound => "permission or form not found",
-            Self::Conflict => "conflict",
-        }
+  fn message(self) -> &'static str {
+    match self {
+      Self::ParseError => "parse error",
+      Self::InvalidRequest => "invalid request",
+      Self::MethodNotFound => "method not found",
+      Self::InvalidParams => "invalid params",
+      Self::InternalError => "internal error",
+      Self::SessionNotFound => "session not found",
+      Self::PermissionNotFound => "permission or form not found",
+      Self::Conflict => "conflict",
     }
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RpcError {
-    pub(crate) code: ErrorCode,
-    pub(crate) data: Option<Value>,
+  pub(crate) code: ErrorCode,
+  pub(crate) data: Option<Value>,
 }
 
 impl RpcError {
-    pub(crate) fn new(code: ErrorCode) -> Self {
-        Self { code, data: None }
-    }
+  pub(crate) fn new(code: ErrorCode) -> Self {
+    Self { code, data: None }
+  }
 
-    pub(crate) fn with_field(mut self, field: &str) -> Self {
-        self.data = Some(json!({ "field": field }));
-        self
-    }
+  pub(crate) fn with_field(mut self, field: &str) -> Self {
+    self.data = Some(json!({ "field": field }));
+    self
+  }
 }
 
 /// Canonical key for matching a cancellation notification to a pending call.
@@ -76,227 +76,188 @@ impl RpcError {
 pub(crate) struct RequestId(String);
 
 impl RequestId {
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
+  pub(crate) fn as_str(&self) -> &str {
+    &self.0
+  }
 }
 
 impl From<&Value> for RequestId {
-    fn from(id: &Value) -> Self {
-        match id {
-            Value::String(text) => Self(format!("s:{text}")),
-            Value::Number(number) => Self(format!("n:{number}")),
-            _ => Self("!".to_owned()),
-        }
+  fn from(id: &Value) -> Self {
+    match id {
+      Value::String(text) => Self(format!("s:{text}")),
+      Value::Number(number) => Self(format!("n:{number}")),
+      _ => Self("!".to_owned()),
     }
+  }
 }
 
 /// A validated incoming frame, borrowing the parsed JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Incoming<'a> {
-    Request {
-        id: &'a Value,
-        method: &'a str,
-        params: Option<&'a Map<String, Value>>,
-    },
-    Notification {
-        method: &'a str,
-        params: Option<&'a Map<String, Value>>,
-    },
+  Request { id: &'a Value, method: &'a str, params: Option<&'a Map<String, Value>> },
+  Notification { method: &'a str, params: Option<&'a Map<String, Value>> },
 }
 
 impl Incoming<'_> {
-    pub(crate) fn method(&self) -> &str {
-        match self {
-            Self::Request { method, .. } | Self::Notification { method, .. } => method,
-        }
+  pub(crate) fn method(&self) -> &str {
+    match self {
+      Self::Request { method, .. } | Self::Notification { method, .. } => method,
     }
+  }
 
-    pub(crate) fn id(&self) -> Option<&Value> {
-        match self {
-            Self::Request { id, .. } => Some(id),
-            Self::Notification { .. } => None,
-        }
+  pub(crate) fn id(&self) -> Option<&Value> {
+    match self {
+      Self::Request { id, .. } => Some(id),
+      Self::Notification { .. } => None,
     }
+  }
 
-    pub(crate) fn params(&self) -> Option<&Map<String, Value>> {
-        match self {
-            Self::Request { params, .. } | Self::Notification { params, .. } => *params,
-        }
+  pub(crate) fn params(&self) -> Option<&Map<String, Value>> {
+    match self {
+      Self::Request { params, .. } | Self::Notification { params, .. } => *params,
     }
+  }
 
-    pub(crate) fn expects_response(&self) -> bool {
-        matches!(self, Self::Request { .. })
-    }
+  pub(crate) fn expects_response(&self) -> bool {
+    matches!(self, Self::Request { .. })
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestState {
-    Pending,
-    Completed,
-    Unknown,
+  Pending,
+  Completed,
+  Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CancelEffect {
-    Cancel,
-    Ignore,
+  Cancel,
+  Ignore,
 }
 
 /// Unknown and already-completed ids are silently ignored, MCP-style.
 pub(crate) fn cancel_effect(state: RequestState) -> CancelEffect {
-    match state {
-        RequestState::Pending => CancelEffect::Cancel,
-        RequestState::Completed | RequestState::Unknown => CancelEffect::Ignore,
-    }
+  match state {
+    RequestState::Pending => CancelEffect::Cancel,
+    RequestState::Completed | RequestState::Unknown => CancelEffect::Ignore,
+  }
 }
 
 /// Validate one frame's envelope, including method and top-level fields.
 pub(crate) fn classify(value: &Value) -> Result<Incoming<'_>, RpcError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| RpcError::new(ErrorCode::InvalidRequest))?;
-    reject_unknown_fields(object, &["jsonrpc", "id", "method", "params"])?;
-    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(RpcError::new(ErrorCode::InvalidRequest));
-    }
-    let method = object
-        .get("method")
-        .and_then(Value::as_str)
-        .filter(|method| !method.is_empty())
-        .ok_or_else(|| RpcError::new(ErrorCode::InvalidRequest))?;
-    let params = match object.get("params") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(params)) => Some(params),
-        Some(_) => return Err(RpcError::new(ErrorCode::InvalidParams).with_field("params")),
-    };
-    let id = object.get("id").filter(|id| !id.is_null());
+  let object = value.as_object().ok_or_else(|| RpcError::new(ErrorCode::InvalidRequest))?;
+  reject_unknown_fields(object, &["jsonrpc", "id", "method", "params"])?;
+  if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+    return Err(RpcError::new(ErrorCode::InvalidRequest));
+  }
+  let method = object
+    .get("method")
+    .and_then(Value::as_str)
+    .filter(|method| !method.is_empty())
+    .ok_or_else(|| RpcError::new(ErrorCode::InvalidRequest))?;
+  let params = match object.get("params") {
+    None | Some(Value::Null) => None,
+    Some(Value::Object(params)) => Some(params),
+    Some(_) => return Err(RpcError::new(ErrorCode::InvalidParams).with_field("params")),
+  };
+  let id = object.get("id").filter(|id| !id.is_null());
 
-    if method == CANCEL_METHOD {
-        if id.is_some() {
-            return Err(RpcError::new(ErrorCode::InvalidParams).with_field("id"));
-        }
-        let params =
-            params.ok_or_else(|| RpcError::new(ErrorCode::InvalidParams).with_field("params"))?;
-        cancel_id(params)?;
-        return Ok(Incoming::Notification {
-            method,
-            params: Some(params),
-        });
+  if method == CANCEL_METHOD {
+    if id.is_some() {
+      return Err(RpcError::new(ErrorCode::InvalidParams).with_field("id"));
     }
+    let params = params.ok_or_else(|| RpcError::new(ErrorCode::InvalidParams).with_field("params"))?;
+    cancel_id(params)?;
+    return Ok(Incoming::Notification { method, params: Some(params) });
+  }
 
-    let id = id.ok_or_else(|| RpcError::new(ErrorCode::InvalidRequest))?;
-    if !id.is_string() && !id.is_number() {
-        return Err(RpcError::new(ErrorCode::InvalidRequest));
-    }
-    if !crate::rpc::methods::is_exposed(method) {
-        return Err(RpcError::new(ErrorCode::MethodNotFound));
-    }
-    Ok(Incoming::Request { id, method, params })
+  let id = id.ok_or_else(|| RpcError::new(ErrorCode::InvalidRequest))?;
+  if !id.is_string() && !id.is_number() {
+    return Err(RpcError::new(ErrorCode::InvalidRequest));
+  }
+  if !crate::rpc::methods::is_exposed(method) {
+    return Err(RpcError::new(ErrorCode::MethodNotFound));
+  }
+  Ok(Incoming::Request { id, method, params })
 }
 
 /// Validate and borrow the target id of a `request.cancel` notification.
 pub(crate) fn cancel_id(params: &Map<String, Value>) -> Result<&Value, RpcError> {
-    reject_unknown_fields(params, &["id", "reason"])?;
-    let id = params
-        .get("id")
-        .filter(|id| id.is_string() || id.is_number())
-        .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams).with_field("id"))?;
-    if params
-        .get("reason")
-        .is_some_and(|reason| !reason.is_string())
-    {
-        return Err(RpcError::new(ErrorCode::InvalidParams).with_field("reason"));
-    }
-    Ok(id)
+  reject_unknown_fields(params, &["id", "reason"])?;
+  let id = params
+    .get("id")
+    .filter(|id| id.is_string() || id.is_number())
+    .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams).with_field("id"))?;
+  if params.get("reason").is_some_and(|reason| !reason.is_string()) {
+    return Err(RpcError::new(ErrorCode::InvalidParams).with_field("reason"));
+  }
+  Ok(id)
 }
 
 /// Reject any field outside `allowed`, reporting the first one via `data.field`.
-pub(crate) fn reject_unknown_fields(
-    fields: &Map<String, Value>,
-    allowed: &[&str],
-) -> Result<(), RpcError> {
-    reject_unknown_fields_at(fields, allowed, "")
+pub(crate) fn reject_unknown_fields(fields: &Map<String, Value>, allowed: &[&str]) -> Result<(), RpcError> {
+  reject_unknown_fields_at(fields, allowed, "")
 }
 
 /// Method parameters use `params.<field>` in `data.field`, like `hello` does.
-pub(crate) fn reject_unknown_params(
-    fields: &Map<String, Value>,
-    allowed: &[&str],
-) -> Result<(), RpcError> {
-    reject_unknown_fields_at(fields, allowed, "params")
+pub(crate) fn reject_unknown_params(fields: &Map<String, Value>, allowed: &[&str]) -> Result<(), RpcError> {
+  reject_unknown_fields_at(fields, allowed, "params")
 }
 
-fn reject_unknown_fields_at(
-    fields: &Map<String, Value>,
-    allowed: &[&str],
-    prefix: &str,
-) -> Result<(), RpcError> {
-    if let Some(name) = fields.keys().find(|name| !allowed.contains(&name.as_str())) {
-        let field = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}.{name}")
-        };
-        return Err(RpcError::new(ErrorCode::InvalidParams).with_field(&field));
-    }
-    Ok(())
+fn reject_unknown_fields_at(fields: &Map<String, Value>, allowed: &[&str], prefix: &str) -> Result<(), RpcError> {
+  if let Some(name) = fields.keys().find(|name| !allowed.contains(&name.as_str())) {
+    let field = if prefix.is_empty() { name.clone() } else { format!("{prefix}.{name}") };
+    return Err(RpcError::new(ErrorCode::InvalidParams).with_field(&field));
+  }
+  Ok(())
 }
 
 /// Validate the `hello` params shape; directory resolution stays in `methods`.
 pub(crate) fn validate_hello_params(params: &Map<String, Value>) -> Result<(), RpcError> {
-    reject_unknown_fields(params, &["protocol", "version", "client", "location"])?;
-    if params.get("protocol").and_then(Value::as_str) != Some(PROTOCOL) {
-        return Err(RpcError::new(ErrorCode::InvalidParams).with_field("params.protocol"));
+  reject_unknown_fields(params, &["protocol", "version", "client", "location"])?;
+  if params.get("protocol").and_then(Value::as_str) != Some(PROTOCOL) {
+    return Err(RpcError::new(ErrorCode::InvalidParams).with_field("params.protocol"));
+  }
+  match params.get("version").and_then(Value::as_i64) {
+    Some(VERSION) => {}
+    _ => {
+      return Err(RpcError { code: ErrorCode::InvalidParams, data: Some(json!({"field":"params.version","supported":[VERSION]})) });
     }
-    match params.get("version").and_then(Value::as_i64) {
-        Some(VERSION) => {}
-        _ => {
-            return Err(RpcError {
-                code: ErrorCode::InvalidParams,
-                data: Some(json!({"field":"params.version","supported":[VERSION]})),
-            });
-        }
-    }
-    if let Some(client) = params.get("client") {
-        let client = client
-            .as_object()
-            .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams).with_field("params.client"))?;
-        reject_unknown_fields_at(client, &["name", "version"], "params.client")?;
-    }
-    let location = params
-        .get("location")
-        .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams).with_field("params.location"))?;
-    reject_unknown_fields_at(location, &["directory"], "params.location")?;
-    if location
-        .get("directory")
-        .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
-    {
-        return Err(RpcError::new(ErrorCode::InvalidParams).with_field("params.location.directory"));
-    }
-    Ok(())
+  }
+  if let Some(client) = params.get("client") {
+    let client = client.as_object().ok_or_else(|| RpcError::new(ErrorCode::InvalidParams).with_field("params.client"))?;
+    reject_unknown_fields_at(client, &["name", "version"], "params.client")?;
+  }
+  let location = params
+    .get("location")
+    .and_then(Value::as_object)
+    .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams).with_field("params.location"))?;
+  reject_unknown_fields_at(location, &["directory"], "params.location")?;
+  if location.get("directory").and_then(Value::as_str).is_none_or(str::is_empty) {
+    return Err(RpcError::new(ErrorCode::InvalidParams).with_field("params.location.directory"));
+  }
+  Ok(())
 }
 
 /// Map a terminal session event to the client-visible `stopReason`.
 pub(crate) fn stop_reason(event: &str) -> Option<&'static str> {
-    match event {
-        "session.execution.succeeded" => Some("end_turn"),
-        "session.execution.failed" => Some("error"),
-        "session.execution.interrupted" => Some("cancelled"),
-        _ => None,
-    }
+  match event {
+    "session.execution.succeeded" => Some("end_turn"),
+    "session.execution.failed" => Some("error"),
+    "session.execution.interrupted" => Some("cancelled"),
+    _ => None,
+  }
 }
 
 pub(crate) fn ok_response(id: &Value, result: Value) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"result":result})
+  json!({"jsonrpc":"2.0","id":id,"result":result})
 }
 
 pub(crate) fn error_response(id: Option<&Value>, error: RpcError) -> Value {
-    let mut body = json!({"code":error.code.rpc_code(),"message":error.code.message()});
-    if let Some(data) = error.data {
-        body["data"] = data;
-    }
-    json!({"jsonrpc":"2.0","id":id.unwrap_or(&Value::Null),"error":body})
+  let mut body = json!({"code":error.code.rpc_code(),"message":error.code.message()});
+  if let Some(data) = error.data {
+    body["data"] = data;
+  }
+  json!({"jsonrpc":"2.0","id":id.unwrap_or(&Value::Null),"error":body})
 }

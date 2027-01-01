@@ -16,10 +16,7 @@ const TERMINAL_RESULTS: &str = "terminal-results";
 
 /// Layers ox client defaults onto `info`, keeping any explicit user setting.
 pub(crate) fn apply_defaults(info: &mut Info) {
-    info.experimental
-        .get_or_insert_default()
-        .entry(TERMINAL_RESULTS.to_owned())
-        .or_insert(true);
+  info.experimental.get_or_insert_default().entry(TERMINAL_RESULTS.to_owned()).or_insert(true);
 }
 
 /// Loads `cli_config`, seeding missing ox defaults into `cli.json` once.
@@ -29,16 +26,16 @@ pub(crate) fn apply_defaults(info: &mut Info) {
 /// in-memory defaults so startup still succeeds.
 #[must_use]
 pub(crate) fn load_with_defaults(cli_config: &CliConfig) -> Info {
-    match cli_config.update(apply_defaults) {
-        Ok(info) => info,
-        Err(error) => {
-            eprintln!(
-                "opencode: could not persist default {TERMINAL_RESULTS} in {}: {error}; using in-memory default",
-                cli_config.path().display()
-            );
-            let mut info = cli_config.get().unwrap_or_default();
-            apply_defaults(&mut info);
-            info
-        }
+  match cli_config.update(apply_defaults) {
+    Ok(info) => info,
+    Err(error) => {
+      eprintln!(
+        "opencode: could not persist default {TERMINAL_RESULTS} in {}: {error}; using in-memory default",
+        cli_config.path().display()
+      );
+      let mut info = cli_config.get().unwrap_or_default();
+      apply_defaults(&mut info);
+      info
     }
+  }
 }

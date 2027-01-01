@@ -47,15 +47,15 @@ type Tier = u8;
 /// A compartment's decay inputs for budget-pressure computation.
 #[derive(Debug, Clone, Copy)]
 pub struct DecayInput {
-    /// 1-based position from newest (1 = newest).
-    pub index: u32,
-    /// 1..100 emitted importance (decay rate).
-    pub importance: i32,
+  /// 1-based position from newest (1 = newest).
+  pub index: u32,
+  /// 1..100 emitted importance (decay rate).
+  pub importance: i32,
 }
 
 #[inline]
 fn clamp_importance(importance: i32) -> f64 {
-    importance.clamp(1, 100) as f64
+  importance.clamp(1, 100) as f64
 }
 
 /// The half-life-scaled age `z = a / H` for a compartment, the quantity
@@ -63,12 +63,12 @@ fn clamp_importance(importance: i32) -> f64 {
 /// `H = H50 · 2^((imp−50)/D) / p`.
 #[inline]
 fn z_value(compartment_index: u32, importance: i32, budget_pressure: f64) -> f64 {
-    let a = (compartment_index.max(1) - 1) as f64;
-    let imp = clamp_importance(importance);
-    let p = budget_pressure.max(P_FLOOR);
-    let f = 2f64.powf((imp - 50.0) / D);
-    let h = (H50 * f) / p;
-    a / h
+  let a = (compartment_index.max(1) - 1) as f64;
+  let imp = clamp_importance(importance);
+  let p = budget_pressure.max(P_FLOOR);
+  let f = 2f64.powf((imp - 50.0) / D);
+  let h = (H50 * f) / p;
+  a / h
 }
 
 /// Which paraphrase tier a compartment renders at, ignoring archive
@@ -78,54 +78,39 @@ fn z_value(compartment_index: u32, importance: i32, budget_pressure: f64) -> f64
 /// 1..100; `budget_pressure` is 0.10..∞ (computed once per pass via
 /// [`compute_budget_pressure`]).
 fn tier(compartment_index: u32, importance: i32, budget_pressure: f64) -> Tier {
-    let z = z_value(compartment_index, importance, budget_pressure);
-    if z < Z1 {
-        1
-    } else if z < Z2 {
-        2
-    } else if z < Z3 {
-        3
-    } else if z < Z4 {
-        4
-    } else {
-        5
-    }
+  let z = z_value(compartment_index, importance, budget_pressure);
+  if z < Z1 {
+    1
+  } else if z < Z2 {
+    2
+  } else if z < Z3 {
+    3
+  } else if z < Z4 {
+    4
+  } else {
+    5
+  }
 }
 
 /// Whether a compartment should archive (P5, not rendered). Anchor overlap
 /// extends P4 protection by up to [`G`] half-lives; with `anchor_overlap =
 /// 0.0` (the default today, anchors not yet a first-class storage primitive)
 /// this reduces to `z >= Z4`.
-fn should_archive(
-    compartment_index: u32,
-    importance: i32,
-    budget_pressure: f64,
-    anchor_overlap: f64,
-) -> bool {
-    let z = z_value(compartment_index, importance, budget_pressure);
-    let o = anchor_overlap.clamp(0.0, 1.0);
-    z >= Z4 + G * o
+fn should_archive(compartment_index: u32, importance: i32, budget_pressure: f64, anchor_overlap: f64) -> bool {
+  let z = z_value(compartment_index, importance, budget_pressure);
+  let o = anchor_overlap.clamp(0.0, 1.0);
+  z >= Z4 + G * o
 }
 
 /// Final rendered tier combining base tier + archive protection. Archived
 /// compartments return 5; non-archived ones render at most P4 (the
 /// verbose-to-anchor ladder caps at 4 — P5 is reserved for actual archival).
 #[must_use]
-pub fn rendered_tier(
-    compartment_index: u32,
-    importance: i32,
-    budget_pressure: f64,
-    anchor_overlap: f64,
-) -> Tier {
-    if should_archive(
-        compartment_index,
-        importance,
-        budget_pressure,
-        anchor_overlap,
-    ) {
-        return 5;
-    }
-    tier(compartment_index, importance, budget_pressure).min(4)
+pub fn rendered_tier(compartment_index: u32, importance: i32, budget_pressure: f64, anchor_overlap: f64) -> Tier {
+  if should_archive(compartment_index, importance, budget_pressure, anchor_overlap) {
+    return 5;
+  }
+  tier(compartment_index, importance, budget_pressure).min(4)
 }
 
 /// Compute budget pressure for a render pass in a single forward pass.
@@ -134,18 +119,18 @@ pub fn rendered_tier(
 /// ~30% at very tight budgets (<8K).
 #[must_use]
 pub fn compute_budget_pressure(compartments: &[DecayInput], history_budget: f64) -> f64 {
-    if history_budget <= 0.0 {
-        return 1.0;
+  if history_budget <= 0.0 {
+    return 1.0;
+  }
+  let mut natural_cost = 0.0;
+  for c in compartments {
+    let natural_tier = tier(c.index, c.importance, 1.0);
+    // Archived compartments render as an empty string, so charging the P5
+    // placeholder cost here would create phantom pressure from bytes that
+    // never appear in the prompt.
+    if natural_tier < 5 {
+      natural_cost += TIER_COST[natural_tier as usize] as f64;
     }
-    let mut natural_cost = 0.0;
-    for c in compartments {
-        let natural_tier = tier(c.index, c.importance, 1.0);
-        // Archived compartments render as an empty string, so charging the P5
-        // placeholder cost here would create phantom pressure from bytes that
-        // never appear in the prompt.
-        if natural_tier < 5 {
-            natural_cost += TIER_COST[natural_tier as usize] as f64;
-        }
-    }
-    (natural_cost / history_budget).max(P_FLOOR)
+  }
+  (natural_cost / history_budget).max(P_FLOOR)
 }

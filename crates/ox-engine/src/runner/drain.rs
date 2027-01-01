@@ -66,462 +66,398 @@ mod tests;
 /// `"input"` (steer + queue) or `"steer"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Promotable {
-    /// Any delivery (turn entry).
-    Input,
-    /// Steer-delivered items only (mid-turn boundaries, interrupt resume).
-    Steer,
+  /// Any delivery (turn entry).
+  Input,
+  /// Steer-delivered items only (mid-turn boundaries, interrupt resume).
+  Steer,
 }
 
 /// Terminal states of one drain pass, consumed by the actor.
 #[derive(Debug)]
 pub(crate) enum DrainOutcome {
-    /// No promotable input remains; the actor may publish the terminal.
-    Complete,
-    /// The cancellation token fired; the actor publishes `interrupted`.
-    Interrupted,
-    /// The drain failed terminally; the actor publishes `failed`.
-    Failed(SessionError),
+  /// No promotable input remains; the actor may publish the terminal.
+  Complete,
+  /// The cancellation token fired; the actor publishes `interrupted`.
+  Interrupted,
+  /// The drain failed terminally; the actor publishes `failed`.
+  Failed(SessionError),
 }
 
 /// A pending inbox row (decoded `session_inbox` entry).
 #[derive(Debug, Clone)]
 pub(crate) struct InboxRow {
-    pub id: String,
-    pub item: Item,
+  pub id: String,
+  pub item: Item,
 }
 
 impl InboxRow {
-    fn is_control(&self) -> bool {
-        matches!(self.item, Item::Compaction { .. } | Item::Move { .. })
-    }
+  fn is_control(&self) -> bool {
+    matches!(self.item, Item::Compaction { .. } | Item::Move { .. })
+  }
 
-    /// Decode a `session_inbox` row into its [`Item`].
-    fn from_columns(id: String, kind: &str, payload: Value, delivery: &str) -> Result<Self> {
-        let adapter = json!({ "type": kind, "payload": payload, "delivery": delivery });
-        Ok(InboxRow {
-            id,
-            item: serde_json::from_value(adapter)?,
-        })
-    }
+  /// Decode a `session_inbox` row into its [`Item`].
+  fn from_columns(id: String, kind: &str, payload: Value, delivery: &str) -> Result<Self> {
+    let adapter = json!({ "type": kind, "payload": payload, "delivery": delivery });
+    Ok(InboxRow { id, item: serde_json::from_value(adapter)? })
+  }
 }
 
 /// Everything one busy period's drains and steps share.
 #[derive(Clone)]
 pub(crate) struct DrainCtx {
-    pub session_id: String,
-    /// The session's agent record: it picks the toolset and the static
-    /// system layer. Resolved once per busy period, so prompt assembly does
-    /// not query the DB per step.
-    pub agent: &'static Agent,
-    pub directory: std::path::PathBuf,
-    /// The ox home directory (`~/.ox`) the global AGENTS.md lives in.
-    pub home: std::path::PathBuf,
-    pub config: Arc<Config>,
-    pub db: Db,
-    pub bus: EventBus,
-    pub chat: Arc<dyn Chat>,
-    pub tools: Arc<ToolRegistry>,
-    pub model_catalog: Arc<ox_llm::model_catalog::ModelCatalog>,
-    /// MCP servers whose instructions join the system prompt.
-    pub mcp: Arc<ox_mcp::Hub>,
-    /// External ACP provider hub for `protocol = "acp"` sessions.
-    pub acp: Arc<ox_acp_client::AcpHub>,
-    /// Shared permission bridge for ACP `permission_mode = "bridge"`.
-    pub acp_permissions: Arc<super::AcpPermissionBridge>,
-    /// Source of the config-derived fields above, and the generation they
-    /// were taken from; [`DrainCtx::refresh`] re-points them at a newer one.
-    pub live: Arc<super::Live>,
-    pub generation: u64,
-    /// Per-session keyed-instruction baselines, shared by every actor of the
-    /// process (the instruction layer's frozen initial render rides system[1]).
-    pub instruction_baselines: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, super::instructions::Baseline>>,
-    >,
-    /// Per-session historian shrink ladder, shared by every actor of the
-    /// process: where a pressure event's block ceiling starts after a failed
-    /// fold ([`super::historian_trigger::LadderStore`]).
-    pub historian_ladder: super::historian_trigger::LadderStore,
-    /// Per-session failed checkpoint identity, shared by every actor of the
-    /// process: a validation rejection suppresses further attempts on the same
-    /// compaction message ([`super::historian_trigger::CheckpointFailureStore`]).
-    pub checkpoint_failures: super::historian_trigger::CheckpointFailureStore,
-    /// Per-session provider ÷ local token ratio (see
-    /// [`crate::mctx::calibration`]): the unit every budget walk is measured in.
-    pub calibrations: crate::mctx::calibration::Store,
-    /// Process-wide per-session prompt-cache accounting ([`CacheLedger`]):
-    /// diagnostics only, never read on the request path.
-    pub cache_ledger: Arc<CacheLedger>,
-    /// The one permission service: pending requests are shared with the HTTP
-    /// reply endpoints, saved rules live only in the DB.
-    pub permissions: Arc<crate::permission::PermissionService>,
-    /// Unattended rules for *this request only*. Set on the per-turn clone in
-    /// [`run_turn`], never on the busy-period context that outlives a turn.
-    pub unattended: Option<Vec<Rule>>,
-    /// The session's cached git-toplevel anchor, cloned from the session
-    /// handle so step and generate share the same per-directory slot.
-    pub instruction_root: super::InstructionRootCache,
-    /// The session's background-fold slot (plan D3): shared with the handle so the
-    /// drain entry knows a running compaction row is alive, and so a manual
-    /// compaction never runs beside a fold.
-    pub fold_in_flight: Arc<std::sync::atomic::AtomicBool>,
-    /// High-water and overflow recovery wait for the in-flight checkpoint
-    /// here before rebuilding from fresh history.
-    pub fold_done: Arc<tokio::sync::Notify>,
-    /// Per-session Relief activation cache, shared with the session handle so
-    /// every turn and overflow in this session uses one state.
-    pub relief: Arc<ReliefActive>,
-    pub(super) tasks: super::tasks::Tasks,
-    /// The session directory's snapshot store, resolved once per busy
-    /// period (`None` outside a git worktree). Steps capture against it and
-    /// the revert orchestration restores through it.
-    pub snapshots: Option<std::sync::Arc<crate::snapshot::SnapshotStore>>,
+  pub session_id: String,
+  /// The session's agent record: it picks the toolset and the static
+  /// system layer. Resolved once per busy period, so prompt assembly does
+  /// not query the DB per step.
+  pub agent: &'static Agent,
+  pub directory: std::path::PathBuf,
+  /// The ox home directory (`~/.ox`) the global AGENTS.md lives in.
+  pub home: std::path::PathBuf,
+  pub config: Arc<Config>,
+  pub db: Db,
+  pub bus: EventBus,
+  pub chat: Arc<dyn Chat>,
+  pub tools: Arc<ToolRegistry>,
+  pub model_catalog: Arc<ox_llm::model_catalog::ModelCatalog>,
+  /// MCP servers whose instructions join the system prompt.
+  pub mcp: Arc<ox_mcp::Hub>,
+  /// External ACP provider hub for `protocol = "acp"` sessions.
+  pub acp: Arc<ox_acp_client::AcpHub>,
+  /// Shared permission bridge for ACP `permission_mode = "bridge"`.
+  pub acp_permissions: Arc<super::AcpPermissionBridge>,
+  /// Source of the config-derived fields above, and the generation they
+  /// were taken from; [`DrainCtx::refresh`] re-points them at a newer one.
+  pub live: Arc<super::Live>,
+  pub generation: u64,
+  /// Per-session keyed-instruction baselines, shared by every actor of the
+  /// process (the instruction layer's frozen initial render rides system[1]).
+  pub instruction_baselines: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, super::instructions::Baseline>>>,
+  /// Per-session historian shrink ladder, shared by every actor of the
+  /// process: where a pressure event's block ceiling starts after a failed
+  /// fold ([`super::historian_trigger::LadderStore`]).
+  pub historian_ladder: super::historian_trigger::LadderStore,
+  /// Per-session failed checkpoint identity, shared by every actor of the
+  /// process: a validation rejection suppresses further attempts on the same
+  /// compaction message ([`super::historian_trigger::CheckpointFailureStore`]).
+  pub checkpoint_failures: super::historian_trigger::CheckpointFailureStore,
+  /// Per-session provider ÷ local token ratio (see
+  /// [`crate::mctx::calibration`]): the unit every budget walk is measured in.
+  pub calibrations: crate::mctx::calibration::Store,
+  /// Process-wide per-session prompt-cache accounting ([`CacheLedger`]):
+  /// diagnostics only, never read on the request path.
+  pub cache_ledger: Arc<CacheLedger>,
+  /// The one permission service: pending requests are shared with the HTTP
+  /// reply endpoints, saved rules live only in the DB.
+  pub permissions: Arc<crate::permission::PermissionService>,
+  /// Unattended rules for *this request only*. Set on the per-turn clone in
+  /// [`run_turn`], never on the busy-period context that outlives a turn.
+  pub unattended: Option<Vec<Rule>>,
+  /// The session's cached git-toplevel anchor, cloned from the session
+  /// handle so step and generate share the same per-directory slot.
+  pub instruction_root: super::InstructionRootCache,
+  /// The session's background-fold slot (plan D3): shared with the handle so the
+  /// drain entry knows a running compaction row is alive, and so a manual
+  /// compaction never runs beside a fold.
+  pub fold_in_flight: Arc<std::sync::atomic::AtomicBool>,
+  /// High-water and overflow recovery wait for the in-flight checkpoint
+  /// here before rebuilding from fresh history.
+  pub fold_done: Arc<tokio::sync::Notify>,
+  /// Per-session Relief activation cache, shared with the session handle so
+  /// every turn and overflow in this session uses one state.
+  pub relief: Arc<ReliefActive>,
+  pub(super) tasks: super::tasks::Tasks,
+  /// The session directory's snapshot store, resolved once per busy
+  /// period (`None` outside a git worktree). Steps capture against it and
+  /// the revert orchestration restores through it.
+  pub snapshots: Option<std::sync::Arc<crate::snapshot::SnapshotStore>>,
 }
 
 impl DrainCtx {
-    /// Re-point the config-derived services at the newest generation. A
-    /// cheap no-op (one read lock) while the generation is unchanged.
-    pub(crate) fn refresh(&mut self) {
-        if self.live.generation() == self.generation {
-            return;
-        }
-        let svc = self.live.current();
-        self.apply_services(&svc);
+  /// Re-point the config-derived services at the newest generation. A
+  /// cheap no-op (one read lock) while the generation is unchanged.
+  pub(crate) fn refresh(&mut self) {
+    if self.live.generation() == self.generation {
+      return;
     }
+    let svc = self.live.current();
+    self.apply_services(&svc);
+  }
 
-    fn apply_services(&mut self, svc: &super::Services) {
-        self.config = Arc::clone(&svc.config);
-        self.chat = Arc::clone(&svc.chat);
-        self.model_catalog = Arc::clone(&svc.model_catalog);
-        self.mcp = Arc::clone(&svc.mcp);
-        self.acp = Arc::clone(&svc.acp);
-        self.tools = svc.tools_for(self.agent);
-        self.generation = svc.generation;
-    }
+  fn apply_services(&mut self, svc: &super::Services) {
+    self.config = Arc::clone(&svc.config);
+    self.chat = Arc::clone(&svc.chat);
+    self.model_catalog = Arc::clone(&svc.model_catalog);
+    self.mcp = Arc::clone(&svc.mcp);
+    self.acp = Arc::clone(&svc.acp);
+    self.tools = svc.tools_for(self.agent);
+    self.generation = svc.generation;
+  }
 
-    /// Claim before registering work: steps never queue behind a model list GET.
-    pub(super) fn refresh_catalog(&self) {
-        if let Some(refresh) = self.model_catalog.background_refresh()
-            && let Err(error) = self.tasks.spawn_auxiliary(refresh)
-        {
-            tracing::debug!(%error, "catalog refresh registration closed");
-        }
+  /// Claim before registering work: steps never queue behind a model list GET.
+  pub(super) fn refresh_catalog(&self) {
+    if let Some(refresh) = self.model_catalog.background_refresh()
+      && let Err(error) = self.tasks.spawn_auxiliary(refresh)
+    {
+      tracing::debug!(%error, "catalog refresh registration closed");
     }
+  }
 
-    /// The session's budgets for a step running `model_id`, with the fixed
-    /// layers this context sends on every request — the static system layer
-    /// and the tools array — measured as the usage baseline. The static layer
-    /// is rendered by the caller once for both assembly and measurement;
-    /// the tools array's size is cached by the registry.
-    /// The fold window uses the compression model resolved from the same
-    /// config/catalog/model inputs the hidden completion resolves with.
-    pub(crate) fn budget_for(
-        &self,
-        model: &ox_schema::support::ModelRef,
-        system_bytes: usize,
-    ) -> crate::mctx::budget::Budget {
-        let frozen_bytes = super::lock(&self.instruction_baselines)
-            .get(&self.session_id)
-            .map_or(0, |baseline| baseline.initial_render.len());
-        let local = crate::mctx::tokens::heuristic_bytes(
-            system_bytes + frozen_bytes + self.tools.definitions_bytes(),
-        );
-        let ratio = crate::mctx::calibration::ratio_for(
-            &self.calibrations,
-            &self.session_id,
-            &model.provider_id,
-            &model.id,
-        );
-        let baseline = (local as f64 * ratio).ceil() as usize;
-        let compression =
-            super::model_roles::compression_model(&self.config, &self.model_catalog, model).ok();
-        crate::mctx::budget_for(
-            &self.config,
-            &self.model_catalog,
-            model.provider_id.as_str(),
-            model.id.as_str(),
-            compression.as_ref(),
-            u32::try_from(baseline).unwrap_or(u32::MAX),
-        )
-    }
+  /// The session's budgets for a step running `model_id`, with the fixed
+  /// layers this context sends on every request — the static system layer
+  /// and the tools array — measured as the usage baseline. The static layer
+  /// is rendered by the caller once for both assembly and measurement;
+  /// the tools array's size is cached by the registry.
+  /// The fold window uses the compression model resolved from the same
+  /// config/catalog/model inputs the hidden completion resolves with.
+  pub(crate) fn budget_for(&self, model: &ox_schema::support::ModelRef, system_bytes: usize) -> crate::mctx::budget::Budget {
+    let frozen_bytes = super::lock(&self.instruction_baselines).get(&self.session_id).map_or(0, |baseline| baseline.initial_render.len());
+    let local = crate::mctx::tokens::heuristic_bytes(system_bytes + frozen_bytes + self.tools.definitions_bytes());
+    let ratio = crate::mctx::calibration::ratio_for(&self.calibrations, &self.session_id, &model.provider_id, &model.id);
+    let baseline = (local as f64 * ratio).ceil() as usize;
+    let compression = super::model_roles::compression_model(&self.config, &self.model_catalog, model).ok();
+    crate::mctx::budget_for(
+      &self.config,
+      &self.model_catalog,
+      model.provider_id.as_str(),
+      model.id.as_str(),
+      compression.as_ref(),
+      u32::try_from(baseline).unwrap_or(u32::MAX),
+    )
+  }
 
-    /// The fixed layer shared by budgeting and request assembly. Built once
-    /// per request from this context's agent and tool guidances.
-    pub(crate) fn system_static(&self) -> Arc<str> {
-        let guidance: Vec<(&str, Option<&'static str>)> = self.tools.guidances().collect();
-        Arc::from(crate::prompt::system_static(&guidance, self.agent))
-    }
+  /// The fixed layer shared by budgeting and request assembly. Built once
+  /// per request from this context's agent and tool guidances.
+  pub(crate) fn system_static(&self) -> Arc<str> {
+    let guidance: Vec<(&str, Option<&'static str>)> = self.tools.guidances().collect();
+    Arc::from(crate::prompt::system_static(&guidance, self.agent))
+  }
 
-    /// Observe this step's instruction sources (`prompt::gather`) off the
-    /// async executor. The observation is filesystem work — the repository
-    /// anchor (libgit2 discovery + canonicalize, cached per directory), the
-    /// skills directory walk and the AGENTS.md ancestor reads — and it runs
-    /// on every step so a mid-session edit lands as a delta; a slow disk or a
-    /// large skills tree must stall this turn, not every actor sharing the
-    /// worker thread. The MCP block is read first, on the executor: it is a
-    /// memory snapshot, and the hub is not `'static`-movable.
-    /// The Code Mode catalog is no longer injected into system instructions;
-    /// execute remains a separate tool definition for the later compatibility
-    /// decision.
-    ///
-    /// The gather runs on the anchor's canonical directory, not
-    /// `self.directory`: the instruction chain and the repository root share
-    /// one namespace only in that spelling (a symlink component the root lost
-    /// would degrade the chain to the leaf alone).
-    pub(crate) async fn observe_sources(&self) -> Result<Vec<crate::prompt::Observed>> {
-        let directory = self.directory.clone();
-        let home = self.home.clone();
-        let anchor = self.instruction_root.clone();
-        let mcp_instructions = self.mcp.instructions_block(&self.tools);
-        let discovery = self.tools.get("capability_search").is_some();
-        tokio::task::spawn_blocking(move || {
-            let (directory, project_root) = anchor.get_or_compute(&directory);
-            crate::prompt::gather(
-                &directory,
-                &home,
-                project_root.as_deref(),
-                mcp_instructions.as_deref(),
-                discovery,
-            )
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("instruction observation task failed: {error}"))?
-        .map_err(Into::into)
-    }
+  /// Observe this step's instruction sources (`prompt::gather`) off the
+  /// async executor. The observation is filesystem work — the repository
+  /// anchor (libgit2 discovery + canonicalize, cached per directory), the
+  /// skills directory walk and the AGENTS.md ancestor reads — and it runs
+  /// on every step so a mid-session edit lands as a delta; a slow disk or a
+  /// large skills tree must stall this turn, not every actor sharing the
+  /// worker thread. The MCP block is read first, on the executor: it is a
+  /// memory snapshot, and the hub is not `'static`-movable.
+  /// The Code Mode catalog is no longer injected into system instructions;
+  /// execute remains a separate tool definition for the later compatibility
+  /// decision.
+  ///
+  /// The gather runs on the anchor's canonical directory, not
+  /// `self.directory`: the instruction chain and the repository root share
+  /// one namespace only in that spelling (a symlink component the root lost
+  /// would degrade the chain to the leaf alone).
+  pub(crate) async fn observe_sources(&self) -> Result<Vec<crate::prompt::Observed>> {
+    let directory = self.directory.clone();
+    let home = self.home.clone();
+    let anchor = self.instruction_root.clone();
+    let mcp_instructions = self.mcp.instructions_block(&self.tools);
+    let discovery = self.tools.get("capability_search").is_some();
+    tokio::task::spawn_blocking(move || {
+      let (directory, project_root) = anchor.get_or_compute(&directory);
+      crate::prompt::gather(&directory, &home, project_root.as_deref(), mcp_instructions.as_deref(), discovery)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("instruction observation task failed: {error}"))?
+    .map_err(Into::into)
+  }
 }
 
 /// Run drains until the inbox is quiet, a control interrupts, or a turn
 /// fails. One call covers every queued turn (upstream's `drain` only returns
 /// on `Complete`/`Moved`/`Reloaded`).
-pub(crate) async fn drain(
-    ctx: &DrainCtx,
-    token: &CancellationToken,
-    scope: Promotable,
-) -> DrainOutcome {
-    // A process death skips compaction/tool finalizers; settle orphans
-    // first (upstream settleStaleCompactions + settleStaleToolCalls).
-    // Failures only warn: a broken settle must not wedge the turn.
-    // Background folds publish no running row, so a running row here belongs
-    // to a blocking compaction; the flag check stays as belt-and-suspenders
-    // in case a fold ever regains a durable in-flight marker.
-    if ctx
-        .fold_in_flight
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        tracing::debug!(session = %ctx.session_id, "compaction row running for a live fold; not settling");
-    } else if let Err(error) = settle_stale_compactions(&ctx.bus, &ctx.db, &ctx.session_id).await {
-        tracing::warn!(session = %ctx.session_id, error = %error, "settleStaleCompactions failed");
-    }
-    if let Err(error) = settle_stale_tool_calls(&ctx.bus, &ctx.db, &ctx.session_id).await {
-        tracing::warn!(session = %ctx.session_id, error = %error, "settleStaleToolCalls failed");
+pub(crate) async fn drain(ctx: &DrainCtx, token: &CancellationToken, scope: Promotable) -> DrainOutcome {
+  // A process death skips compaction/tool finalizers; settle orphans
+  // first (upstream settleStaleCompactions + settleStaleToolCalls).
+  // Failures only warn: a broken settle must not wedge the turn.
+  // Background folds publish no running row, so a running row here belongs
+  // to a blocking compaction; the flag check stays as belt-and-suspenders
+  // in case a fold ever regains a durable in-flight marker.
+  if ctx.fold_in_flight.load(std::sync::atomic::Ordering::Acquire) {
+    tracing::debug!(session = %ctx.session_id, "compaction row running for a live fold; not settling");
+  } else if let Err(error) = settle_stale_compactions(&ctx.bus, &ctx.db, &ctx.session_id).await {
+    tracing::warn!(session = %ctx.session_id, error = %error, "settleStaleCompactions failed");
+  }
+  if let Err(error) = settle_stale_tool_calls(&ctx.bus, &ctx.db, &ctx.session_id).await {
+    tracing::warn!(session = %ctx.session_id, error = %error, "settleStaleToolCalls failed");
+  }
+
+  let mut entering = true;
+  let mut continuing = false;
+
+  loop {
+    if token.is_cancelled() {
+      return DrainOutcome::Interrupted;
     }
 
-    let mut entering = true;
-    let mut continuing = false;
+    // Pending scope: input at turn boundaries, steer-only mid-turn.
+    let input_scope = entering || !continuing;
+    let next = match next_promotable(&ctx.db, &ctx.session_id, input_scope).await {
+      Ok(next) => next,
+      Err(error) => return DrainOutcome::Failed(unknown_error(error.to_string())),
+    };
 
-    loop {
-        if token.is_cancelled() {
-            return DrainOutcome::Interrupted;
+    let Some(next) = next else {
+      tracing::debug!(session = %ctx.session_id, input_scope, "inbox scan: nothing promotable");
+      return DrainOutcome::Complete;
+    };
+    tracing::debug!(session = %ctx.session_id, inbox = %next.id, input_scope, continuing, "inbox scan: head");
+
+    // llm.ts:109-112: a non-steer pending head re-opens the entry
+    // boundary, so queued items chain across turns within one busy
+    // period — no mailbox doorbell is needed to pick up the next turn.
+    if !continuing && next.item.delivery() != Delivery::Steer {
+      entering = true;
+    }
+
+    // Upstream guard: a quiet inbox ends the drain; so does a queued item
+    // when this drain itself is steer-scoped (it belongs to the next
+    // turn entry, not this pass).
+    if !continuing && scope == Promotable::Steer && next.item.delivery() == Delivery::Queue {
+      return DrainOutcome::Complete;
+    }
+
+    match &next.item {
+      Item::Compaction { .. } => {
+        // Upstream: deliver the control, run the summarization
+        // compaction (reason "manual", the inbox row as input), then
+        // loop back with force=false. A failed compaction settles
+        // its row and does NOT fail the execution.
+        if let Err(error) = deliver(ctx, &next.id).await {
+          return DrainOutcome::Failed(unknown_error(error.to_string()));
         }
-
-        // Pending scope: input at turn boundaries, steer-only mid-turn.
-        let input_scope = entering || !continuing;
-        let next = match next_promotable(&ctx.db, &ctx.session_id, input_scope).await {
-            Ok(next) => next,
-            Err(error) => return DrainOutcome::Failed(unknown_error(error.to_string())),
+        compaction::compact(ctx, token, CompactionReason::Manual, Some(next.id.clone()), None).await;
+        entering = true;
+        continuing = false;
+      }
+      Item::Move { .. } => {
+        if let Err(error) = deliver(ctx, &next.id).await {
+          return DrainOutcome::Failed(unknown_error(error.to_string()));
+        }
+        // Upstream returns Moved and re-roots the session (task 9+).
+        return DrainOutcome::Failed(SessionError {
+          kind: "unknown".to_owned(),
+          message: "session.move is not supported by ox".to_owned(),
+          status: None,
+          response: None,
+        });
+      }
+      Item::User { .. } | Item::Synthetic { .. } => {
+        let promotable = if entering && !continuing { scope } else { Promotable::Steer };
+        let promoted = match promote(ctx, promotable).await {
+          Ok(count) => count,
+          Err(error) => return DrainOutcome::Failed(unknown_error(error.to_string())),
         };
-
-        let Some(next) = next else {
-            tracing::debug!(session = %ctx.session_id, input_scope, "inbox scan: nothing promotable");
-            return DrainOutcome::Complete;
+        tracing::debug!(session = %ctx.session_id, promoted, "promote returned");
+        if promoted == 0 {
+          // Nothing delivered: at a re-opened entry boundary the
+          // scanned row raced away between scan and promote
+          // (cancelled). Upstream would run a forced step; ox has
+          // no force paths, so the drain ends.
+          return DrainOutcome::Complete;
+        }
+        // Upstream llm.ts:177: the first promoted steer of an untitled
+        // root session spawns one title generation. `onlyIfMissing`
+        // keeps it to a single attempt per session under the same
+        // FiberMap key; ox spawns per promotion, and the guard below
+        // (untitled + generated titles are never untitled) keeps it to
+        // one completion in practice.
+        maybe_spawn_title_generation(ctx).await;
+        // A one-turn model override rides the request that carries it
+        // (its inbox metadata), and only that request: the turn after it
+        // starts from the session model again. Synthetic items carry
+        // metadata too — the client can enqueue one — so they are read
+        // the same way; controls (compaction, move) never carry one.
+        let requested = match &next.item {
+          Item::User { payload, .. } => payload.metadata.as_ref().and_then(super::model_roles::override_id),
+          Item::Synthetic { payload, .. } => payload.metadata.as_ref().and_then(super::model_roles::override_id),
+          _ => None,
         };
-        tracing::debug!(session = %ctx.session_id, inbox = %next.id, input_scope, continuing, "inbox scan: head");
-
-        // llm.ts:109-112: a non-steer pending head re-opens the entry
-        // boundary, so queued items chain across turns within one busy
-        // period — no mailbox doorbell is needed to pick up the next turn.
-        if !continuing && next.item.delivery() != Delivery::Steer {
-            entering = true;
+        let unattended = match &next.item {
+          Item::User { payload, .. } => unattended_of(payload.metadata.as_ref()),
+          Item::Synthetic { payload, .. } => unattended_of(payload.metadata.as_ref()),
+          _ => None,
+        };
+        match run_turn(ctx, token, requested, unattended.as_deref()).await {
+          Ok(TurnOutcome::Ended) => {
+            // The next scan re-opens the entry boundary when the
+            // head is a queued item (llm.ts:109-112), chaining
+            // turns inside this busy period.
+            entering = false;
+            continuing = false;
+          }
+          Ok(TurnOutcome::Interrupted) => return DrainOutcome::Interrupted,
+          Ok(TurnOutcome::Failed(error)) => return DrainOutcome::Failed(error),
+          Err(error) => return DrainOutcome::Failed(unknown_error(error.to_string())),
         }
-
-        // Upstream guard: a quiet inbox ends the drain; so does a queued item
-        // when this drain itself is steer-scoped (it belongs to the next
-        // turn entry, not this pass).
-        if !continuing && scope == Promotable::Steer && next.item.delivery() == Delivery::Queue {
-            return DrainOutcome::Complete;
-        }
-
-        match &next.item {
-            Item::Compaction { .. } => {
-                // Upstream: deliver the control, run the summarization
-                // compaction (reason "manual", the inbox row as input), then
-                // loop back with force=false. A failed compaction settles
-                // its row and does NOT fail the execution.
-                if let Err(error) = deliver(ctx, &next.id).await {
-                    return DrainOutcome::Failed(unknown_error(error.to_string()));
-                }
-                compaction::compact(
-                    ctx,
-                    token,
-                    CompactionReason::Manual,
-                    Some(next.id.clone()),
-                    None,
-                )
-                .await;
-                entering = true;
-                continuing = false;
-            }
-            Item::Move { .. } => {
-                if let Err(error) = deliver(ctx, &next.id).await {
-                    return DrainOutcome::Failed(unknown_error(error.to_string()));
-                }
-                // Upstream returns Moved and re-roots the session (task 9+).
-                return DrainOutcome::Failed(SessionError {
-                    kind: "unknown".to_owned(),
-                    message: "session.move is not supported by ox".to_owned(),
-                    status: None,
-                    response: None,
-                });
-            }
-            Item::User { .. } | Item::Synthetic { .. } => {
-                let promotable = if entering && !continuing {
-                    scope
-                } else {
-                    Promotable::Steer
-                };
-                let promoted = match promote(ctx, promotable).await {
-                    Ok(count) => count,
-                    Err(error) => return DrainOutcome::Failed(unknown_error(error.to_string())),
-                };
-                tracing::debug!(session = %ctx.session_id, promoted, "promote returned");
-                if promoted == 0 {
-                    // Nothing delivered: at a re-opened entry boundary the
-                    // scanned row raced away between scan and promote
-                    // (cancelled). Upstream would run a forced step; ox has
-                    // no force paths, so the drain ends.
-                    return DrainOutcome::Complete;
-                }
-                // Upstream llm.ts:177: the first promoted steer of an untitled
-                // root session spawns one title generation. `onlyIfMissing`
-                // keeps it to a single attempt per session under the same
-                // FiberMap key; ox spawns per promotion, and the guard below
-                // (untitled + generated titles are never untitled) keeps it to
-                // one completion in practice.
-                maybe_spawn_title_generation(ctx).await;
-                // A one-turn model override rides the request that carries it
-                // (its inbox metadata), and only that request: the turn after it
-                // starts from the session model again. Synthetic items carry
-                // metadata too — the client can enqueue one — so they are read
-                // the same way; controls (compaction, move) never carry one.
-                let requested = match &next.item {
-                    Item::User { payload, .. } => payload
-                        .metadata
-                        .as_ref()
-                        .and_then(super::model_roles::override_id),
-                    Item::Synthetic { payload, .. } => payload
-                        .metadata
-                        .as_ref()
-                        .and_then(super::model_roles::override_id),
-                    _ => None,
-                };
-                let unattended = match &next.item {
-                    Item::User { payload, .. } => unattended_of(payload.metadata.as_ref()),
-                    Item::Synthetic { payload, .. } => unattended_of(payload.metadata.as_ref()),
-                    _ => None,
-                };
-                match run_turn(ctx, token, requested, unattended.as_deref()).await {
-                    Ok(TurnOutcome::Ended) => {
-                        // The next scan re-opens the entry boundary when the
-                        // head is a queued item (llm.ts:109-112), chaining
-                        // turns inside this busy period.
-                        entering = false;
-                        continuing = false;
-                    }
-                    Ok(TurnOutcome::Interrupted) => return DrainOutcome::Interrupted,
-                    Ok(TurnOutcome::Failed(error)) => return DrainOutcome::Failed(error),
-                    Err(error) => return DrainOutcome::Failed(unknown_error(error.to_string())),
-                }
-            }
-        }
+      }
     }
+  }
 }
 
 /// How one turn ended (consumed by the drain loop).
 pub(crate) enum TurnOutcome {
-    /// Every step settled and no tool calls remain open.
-    Ended,
-    Interrupted,
-    Failed(SessionError),
+  /// Every step settled and no tool calls remain open.
+  Ended,
+  Interrupted,
+  Failed(SessionError),
 }
 
 /// Count settled steps, not request builds. Only completion renews the budget.
 #[derive(Default)]
 struct StepProgress {
-    completed: u32,
-    folds: super::compression::FoldRecovery,
-    overflow: Option<Overflow>,
+  completed: u32,
+  folds: super::compression::FoldRecovery,
+  overflow: Option<Overflow>,
 }
 
 enum Overflow {
-    Local,
-    Provider,
+  Local,
+  Provider,
 }
 
 impl StepProgress {
-    fn complete(&mut self) {
-        self.completed = self.completed.saturating_add(1);
-        self.folds = Default::default();
-        self.overflow = None;
-    }
+  fn complete(&mut self) {
+    self.completed = self.completed.saturating_add(1);
+    self.folds = Default::default();
+    self.overflow = None;
+  }
 
-    /// Only local admission uses this kind (step::attempt::run); HTTP and
-    /// in-band rejections keep their provider error kinds.
-    const LOCAL_OVERFLOW: &str = "context-overflow";
+  /// Only local admission uses this kind (step::attempt::run); HTTP and
+  /// in-band rejections keep their provider error kinds.
+  const LOCAL_OVERFLOW: &str = "context-overflow";
 
-    /// A second actual provider rejection must never cause a third send.
-    #[must_use]
-    fn exhausted(&self, kind: &str) -> Option<compaction::BudgetFold> {
-        match self.overflow {
-            None => None, // Even after a pressure fold, overflow still gets Relief.
-            Some(Overflow::Provider) if kind != Self::LOCAL_OVERFLOW => Some(
-                self.folds
-                    .spent()
-                    .unwrap_or(compaction::BudgetFold::Skipped),
-            ),
-            Some(_) => self.folds.spent(),
-        }
+  /// A second actual provider rejection must never cause a third send.
+  #[must_use]
+  fn exhausted(&self, kind: &str) -> Option<compaction::BudgetFold> {
+    match self.overflow {
+      None => None, // Even after a pressure fold, overflow still gets Relief.
+      Some(Overflow::Provider) if kind != Self::LOCAL_OVERFLOW => Some(self.folds.spent().unwrap_or(compaction::BudgetFold::Skipped)),
+      Some(_) => self.folds.spent(),
     }
+  }
 
-    fn note_overflow(&mut self, kind: &str) {
-        self.overflow = Some(if kind == Self::LOCAL_OVERFLOW {
-            Overflow::Local
-        } else {
-            Overflow::Provider
-        });
-    }
+  fn note_overflow(&mut self, kind: &str) {
+    self.overflow = Some(if kind == Self::LOCAL_OVERFLOW { Overflow::Local } else { Overflow::Provider });
+  }
 }
 
 #[test]
 fn pressure_does_not_spend_or_extend_provider_rejection_limits() {
-    use compaction::BudgetFold;
-    let mut step = StepProgress::default();
-    assert!(step.folds.rebuild(BudgetFold::Published));
-    assert_eq!(step.exhausted("http"), None, "still allow Relief");
-    step.note_overflow("http");
-    assert_eq!(
-        step.folds.spent(),
-        Some(BudgetFold::Published),
-        "no extra fold"
-    );
-    assert_eq!(step.exhausted("http"), Some(BudgetFold::Published));
-    step.complete();
-    assert_eq!(step.folds.spent(), None);
-    step.note_overflow("http");
-    let _ = step.folds.rebuild(BudgetFold::Skipped);
-    assert_eq!(step.exhausted("http"), Some(BudgetFold::Skipped));
-    assert_eq!(
-        step.exhausted(StepProgress::LOCAL_OVERFLOW),
-        Some(BudgetFold::Skipped)
-    );
+  use compaction::BudgetFold;
+  let mut step = StepProgress::default();
+  assert!(step.folds.rebuild(BudgetFold::Published));
+  assert_eq!(step.exhausted("http"), None, "still allow Relief");
+  step.note_overflow("http");
+  assert_eq!(step.folds.spent(), Some(BudgetFold::Published), "no extra fold");
+  assert_eq!(step.exhausted("http"), Some(BudgetFold::Published));
+  step.complete();
+  assert_eq!(step.folds.spent(), None);
+  step.note_overflow("http");
+  let _ = step.folds.rebuild(BudgetFold::Skipped);
+  assert_eq!(step.exhausted("http"), Some(BudgetFold::Skipped));
+  assert_eq!(step.exhausted(StepProgress::LOCAL_OVERFLOW), Some(BudgetFold::Skipped));
 }
 
 /// One turn: consecutive steps sharing one model snapshot (upstream `drain`
@@ -552,216 +488,192 @@ fn pressure_does_not_spend_or_extend_provider_rejection_limits() {
 /// then uses. The session's own model row is never written or re-read
 /// mid-turn: the override lives only in the inbox item, so the next turn starts
 /// from the session model again.
-async fn run_turn(
-    busy: &DrainCtx,
-    token: &CancellationToken,
-    requested: Option<&str>,
-    unattended: Option<&[Rule]>,
-) -> Result<TurnOutcome> {
-    let mut local = busy.clone();
-    let svc = local.live.current();
-    if svc.generation != local.generation {
-        local.apply_services(&svc);
+async fn run_turn(busy: &DrainCtx, token: &CancellationToken, requested: Option<&str>, unattended: Option<&[Rule]>) -> Result<TurnOutcome> {
+  let mut local = busy.clone();
+  let svc = local.live.current();
+  if svc.generation != local.generation {
+    local.apply_services(&svc);
+  }
+  // The marker belongs to one inbox item, so it rides on this turn's copy
+  // only. Later prompts in the same busy period start unmarked.
+  local.unattended = unattended.map(<[Rule]>::to_vec);
+  let (agent, session_model) = match resolve_selection(&local.db, &local.session_id, &local.config, &local.model_catalog).await {
+    Ok(selection) => selection,
+    Err(error) => return Ok(TurnOutcome::Failed(unknown_error(error.to_string()))),
+  };
+  if local.agent.id != agent.id {
+    local.agent = agent;
+    local.tools = svc.tools_for(agent);
+  }
+  // The snapshot is taken from the refreshed generation, the same one the
+  // agent selection above came from, so the two cannot cross revisions.
+  let model = super::model_roles::turn_model(&local.model_catalog, requested, session_model.clone());
+  if let Some((provider, target_model)) = super::acp::resolve_acp_target(&local, &model) {
+    return super::acp::run_turn(&local, token, agent.id, &model, &provider, &target_model).await;
+  }
+  let mut progress = StepProgress::default();
+  let mut guard = LoopGuard::new();
+  let mut wrap_up = false;
+  // A turn-local breaker for steps whose tool calls carried no arguments.
+  let mut empty_input_breaker = EmptyInputGuard::new();
+  loop {
+    if token.is_cancelled() {
+      return Ok(TurnOutcome::Interrupted);
     }
-    // The marker belongs to one inbox item, so it rides on this turn's copy
-    // only. Later prompts in the same busy period start unmarked.
-    local.unattended = unattended.map(<[Rule]>::to_vec);
-    let (agent, session_model) = match resolve_selection(
-        &local.db,
-        &local.session_id,
-        &local.config,
-        &local.model_catalog,
-    )
-    .await
-    {
-        Ok(selection) => selection,
-        Err(error) => return Ok(TurnOutcome::Failed(unknown_error(error.to_string()))),
-    };
-    if local.agent.id != agent.id {
-        local.agent = agent;
-        local.tools = svc.tools_for(agent);
-    }
-    // The snapshot is taken from the refreshed generation, the same one the
-    // agent selection above came from, so the two cannot cross revisions.
-    let model =
-        super::model_roles::turn_model(&local.model_catalog, requested, session_model.clone());
-    if let Some((provider, target_model)) = super::acp::resolve_acp_target(&local, &model) {
-        return super::acp::run_turn(&local, token, agent.id, &model, &provider, &target_model)
-            .await;
-    }
-    let mut progress = StepProgress::default();
-    let mut guard = LoopGuard::new();
-    let mut wrap_up = false;
-    // A turn-local breaker for steps whose tool calls carried no arguments.
-    let mut empty_input_breaker = EmptyInputGuard::new();
-    loop {
-        if token.is_cancelled() {
-            return Ok(TurnOutcome::Interrupted);
+    local.refresh();
+    let ctx = &local;
+    let final_step = is_final_step(progress.completed, ctx.config.turn.max_steps, wrap_up);
+    let mut params =
+      super::step::StepParams { assistant_message_id: id::id("msg"), agent: agent.id, model: &model, final_step, snapshot_start: None };
+    match super::step::run(ctx, token, &mut params, &mut progress.folds).await? {
+      super::step::StepOutcome::Completed { finish, needs_continuation, calls, empty_inputs } => {
+        progress.complete();
+        if empty_input_breaker.observe(empty_inputs) == EmptyInputVerdict::Stop {
+          // The model is not producing tool arguments at all. Another
+          // step would ask for approval on another empty call, so the
+          // turn stops with an error that names the cause instead.
+          tracing::warn!(
+              session = %ctx.session_id,
+              provider = %params.model.provider_id,
+              model = %params.model.id,
+              "stopping the turn: consecutive steps produced argument-free tool calls"
+          );
+          return Ok(TurnOutcome::Failed(empty_input_turn_error(&params.model.id)));
         }
-        local.refresh();
-        let ctx = &local;
-        let final_step = is_final_step(progress.completed, ctx.config.turn.max_steps, wrap_up);
-        let mut params = super::step::StepParams {
-            assistant_message_id: id::id("msg"),
-            agent: agent.id,
-            model: &model,
-            final_step,
-            snapshot_start: None,
-        };
-        match super::step::run(ctx, token, &mut params, &mut progress.folds).await? {
-            super::step::StepOutcome::Completed {
-                finish,
-                needs_continuation,
-                calls,
-                empty_inputs,
-            } => {
-                progress.complete();
-                if empty_input_breaker.observe(empty_inputs) == EmptyInputVerdict::Stop {
-                    // The model is not producing tool arguments at all. Another
-                    // step would ask for approval on another empty call, so the
-                    // turn stops with an error that names the cause instead.
-                    tracing::warn!(
-                        session = %ctx.session_id,
-                        provider = %params.model.provider_id,
-                        model = %params.model.id,
-                        "stopping the turn: consecutive steps produced argument-free tool calls"
-                    );
-                    return Ok(TurnOutcome::Failed(empty_input_turn_error(
-                        &params.model.id,
-                    )));
-                }
-                if final_step {
-                    // The final step is the last of the turn whatever it
-                    // finished with: its tool calls were rejected, a length
-                    // truncation is not continued, and a review could not be
-                    // executed afterwards.
-                    return Ok(TurnOutcome::Ended);
-                }
-                if !calls.is_empty() {
-                    match guard.observe(&calls) {
-                        Verdict::Ok => {}
-                        Verdict::Warn => {
-                            ctx.bus
-                                .publish(SessionEventData::SessionSynthetic {
-                                    session_id: ctx.session_id.clone(),
-                                    text: repeat_reminder_text().to_owned(),
-                                    description: None,
-                                    metadata: None,
-                                })
-                                .await?;
-                        }
-                        Verdict::WrapUp => wrap_up = true,
-                    }
-                }
-                if finish == FinishReason::ToolCalls {
-                    // The step settled its tool parts (success/failed rows);
-                    // steer items that arrived mid-turn join before the
-                    // continuation step (upstream step boundary: steer-only).
-                    deliver_pending_steers(ctx, token, &model).await?;
-                    continue;
-                }
-                if finish != FinishReason::Length {
-                    return Ok(TurnOutcome::Ended);
-                }
-                // Upstream Outcome.OutputLimit (llm.ts): a tool-call length
-                // truncation continues without a prompt (`needsContinuation`).
-                if needs_continuation {
-                    deliver_pending_steers(ctx, token, &model).await?;
-                    continue;
-                }
-                // A text truncation continues via a synthetic user prompt;
-                // after two continuations that still end `length`, the turn
-                // gives up.
-                if output_limit_exhausted(&ctx.db, &ctx.session_id).await? {
-                    // Upstream raises StepFailedError with only
-                    // execution.failed as the terminal: the last assistant
-                    // keeps `finish: "length"`, no step.failed event.
-                    //
-                    // The message names a remedy because the failure is
-                    // actionable and cannot heal itself: a reasoning-heavy
-                    // model can spend the whole output budget on hidden
-                    // reasoning before any visible answer, so the same request
-                    // retried identically truncates identically. It does not
-                    // claim that cause — only that it is one the user can rule
-                    // out by lowering the effort or changing the model.
-                    return Ok(TurnOutcome::Failed(SessionError {
-                        kind: "output-limit".to_owned(),
-                        message: format!(
-                            "The model `{}` hit the output token limit on {OUTPUT_LIMIT_STRIKES} \
+        if final_step {
+          // The final step is the last of the turn whatever it
+          // finished with: its tool calls were rejected, a length
+          // truncation is not continued, and a review could not be
+          // executed afterwards.
+          return Ok(TurnOutcome::Ended);
+        }
+        if !calls.is_empty() {
+          match guard.observe(&calls) {
+            Verdict::Ok => {}
+            Verdict::Warn => {
+              ctx
+                .bus
+                .publish(SessionEventData::SessionSynthetic {
+                  session_id: ctx.session_id.clone(),
+                  text: repeat_reminder_text().to_owned(),
+                  description: None,
+                  metadata: None,
+                })
+                .await?;
+            }
+            Verdict::WrapUp => wrap_up = true,
+          }
+        }
+        if finish == FinishReason::ToolCalls {
+          // The step settled its tool parts (success/failed rows);
+          // steer items that arrived mid-turn join before the
+          // continuation step (upstream step boundary: steer-only).
+          deliver_pending_steers(ctx, token, &model).await?;
+          continue;
+        }
+        if finish != FinishReason::Length {
+          return Ok(TurnOutcome::Ended);
+        }
+        // Upstream Outcome.OutputLimit (llm.ts): a tool-call length
+        // truncation continues without a prompt (`needsContinuation`).
+        if needs_continuation {
+          deliver_pending_steers(ctx, token, &model).await?;
+          continue;
+        }
+        // A text truncation continues via a synthetic user prompt;
+        // after two continuations that still end `length`, the turn
+        // gives up.
+        if output_limit_exhausted(&ctx.db, &ctx.session_id).await? {
+          // Upstream raises StepFailedError with only
+          // execution.failed as the terminal: the last assistant
+          // keeps `finish: "length"`, no step.failed event.
+          //
+          // The message names a remedy because the failure is
+          // actionable and cannot heal itself: a reasoning-heavy
+          // model can spend the whole output budget on hidden
+          // reasoning before any visible answer, so the same request
+          // retried identically truncates identically. It does not
+          // claim that cause — only that it is one the user can rule
+          // out by lowering the effort or changing the model.
+          return Ok(TurnOutcome::Failed(SessionError {
+            kind: "output-limit".to_owned(),
+            message: format!(
+              "The model `{}` hit the output token limit on {OUTPUT_LIMIT_STRIKES} \
                              consecutive attempts, so the turn stopped. A reasoning-heavy model \
                              can spend the whole output budget on hidden reasoning before it \
                              emits any visible answer, and retrying the identical request cannot \
                              converge. Lower this model's reasoning effort, or switch models, to \
                              continue.",
-                            model.id
-                        ),
-                        status: None,
-                        response: None,
-                    }));
-                }
-                ctx.bus
-                    .publish(SessionEventData::SessionSynthetic {
-                        session_id: ctx.session_id.clone(),
-                        text: CONTINUE_AFTER_OUTPUT_LIMIT.to_owned(),
-                        description: None,
-                        metadata: None,
-                    })
-                    .await?;
-            }
-            super::step::StepOutcome::Overflow { mut error, settled } => {
-                if token.is_cancelled() {
-                    return Ok(TurnOutcome::Interrupted);
-                }
-                if let Some(outcome) = progress.exhausted(&error.kind) {
-                    error.message = compaction::overflow_failure_message(outcome, &error.message);
-                    if !settled {
-                        super::step::fail_step(ctx, &params, error.clone(), None, false).await?;
-                    }
-                    return Ok(TurnOutcome::Failed(error));
-                }
-                if !ctx.relief.is_active(&ctx.db, &ctx.session_id).await? {
-                    ctx.relief.activate(&ctx.db, &ctx.session_id).await?;
-                }
-                // Only pre-output overflows reach here. Re-enter step::run
-                // with fresh history, never the settled tool/steer boundary.
-                progress.note_overflow(&error.kind);
-                if progress.folds.spent().is_none() {
-                    let outcome = compaction::fold_for_budget(ctx, &model, token).await;
-                    if !progress.folds.rebuild(outcome) {
-                        return Ok(TurnOutcome::Interrupted);
-                    }
-                }
-            }
-            super::step::StepOutcome::Interrupted => return Ok(TurnOutcome::Interrupted),
-            super::step::StepOutcome::Failed(error) => return Ok(TurnOutcome::Failed(error)),
+              model.id
+            ),
+            status: None,
+            response: None,
+          }));
         }
+        ctx
+          .bus
+          .publish(SessionEventData::SessionSynthetic {
+            session_id: ctx.session_id.clone(),
+            text: CONTINUE_AFTER_OUTPUT_LIMIT.to_owned(),
+            description: None,
+            metadata: None,
+          })
+          .await?;
+      }
+      super::step::StepOutcome::Overflow { mut error, settled } => {
+        if token.is_cancelled() {
+          return Ok(TurnOutcome::Interrupted);
+        }
+        if let Some(outcome) = progress.exhausted(&error.kind) {
+          error.message = compaction::overflow_failure_message(outcome, &error.message);
+          if !settled {
+            super::step::fail_step(ctx, &params, error.clone(), None, false).await?;
+          }
+          return Ok(TurnOutcome::Failed(error));
+        }
+        if !ctx.relief.is_active(&ctx.db, &ctx.session_id).await? {
+          ctx.relief.activate(&ctx.db, &ctx.session_id).await?;
+        }
+        // Only pre-output overflows reach here. Re-enter step::run
+        // with fresh history, never the settled tool/steer boundary.
+        progress.note_overflow(&error.kind);
+        if progress.folds.spent().is_none() {
+          let outcome = compaction::fold_for_budget(ctx, &model, token).await;
+          if !progress.folds.rebuild(outcome) {
+            return Ok(TurnOutcome::Interrupted);
+          }
+        }
+      }
+      super::step::StepOutcome::Interrupted => return Ok(TurnOutcome::Interrupted),
+      super::step::StepOutcome::Failed(error) => return Ok(TurnOutcome::Failed(error)),
     }
+  }
 }
 
 /// Whether the step about to start is the turn's final (tool-less) one:
 /// the detector asked for a wrap-up, or `steps_done` has spent the cap
 /// (`max_steps == 0` means no cap).
 fn is_final_step(steps_done: u32, max_steps: u32, wrap_up: bool) -> bool {
-    wrap_up || (max_steps != 0 && steps_done >= max_steps)
+  wrap_up || (max_steps != 0 && steps_done >= max_steps)
 }
 
 /// Reminder injected when the detector first sees a call repeated.
 fn repeat_reminder_text() -> &'static str {
-    "<system-reminder>\nYou have issued the same tool call with identical arguments several times in this turn. Repeating it is unlikely to change the result. Try a different approach, or report what is blocking you.\n</system-reminder>"
+  "<system-reminder>\nYou have issued the same tool call with identical arguments several times in this turn. Repeating it is unlikely to change the result. Try a different approach, or report what is blocking you.\n</system-reminder>"
 }
 
 /// The turn-level failure after consecutive steps carried no tool arguments.
 fn empty_input_turn_error(model: &str) -> SessionError {
-    SessionError {
-        kind: "tool.input-empty".to_owned(),
-        message: format!(
-            "The model `{model}` stopped producing tool arguments: consecutive steps issued tool \
+  SessionError {
+    kind: "tool.input-empty".to_owned(),
+    message: format!(
+      "The model `{model}` stopped producing tool arguments: consecutive steps issued tool \
              calls with no arguments. The turn was stopped instead of retrying. Switch models to \
              continue."
-        ),
-        status: None,
-        response: None,
-    }
+    ),
+    status: None,
+    response: None,
+  }
 }
 
 /// Upstream `CONTINUE_AFTER_OUTPUT_LIMIT` (llm.ts).
@@ -774,18 +686,19 @@ const OUTPUT_LIMIT_STRIKES: usize = 3;
 /// length-truncated assistants (upstream llm.ts OutputLimit exhaustion
 /// check; compaction/other rows break the streak).
 async fn output_limit_exhausted(db: &Db, session_id: &str) -> Result<bool> {
-    // Only the newest strikes-worth of user/assistant rows matter; reading
-    // the whole transcript here would spike memory on long sessions.
-    let recent: Vec<Message> =
-        super::step::recent_turns(db, session_id, OUTPUT_LIMIT_STRIKES).await?;
-    Ok(recent.len() == OUTPUT_LIMIT_STRIKES
-        && recent.iter().all(|message| {
-            matches!(
-                message,
-                Message::Assistant(assistant)
-                    if assistant.finish == Some(FinishReason::Length)
-            )
-        }))
+  // Only the newest strikes-worth of user/assistant rows matter; reading
+  // the whole transcript here would spike memory on long sessions.
+  let recent: Vec<Message> = super::step::recent_turns(db, session_id, OUTPUT_LIMIT_STRIKES).await?;
+  Ok(
+    recent.len() == OUTPUT_LIMIT_STRIKES
+      && recent.iter().all(|message| {
+        matches!(
+            message,
+            Message::Assistant(assistant)
+                if assistant.finish == Some(FinishReason::Length)
+        )
+      }),
+  )
 }
 
 /// Spawn the automatic title generation for a root session that still has no
@@ -796,43 +709,43 @@ async fn output_limit_exhausted(db: &Db, session_id: &str) -> Result<bool> {
 /// Fire-and-forget: the completion runs off the drain, and any failure is
 /// logged inside [`crate::runner::title::generate`].
 async fn maybe_spawn_title_generation(ctx: &DrainCtx) {
-    let untitled = match crate::runner::title::is_untitled(&ctx.db, &ctx.session_id).await {
-        Ok(untitled) => untitled,
-        Err(error) => {
-            tracing::debug!(
-                session = %ctx.session_id,
-                error = %error,
-                "title generation: untitled check failed"
-            );
-            return;
-        }
-    };
-    if !untitled {
-        return;
+  let untitled = match crate::runner::title::is_untitled(&ctx.db, &ctx.session_id).await {
+    Ok(untitled) => untitled,
+    Err(error) => {
+      tracing::debug!(
+          session = %ctx.session_id,
+          error = %error,
+          "title generation: untitled check failed"
+      );
+      return;
     }
-    match crate::runner::title::is_root_session(&ctx.db, &ctx.session_id).await {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(error) => {
-            tracing::debug!(
-                session = %ctx.session_id,
-                error = %error,
-                "title generation: root check failed"
-            );
-            return;
-        }
+  };
+  if !untitled {
+    return;
+  }
+  match crate::runner::title::is_root_session(&ctx.db, &ctx.session_id).await {
+    Ok(true) => {}
+    Ok(false) => return,
+    Err(error) => {
+      tracing::debug!(
+          session = %ctx.session_id,
+          error = %error,
+          "title generation: root check failed"
+      );
+      return;
     }
-    let db = ctx.db.clone();
-    let bus = ctx.bus.clone();
-    let chat = Arc::clone(&ctx.chat);
-    let config = ctx.config.clone();
-    let catalog = Arc::clone(&ctx.model_catalog);
-    let session_id = ctx.session_id.clone();
-    if let Err(error) = ctx.tasks.spawn_auxiliary(async move {
-        crate::runner::title::generate(db, bus, chat, config, catalog, session_id).await;
-    }) {
-        tracing::debug!(%error, "title registration closed");
-    }
+  }
+  let db = ctx.db.clone();
+  let bus = ctx.bus.clone();
+  let chat = Arc::clone(&ctx.chat);
+  let config = ctx.config.clone();
+  let catalog = Arc::clone(&ctx.model_catalog);
+  let session_id = ctx.session_id.clone();
+  if let Err(error) = ctx.tasks.spawn_auxiliary(async move {
+    crate::runner::title::generate(db, bus, chat, config, catalog, session_id).await;
+  }) {
+    tracing::debug!(%error, "title registration closed");
+  }
 }
 
 /// Deliver the steers pending at a step boundary, steer-scope only: queued
@@ -842,30 +755,19 @@ async fn maybe_spawn_title_generation(ctx: &DrainCtx) {
 ///
 /// `turn` is the running turn's model snapshot: a compaction control at this
 /// boundary belongs to the turn, so it may not re-resolve the session model.
-async fn deliver_pending_steers(
-    ctx: &DrainCtx,
-    token: &CancellationToken,
-    turn: &ModelRef,
-) -> Result<()> {
-    let steers = pending_steers(&ctx.db, &ctx.session_id).await?;
-    let Some(head) = steers.first() else {
-        return Ok(());
-    };
-    if matches!(head.item, Item::Compaction { .. }) {
-        let inbox_id = head.id.clone();
-        deliver(ctx, &inbox_id).await?;
-        compaction::compact(
-            ctx,
-            token,
-            CompactionReason::Manual,
-            Some(inbox_id),
-            Some(turn),
-        )
-        .await;
-        return Ok(());
-    }
-    deliver_up_to_control(ctx, steers).await?;
-    Ok(())
+async fn deliver_pending_steers(ctx: &DrainCtx, token: &CancellationToken, turn: &ModelRef) -> Result<()> {
+  let steers = pending_steers(&ctx.db, &ctx.session_id).await?;
+  let Some(head) = steers.first() else {
+    return Ok(());
+  };
+  if matches!(head.item, Item::Compaction { .. }) {
+    let inbox_id = head.id.clone();
+    deliver(ctx, &inbox_id).await?;
+    compaction::compact(ctx, token, CompactionReason::Manual, Some(inbox_id), Some(turn)).await;
+    return Ok(());
+  }
+  deliver_up_to_control(ctx, steers).await?;
+  Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -876,107 +778,83 @@ async fn deliver_pending_steers(
 /// A malformed rule set becomes an *empty* set: the gate then denies every
 /// tool call rather than silently falling back to interactive asking.
 fn unattended_of(metadata: Option<&ox_schema::support::Record>) -> Option<Vec<Rule>> {
-    let metadata = metadata?;
-    if metadata.get(UNATTENDED_KEY).and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    Some(
-        metadata
-            .get(UNATTENDED_RULES_KEY)
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-            .unwrap_or_default(),
-    )
+  let metadata = metadata?;
+  if metadata.get(UNATTENDED_KEY).and_then(Value::as_bool) != Some(true) {
+    return None;
+  }
+  Some(metadata.get(UNATTENDED_RULES_KEY).and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default())
 }
 
 /// The wire literal of a delivery class, as stored in `session_inbox.delivery`.
 fn delivery_literal(delivery: Delivery) -> &'static str {
-    match delivery {
-        Delivery::Steer => "steer",
-        Delivery::Queue => "queue",
-    }
+  match delivery {
+    Delivery::Steer => "steer",
+    Delivery::Queue => "queue",
+  }
 }
 
 /// `SessionInbox.list` narrowed to one delivery class: the pending rows of
 /// that class in arrival order, at most `limit` of them. Reads through
 /// `session_inbox_session_delivery_seq_idx`, so a scan touches only the rows
 /// it returns instead of decoding the whole inbox and filtering in Rust.
-async fn list_rows(
-    db: &Db,
-    session_id: &str,
-    delivery: Delivery,
-    limit: i64,
-) -> Result<Vec<InboxRow>> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, type, payload, delivery
+async fn list_rows(db: &Db, session_id: &str, delivery: Delivery, limit: i64) -> Result<Vec<InboxRow>> {
+  let conn = db.acquire().await?;
+  let mut stmt = conn
+    .prepare(
+      "SELECT id, type, payload, delivery
              FROM session_inbox WHERE session_id = ?1 AND delivery = ?2
              ORDER BY enqueued_seq ASC LIMIT ?3",
-        )
-        .await?;
-    let mut rows = stmt
-        .query((session_id, delivery_literal(delivery), limit))
-        .await?;
-    let mut decoded = Vec::new();
-    while let Some(row) = rows.next().await? {
-        let id = row.get::<String>(0)?;
-        let kind = row.get::<String>(1)?;
-        let payload = row.get::<String>(2)?;
-        let delivery = row.get::<String>(3)?;
-        decoded.push(InboxRow::from_columns(
-            id,
-            &kind,
-            serde_json::from_str(&payload)?,
-            &delivery,
-        )?);
-    }
-    Ok(decoded)
+    )
+    .await?;
+  let mut rows = stmt.query((session_id, delivery_literal(delivery), limit)).await?;
+  let mut decoded = Vec::new();
+  while let Some(row) = rows.next().await? {
+    let id = row.get::<String>(0)?;
+    let kind = row.get::<String>(1)?;
+    let payload = row.get::<String>(2)?;
+    let delivery = row.get::<String>(3)?;
+    decoded.push(InboxRow::from_columns(id, &kind, serde_json::from_str(&payload)?, &delivery)?);
+  }
+  Ok(decoded)
 }
 
 /// `pendingSteers` as one read: the steer rows in arrival order with the
 /// first compaction control unshifted ahead ([`reorder_steers`]).
 async fn pending_steers(db: &Db, session_id: &str) -> Result<Vec<InboxRow>> {
-    Ok(reorder_steers(
-        list_rows(db, session_id, Delivery::Steer, i64::MAX).await?,
-    ))
+  Ok(reorder_steers(list_rows(db, session_id, Delivery::Steer, i64::MAX).await?))
 }
 
 /// The oldest queued row, if any. Only the head is ever promoted, so the
 /// query stops at one row.
 async fn queue_head(db: &Db, session_id: &str) -> Result<Option<InboxRow>> {
-    Ok(list_rows(db, session_id, Delivery::Queue, 1)
-        .await?
-        .into_iter()
-        .next())
+  Ok(list_rows(db, session_id, Delivery::Queue, 1).await?.into_iter().next())
 }
 
 /// `pendingSteers`: steer rows in arrival order with the first compaction
 /// control unshifted ahead (a move never moves — it bounds the boundary).
 fn reorder_steers(rows: Vec<InboxRow>) -> Vec<InboxRow> {
-    let control = rows
-        .iter()
-        .position(|row| matches!(row.item, Item::Compaction { .. } | Item::Move { .. }));
-    let mut rows = rows;
-    if let Some(at) = control
-        && at > 0
-        && matches!(rows[at].item, Item::Compaction { .. })
-    {
-        let control_row = rows.remove(at);
-        rows.insert(0, control_row);
-    }
-    rows
+  let control = rows.iter().position(|row| matches!(row.item, Item::Compaction { .. } | Item::Move { .. }));
+  let mut rows = rows;
+  if let Some(at) = control
+    && at > 0
+    && matches!(rows[at].item, Item::Compaction { .. })
+  {
+    let control_row = rows.remove(at);
+    rows.insert(0, control_row);
+  }
+  rows
 }
 
 /// `nextPromotable`: the head steer (compaction-unshifted), else the oldest
 /// queue item when the scope allows input.
 async fn next_promotable(db: &Db, session_id: &str, input_scope: bool) -> Result<Option<InboxRow>> {
-    if let Some(head) = pending_steers(db, session_id).await?.into_iter().next() {
-        return Ok(Some(head));
-    }
-    if !input_scope {
-        return Ok(None);
-    }
-    queue_head(db, session_id).await
+  if let Some(head) = pending_steers(db, session_id).await?.into_iter().next() {
+    return Ok(Some(head));
+  }
+  if !input_scope {
+    return Ok(None);
+  }
+  queue_head(db, session_id).await
 }
 
 /// Deliver items at one boundary (task contract + upstream inbox.ts):
@@ -988,56 +866,51 @@ async fn next_promotable(db: &Db, session_id: &str, input_scope: bool) -> Result
 ///
 /// Returns the delivered count; `Ok(0)` when nothing was deliverable.
 async fn promote(ctx: &DrainCtx, scope: Promotable) -> Result<usize> {
-    let steers = pending_steers(&ctx.db, &ctx.session_id).await?;
-    if steers.first().is_some_and(InboxRow::is_control) {
-        return Ok(0);
-    }
-    if scope == Promotable::Steer {
-        return deliver_up_to_control(ctx, steers).await;
-    }
-    // Input boundary: the steer batch, then one queued item, then new steers.
-    let mut count = deliver_up_to_control(ctx, steers).await?;
-    let queued = queue_head(&ctx.db, &ctx.session_id).await?;
-    if let Some(queued) = queued.filter(|row| !row.is_control()) {
-        deliver_item(ctx, &queued).await?;
-        count += 1;
-        let arrived = pending_steers(&ctx.db, &ctx.session_id).await?;
-        count += deliver_up_to_control(ctx, arrived).await?;
-    }
-    Ok(count)
+  let steers = pending_steers(&ctx.db, &ctx.session_id).await?;
+  if steers.first().is_some_and(InboxRow::is_control) {
+    return Ok(0);
+  }
+  if scope == Promotable::Steer {
+    return deliver_up_to_control(ctx, steers).await;
+  }
+  // Input boundary: the steer batch, then one queued item, then new steers.
+  let mut count = deliver_up_to_control(ctx, steers).await?;
+  let queued = queue_head(&ctx.db, &ctx.session_id).await?;
+  if let Some(queued) = queued.filter(|row| !row.is_control()) {
+    deliver_item(ctx, &queued).await?;
+    count += 1;
+    let arrived = pending_steers(&ctx.db, &ctx.session_id).await?;
+    count += deliver_up_to_control(ctx, arrived).await?;
+  }
+  Ok(count)
 }
 
 /// Publish `inbox.delivered` for each row up to the first control.
 async fn deliver_up_to_control(ctx: &DrainCtx, rows: Vec<InboxRow>) -> Result<usize> {
-    let mut count = 0;
-    for row in rows {
-        if row.is_control() {
-            break;
-        }
-        deliver_item(ctx, &row).await?;
-        count += 1;
+  let mut count = 0;
+  for row in rows {
+    if row.is_control() {
+      break;
     }
-    Ok(count)
+    deliver_item(ctx, &row).await?;
+    count += 1;
+  }
+  Ok(count)
 }
 
 /// Deliver one non-control inbox item and apply any synchronous runtime
 /// gate transitions once the durable delivery event has succeeded.
 async fn deliver_item(ctx: &DrainCtx, row: &InboxRow) -> Result<()> {
-    deliver(ctx, &row.id).await?;
-    review_gate::observe(ctx, &row.item);
-    Ok(())
+  deliver(ctx, &row.id).await?;
+  review_gate::observe(ctx, &row.item);
+  Ok(())
 }
 
 /// Deliver one item: `session.inbox.delivered`; the projector deletes the
 /// row (and promotes user/synthetic items to messages).
 async fn deliver(ctx: &DrainCtx, inbox_id: &str) -> Result<()> {
-    ctx.bus
-        .publish(SessionEventData::InboxDelivered {
-            session_id: ctx.session_id.clone(),
-            inbox_id: inbox_id.to_owned(),
-        })
-        .await?;
-    Ok(())
+  ctx.bus.publish(SessionEventData::InboxDelivered { session_id: ctx.session_id.clone(), inbox_id: inbox_id.to_owned() }).await?;
+  Ok(())
 }
 
 /// `settleStaleToolCalls` (upstream runner/llm.ts): assistant tool parts
@@ -1045,14 +918,14 @@ async fn deliver(ctx: &DrainCtx, inbox_id: &str) -> Result<()> {
 /// (`session.tool.failed`, upstream error "aborted") newest-message-first,
 /// so no tool part stays unsettled across restarts.
 async fn settle_stale_tool_calls(bus: &EventBus, db: &Db, session_id: &str) -> Result<()> {
-    // Assistant rows with an unsettled tool part, newest first. The JSON
-    // match mirrors the projector's stored shapes: `running` keeps
-    // `{status, input, metadata}`, `streaming` keeps `{status, input}`.
-    let rows: Vec<(String, String)> = {
-        let conn = db.acquire().await?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, data FROM session_message
+  // Assistant rows with an unsettled tool part, newest first. The JSON
+  // match mirrors the projector's stored shapes: `running` keeps
+  // `{status, input, metadata}`, `streaming` keeps `{status, input}`.
+  let rows: Vec<(String, String)> = {
+    let conn = db.acquire().await?;
+    let mut stmt = conn
+      .prepare(
+        "SELECT id, data FROM session_message
                  WHERE session_id = ?1 AND type = 'assistant'
                    AND (json_extract(data, '$.error') IS NULL)
                    AND EXISTS (
@@ -1061,115 +934,103 @@ async fn settle_stale_tool_calls(bus: &EventBus, db: &Db, session_id: &str) -> R
                        AND json_extract(value, '$.state.status') IN ('running', 'streaming')
                    )
                  ORDER BY seq DESC",
-            )
-            .await?;
-        let mut rows = stmt.query([session_id]).await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            out.push((row.get::<String>(0)?, row.get::<String>(1)?));
-        }
-        out
-    };
-    for (message_id, data) in rows {
-        let mut message: Value = serde_json::from_str(&data)?;
-        let Some(Value::Array(content)) = message.get_mut("content").map(Value::take) else {
-            continue;
-        };
-        for mut part in content {
-            let is_tool = part.get("type").and_then(Value::as_str) == Some("tool");
-            let status = part
-                .get("state")
-                .and_then(|state| state.get("status"))
-                .and_then(Value::as_str);
-            if !is_tool || !matches!(status, Some("running") | Some("streaming")) {
-                continue;
-            }
-            let executed = part
-                .get("executed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            // Move only durable facts into the existing settlement event. Child
-            // identity seen only in ephemeral progress is still unrecoverable;
-            // naming a child does not turn a running hand-off into delivery.
-            let metadata = part
-                .pointer_mut("/state/metadata")
-                .map(Value::take)
-                .filter(|value| !value.is_null())
-                .map(serde_json::from_value)
-                .transpose()?;
-            let result_state = part
-                .get_mut("providerResultState")
-                .map(Value::take)
-                .filter(|value| !value.is_null())
-                .map(serde_json::from_value)
-                .transpose()?;
-            let Some(id) = part.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            bus.publish(SessionEventData::ToolFailed {
-                session_id: session_id.to_owned(),
-                assistant_message_id: message_id.clone(),
-                id: id.to_owned(),
-                error: SessionError {
-                    kind: "aborted".to_owned(),
-                    message: "Tool execution interrupted".to_owned(),
-                    status: None,
-                    response: None,
-                },
-                content: None,
-                metadata,
-                executed,
-                result_state,
-            })
-            .await?;
-        }
+      )
+      .await?;
+    let mut rows = stmt.query([session_id]).await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+      out.push((row.get::<String>(0)?, row.get::<String>(1)?));
     }
-    Ok(())
+    out
+  };
+  for (message_id, data) in rows {
+    let mut message: Value = serde_json::from_str(&data)?;
+    let Some(Value::Array(content)) = message.get_mut("content").map(Value::take) else {
+      continue;
+    };
+    for mut part in content {
+      let is_tool = part.get("type").and_then(Value::as_str) == Some("tool");
+      let status = part.get("state").and_then(|state| state.get("status")).and_then(Value::as_str);
+      if !is_tool || !matches!(status, Some("running") | Some("streaming")) {
+        continue;
+      }
+      let executed = part.get("executed").and_then(Value::as_bool).unwrap_or(false);
+      // Move only durable facts into the existing settlement event. Child
+      // identity seen only in ephemeral progress is still unrecoverable;
+      // naming a child does not turn a running hand-off into delivery.
+      let metadata =
+        part.pointer_mut("/state/metadata").map(Value::take).filter(|value| !value.is_null()).map(serde_json::from_value).transpose()?;
+      let result_state =
+        part.get_mut("providerResultState").map(Value::take).filter(|value| !value.is_null()).map(serde_json::from_value).transpose()?;
+      let Some(id) = part.get("id").and_then(Value::as_str) else {
+        continue;
+      };
+      bus
+        .publish(SessionEventData::ToolFailed {
+          session_id: session_id.to_owned(),
+          assistant_message_id: message_id.clone(),
+          id: id.to_owned(),
+          error: SessionError {
+            kind: "aborted".to_owned(),
+            message: "Tool execution interrupted".to_owned(),
+            status: None,
+            response: None,
+          },
+          content: None,
+          metadata,
+          executed,
+          result_state,
+        })
+        .await?;
+    }
+  }
+  Ok(())
 }
 
 /// `settleStaleCompactions`: publish `compaction.failed` for compaction rows
 /// left running by a process death, newest first.
 async fn settle_stale_compactions(bus: &EventBus, db: &Db, session_id: &str) -> Result<()> {
-    let rows: Vec<(String, String)> = {
-        let conn = db.acquire().await?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, data FROM session_message
+  let rows: Vec<(String, String)> = {
+    let conn = db.acquire().await?;
+    let mut stmt = conn
+      .prepare(
+        "SELECT id, data FROM session_message
                  WHERE session_id = ?1 AND type = 'compaction'
                    AND json_extract(data, '$.status') = 'running'
                  ORDER BY seq DESC",
-            )
-            .await?;
-        let mut rows = stmt.query([session_id]).await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            out.push((row.get::<String>(0)?, row.get::<String>(1)?));
-        }
-        out
-    };
-    for (message_id, data) in rows {
-        let reason = serde_json::from_str::<Value>(&data)?
-            .get("reason")
-            .and_then(Value::as_str)
-            .map(|raw| match raw {
-                "auto" => CompactionReason::Auto,
-                _ => CompactionReason::Manual,
-            })
-            .unwrap_or(CompactionReason::Manual);
-        bus.publish(SessionEventData::CompactionFailed {
-            session_id: session_id.to_owned(),
-            reason,
-            error: SessionError {
-                kind: "compaction.interrupted".to_owned(),
-                message: "Compaction was interrupted".to_owned(),
-                status: None,
-                response: None,
-            },
-            input_id: Some(message_id),
-            cost: None,
-            tokens: None,
-        })
-        .await?;
+      )
+      .await?;
+    let mut rows = stmt.query([session_id]).await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+      out.push((row.get::<String>(0)?, row.get::<String>(1)?));
     }
-    Ok(())
+    out
+  };
+  for (message_id, data) in rows {
+    let reason = serde_json::from_str::<Value>(&data)?
+      .get("reason")
+      .and_then(Value::as_str)
+      .map(|raw| match raw {
+        "auto" => CompactionReason::Auto,
+        _ => CompactionReason::Manual,
+      })
+      .unwrap_or(CompactionReason::Manual);
+    bus
+      .publish(SessionEventData::CompactionFailed {
+        session_id: session_id.to_owned(),
+        reason,
+        error: SessionError {
+          kind: "compaction.interrupted".to_owned(),
+          message: "Compaction was interrupted".to_owned(),
+          status: None,
+          response: None,
+        },
+        input_id: Some(message_id),
+        cost: None,
+        tokens: None,
+      })
+      .await?;
+  }
+  Ok(())
 }

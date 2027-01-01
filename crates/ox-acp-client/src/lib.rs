@@ -9,13 +9,13 @@
 //! strictly acyclic:
 //! `ox-acp-client` -> `ox-llm` / `ox-schema`, consumed by `ox-engine` and `ox-server`.
 
+pub(crate) mod codex;
 pub mod connection;
 pub mod hub;
 
 pub use agent_client_protocol::v1::schema;
 pub use connection::{
-    AcpConnection, AcpError, DiscoveredConfig, PermissionFuture, PermissionHandler,
-    PromptTurnResponse, SessionSetupResponse, UpdateSubscription, discover_from_config_options,
-    discover_from_session_options, select_by_kind,
+  AcpConnection, AcpError, DiscoveredConfig, PermissionFuture, PermissionHandler, PromptTurnResponse, SessionSetupResponse,
+  UpdateSubscription, discover_from_config_options, discover_from_session_options, select_by_kind,
 };
 pub use hub::{AcpHub, TurnLease};

@@ -44,55 +44,52 @@ const MAX_SESSIONS: usize = 64;
 /// taken from a single `std::fs::metadata` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
-    /// Size in bytes.
-    pub len: u64,
-    /// Modification time; `None` on a filesystem that does not report one.
-    pub modified: Option<SystemTime>,
+  /// Size in bytes.
+  pub len: u64,
+  /// Modification time; `None` on a filesystem that does not report one.
+  pub modified: Option<SystemTime>,
 }
 
 impl Stamp {
-    /// The stamp of one file's metadata.
-    #[must_use]
-    pub fn of(metadata: &std::fs::Metadata) -> Self {
-        Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-        }
-    }
+  /// The stamp of one file's metadata.
+  #[must_use]
+  pub fn of(metadata: &std::fs::Metadata) -> Self {
+    Self { len: metadata.len(), modified: metadata.modified().ok() }
+  }
 }
 
 /// What the filesystem says about a path right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
-    /// The path exists and reports this stamp.
-    Stamp(Stamp),
-    /// The path does not exist: there is nothing to overwrite or lose.
-    Missing,
-    /// The path exists as far as metadata opinions go, but it cannot be read.
-    Unreadable,
+  /// The path exists and reports this stamp.
+  Stamp(Stamp),
+  /// The path does not exist: there is nothing to overwrite or lose.
+  Missing,
+  /// The path exists as far as metadata opinions go, but it cannot be read.
+  Unreadable,
 }
 
 impl Presence {
-    /// `path`'s state as it is on disk now.
-    fn read(path: &Path) -> Self {
-        match std::fs::metadata(path) {
-            Ok(metadata) => Self::Stamp(Stamp::of(&metadata)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
-            Err(_) => Self::Unreadable,
-        }
+  /// `path`'s state as it is on disk now.
+  fn read(path: &Path) -> Self {
+    match std::fs::metadata(path) {
+      Ok(metadata) => Self::Stamp(Stamp::of(&metadata)),
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+      Err(_) => Self::Unreadable,
     }
+  }
 }
 
 /// How a write target stands compared with what the session last saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// The session never recorded this path, or the file is gone; there is
-    /// nothing in context that a write could contradict.
-    Unrecorded,
-    /// The file is the one the session saw.
-    Unchanged,
-    /// The file changed, or its current state cannot be read. Fail closed.
-    Changed,
+  /// The session never recorded this path, or the file is gone; there is
+  /// nothing in context that a write could contradict.
+  Unrecorded,
+  /// The file is the one the session saw.
+  Unchanged,
+  /// The file changed, or its current state cannot be read. Fail closed.
+  Changed,
 }
 
 /// The decision: does the file's current [`Presence`] still match `recorded`?
@@ -104,156 +101,139 @@ pub enum Verdict {
 /// pass: a guard that cannot verify the file must not let a write through.
 #[must_use]
 pub fn verdict(recorded: Option<Stamp>, current: Presence) -> Verdict {
-    let Some(recorded) = recorded else {
-        return Verdict::Unrecorded;
-    };
-    match current {
-        Presence::Stamp(current) if current == recorded => Verdict::Unchanged,
-        Presence::Stamp(_) | Presence::Unreadable => Verdict::Changed,
-        Presence::Missing => Verdict::Unrecorded,
-    }
+  let Some(recorded) = recorded else {
+    return Verdict::Unrecorded;
+  };
+  match current {
+    Presence::Stamp(current) if current == recorded => Verdict::Unchanged,
+    Presence::Stamp(_) | Presence::Unreadable => Verdict::Changed,
+    Presence::Missing => Verdict::Unrecorded,
+  }
 }
 
 /// The process-wide store of per-session file stamps.
 #[derive(Default)]
 pub struct FileStates {
-    state: Mutex<State>,
+  state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
-    /// Monotone counter shared by path insertion and session touch order, so
-    /// each ordering is a plain integer comparison.
-    next_seq: u64,
-    sessions: HashMap<String, Session>,
+  /// Monotone counter shared by path insertion and session touch order, so
+  /// each ordering is a plain integer comparison.
+  next_seq: u64,
+  sessions: HashMap<String, Session>,
 }
 
 #[derive(Default)]
 struct Session {
-    /// When this session last recorded anything.
-    touched: u64,
-    entries: HashMap<PathBuf, Record>,
+  /// When this session last recorded anything.
+  touched: u64,
+  entries: HashMap<PathBuf, Record>,
 }
 
 struct Record {
-    /// When this path was first recorded (its insertion order).
-    seq: u64,
-    stamp: Stamp,
+  /// When this path was first recorded (its insertion order).
+  seq: u64,
+  stamp: Stamp,
 }
 
 impl FileStates {
-    /// An empty store.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
+  /// An empty store.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
+  fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+    self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+  }
 
-    /// Record `stamp` for `path` in `session`, evicting the earliest-inserted
-    /// path of a full session and the least recently recorded session beyond
-    /// [`MAX_SESSIONS`]. Re-recording a known path replaces its stamp and keeps
-    /// its insertion position.
-    pub fn record_stamp(&self, session: &str, path: &Path, stamp: Stamp) {
-        let mut state = self.lock();
-        let seq = state.next_seq;
-        state.next_seq += 1;
-        let entries = {
-            let record = state.sessions.entry(session.to_owned()).or_default();
-            record.touched = seq;
-            &mut record.entries
-        };
-        match entries.get_mut(path) {
-            Some(record) => record.stamp = stamp,
-            None => {
-                if entries.len() >= MAX_PATHS_PER_SESSION
-                    && let Some(oldest) = entries
-                        .iter()
-                        .min_by_key(|(_, record)| record.seq)
-                        .map(|(path, _)| path.clone())
-                {
-                    entries.remove(&oldest);
-                }
-                entries.insert(path.to_path_buf(), Record { seq, stamp });
-            }
-        }
-        while state.sessions.len() > MAX_SESSIONS {
-            let oldest = state
-                .sessions
-                .iter()
-                .min_by_key(|(_, session)| session.touched)
-                .map(|(id, _)| id.clone());
-            let Some(oldest) = oldest else {
-                break;
-            };
-            state.sessions.remove(&oldest);
-        }
-    }
-
-    /// The stamp `session` last recorded for `path`, if any. Pure: records
-    /// nothing and does not touch the session's recency.
-    #[must_use]
-    pub fn recorded(&self, session: &str, path: &Path) -> Option<Stamp> {
-        let state = self.lock();
-        state
-            .sessions
-            .get(session)?
-            .entries
-            .get(path)
-            .map(|record| record.stamp)
-    }
-
-    /// Record `path`'s current state for `session`. A path whose metadata
-    /// cannot be read records nothing, so it stays [`Verdict::Unrecorded`]
-    /// rather than becoming a permanently stale entry.
-    pub fn record(&self, session: &str, path: &Path) {
-        let Presence::Stamp(stamp) = Presence::read(path) else {
-            return;
-        };
-        self.record_stamp(session, path, stamp);
-    }
-
-    /// Drop `session`'s stamp for `path`, so a later write treats it as
-    /// unrecorded.
-    pub fn forget(&self, session: &str, path: &Path) {
-        let mut state = self.lock();
-        if let Some(records) = state.sessions.get_mut(session) {
-            records.entries.remove(path);
-        }
-    }
-
-    /// Drop `session`'s stamp for `path` only if it is still `expected`, under
-    /// one lock: a concurrent writer that recorded a newer stamp in the meantime
-    /// keeps it, so [`Self::check`] cannot erase a fresh record.
-    fn forget_if(&self, session: &str, path: &Path, expected: Stamp) {
-        let mut state = self.lock();
-        if let Some(records) = state.sessions.get_mut(session)
-            && records
-                .entries
-                .get(path)
-                .is_some_and(|record| record.stamp == expected)
+  /// Record `stamp` for `path` in `session`, evicting the earliest-inserted
+  /// path of a full session and the least recently recorded session beyond
+  /// [`MAX_SESSIONS`]. Re-recording a known path replaces its stamp and keeps
+  /// its insertion position.
+  pub fn record_stamp(&self, session: &str, path: &Path, stamp: Stamp) {
+    let mut state = self.lock();
+    let seq = state.next_seq;
+    state.next_seq += 1;
+    let entries = {
+      let record = state.sessions.entry(session.to_owned()).or_default();
+      record.touched = seq;
+      &mut record.entries
+    };
+    match entries.get_mut(path) {
+      Some(record) => record.stamp = stamp,
+      None => {
+        if entries.len() >= MAX_PATHS_PER_SESSION
+          && let Some(oldest) = entries.iter().min_by_key(|(_, record)| record.seq).map(|(path, _)| path.clone())
         {
-            records.entries.remove(path);
+          entries.remove(&oldest);
         }
+        entries.insert(path.to_path_buf(), Record { seq, stamp });
+      }
     }
+    while state.sessions.len() > MAX_SESSIONS {
+      let oldest = state.sessions.iter().min_by_key(|(_, session)| session.touched).map(|(id, _)| id.clone());
+      let Some(oldest) = oldest else {
+        break;
+      };
+      state.sessions.remove(&oldest);
+    }
+  }
 
-    /// Whether `path` changed since `session` recorded it. A path the session
-    /// recorded that has since been deleted reports [`Verdict::Unrecorded`] and
-    /// forgets the record: there is nothing left to overwrite, and keeping the
-    /// stamp would lock the path against a legitimate recreation.
-    #[must_use]
-    pub fn check(&self, session: &str, path: &Path) -> Verdict {
-        let Some(recorded) = self.recorded(session, path) else {
-            return Verdict::Unrecorded;
-        };
-        let current = Presence::read(path);
-        if current == Presence::Missing {
-            self.forget_if(session, path, recorded);
-        }
-        verdict(Some(recorded), current)
+  /// The stamp `session` last recorded for `path`, if any. Pure: records
+  /// nothing and does not touch the session's recency.
+  #[must_use]
+  pub fn recorded(&self, session: &str, path: &Path) -> Option<Stamp> {
+    let state = self.lock();
+    state.sessions.get(session)?.entries.get(path).map(|record| record.stamp)
+  }
+
+  /// Record `path`'s current state for `session`. A path whose metadata
+  /// cannot be read records nothing, so it stays [`Verdict::Unrecorded`]
+  /// rather than becoming a permanently stale entry.
+  pub fn record(&self, session: &str, path: &Path) {
+    let Presence::Stamp(stamp) = Presence::read(path) else {
+      return;
+    };
+    self.record_stamp(session, path, stamp);
+  }
+
+  /// Drop `session`'s stamp for `path`, so a later write treats it as
+  /// unrecorded.
+  pub fn forget(&self, session: &str, path: &Path) {
+    let mut state = self.lock();
+    if let Some(records) = state.sessions.get_mut(session) {
+      records.entries.remove(path);
     }
+  }
+
+  /// Drop `session`'s stamp for `path` only if it is still `expected`, under
+  /// one lock: a concurrent writer that recorded a newer stamp in the meantime
+  /// keeps it, so [`Self::check`] cannot erase a fresh record.
+  fn forget_if(&self, session: &str, path: &Path, expected: Stamp) {
+    let mut state = self.lock();
+    if let Some(records) = state.sessions.get_mut(session)
+      && records.entries.get(path).is_some_and(|record| record.stamp == expected)
+    {
+      records.entries.remove(path);
+    }
+  }
+
+  /// Whether `path` changed since `session` recorded it. A path the session
+  /// recorded that has since been deleted reports [`Verdict::Unrecorded`] and
+  /// forgets the record: there is nothing left to overwrite, and keeping the
+  /// stamp would lock the path against a legitimate recreation.
+  #[must_use]
+  pub fn check(&self, session: &str, path: &Path) -> Verdict {
+    let Some(recorded) = self.recorded(session, path) else {
+      return Verdict::Unrecorded;
+    };
+    let current = Presence::read(path);
+    if current == Presence::Missing {
+      self.forget_if(session, path, recorded);
+    }
+    verdict(Some(recorded), current)
+  }
 }

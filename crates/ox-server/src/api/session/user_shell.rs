@@ -38,160 +38,125 @@ const SETTLE_SLICE: Duration = Duration::from_secs(60);
 
 #[derive(Default, Deserialize)]
 struct ShellBody {
-    #[serde(default)]
-    id: Option<String>,
-    command: String,
+  #[serde(default)]
+  id: Option<String>,
+  command: String,
 }
 
 #[handler] // operation_id: session.shell
 pub(crate) async fn shell(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let Some(app) = state(depot, res) else {
-        return;
-    };
-    let Some(session_id) = req.param::<String>("sessionID") else {
-        invalid_request(res, "Missing sessionID");
-        return;
-    };
-    let Some(body) = parse_body::<ShellBody>(req, res).await else {
-        return;
-    };
-    let directory = match load_session(&app.db, &session_id).await {
-        Ok(Some(row)) => row.directory,
-        Ok(None) => {
-            session_not_found(res, &session_id);
-            return;
-        }
-        Err(error) => {
-            unknown_error(res, &error);
-            return;
-        }
-    };
-
-    let shells = Arc::clone(&app.services().tools.shells);
-    let started = shells.spawn(SpawnRequest {
-        command: body.command.clone(),
-        cwd: PathBuf::from(&directory),
-        timeout_ms: None,
-        completion: None,
-        foreground: false,
-        owner: Some(Owner {
-            session_id: session_id.clone(),
-            directory,
-        }),
-        metadata: Record::from([("background".to_owned(), json!(true))]),
-    });
-    let session = match started {
-        Ok(session) => session,
-        Err(error) => {
-            let payload = SyntheticPayload {
-                text: format!(
-                    "User shell command failed to start:\n{}\n\n{error}",
-                    body.command
-                ),
-                description: Some(body.command),
-                metadata: Some(Record::from([
-                    ("source".to_owned(), json!("shell")),
-                    ("state".to_owned(), json!("error")),
-                ])),
-            };
-            if let Err(publish) = enqueue(&app.bus, &session_id, payload).await {
-                tracing::warn!(error = %publish, "shell start-failure synthetic not recorded");
-            }
-            tracing::error!(%error, "shell command failed to start");
-            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-            res.render(Json(json!({
-                "_tag": "ServiceUnavailableError",
-                "service": "shell",
-                "message": "Shell command failed to start.",
-            })));
-            return;
-        }
-    };
-
-    let event_id = body.id.map(|id| match id.strip_prefix("msg_") {
-        Some(rest) => format!("evt_{rest}"),
-        None => id,
-    });
-    let outcome = app
-        .runtime
-        .own(record(
-            shells,
-            app.db.clone(),
-            app.bus.clone(),
-            session_id,
-            session,
-            event_id,
-        ))
-        .await;
-    match outcome {
-        Ok(Ok(())) => no_content(res),
-        Ok(Err(error)) => unknown_error(res, &error),
-        Err(error) => unknown_error(res, &error),
+  let Some(app) = state(depot, res) else {
+    return;
+  };
+  let Some(session_id) = req.param::<String>("sessionID") else {
+    invalid_request(res, "Missing sessionID");
+    return;
+  };
+  let Some(body) = parse_body::<ShellBody>(req, res).await else {
+    return;
+  };
+  let directory = match load_session(&app.db, &session_id).await {
+    Ok(Some(row)) => row.directory,
+    Ok(None) => {
+      session_not_found(res, &session_id);
+      return;
     }
+    Err(error) => {
+      unknown_error(res, &error);
+      return;
+    }
+  };
+
+  let shells = Arc::clone(&app.services().tools.shells);
+  let started = shells.spawn(SpawnRequest {
+    command: body.command.clone(),
+    cwd: PathBuf::from(&directory),
+    timeout_ms: None,
+    completion: None,
+    foreground: false,
+    owner: Some(Owner { session_id: session_id.clone(), directory }),
+    metadata: Record::from([("background".to_owned(), json!(true))]),
+  });
+  let session = match started {
+    Ok(session) => session,
+    Err(error) => {
+      let payload = SyntheticPayload {
+        text: format!("User shell command failed to start:\n{}\n\n{error}", body.command),
+        description: Some(body.command),
+        metadata: Some(Record::from([("source".to_owned(), json!("shell")), ("state".to_owned(), json!("error"))])),
+      };
+      if let Err(publish) = enqueue(&app.bus, &session_id, payload).await {
+        tracing::warn!(error = %publish, "shell start-failure synthetic not recorded");
+      }
+      tracing::error!(%error, "shell command failed to start");
+      res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+      res.render(Json(json!({
+          "_tag": "ServiceUnavailableError",
+          "service": "shell",
+          "message": "Shell command failed to start.",
+      })));
+      return;
+    }
+  };
+
+  let event_id = body.id.map(|id| match id.strip_prefix("msg_") {
+    Some(rest) => format!("evt_{rest}"),
+    None => id,
+  });
+  let outcome = app.runtime.own(record(shells, app.db.clone(), app.bus.clone(), session_id, session, event_id)).await;
+  match outcome {
+    Ok(Ok(())) => no_content(res),
+    Ok(Err(error)) => unknown_error(res, &error),
+    Err(error) => unknown_error(res, &error),
+  }
 }
 
 /// Publish started, wait for the terminal state, publish ended with the
 /// output preview, then leave the user notification in the transcript.
 async fn record(
-    shells: Arc<ShellSessions>,
-    db: Db,
-    bus: EventBus,
-    session_id: String,
-    session: Arc<ShellSession>,
-    event_id: Option<String>,
+  shells: Arc<ShellSessions>,
+  db: Db,
+  bus: EventBus,
+  session_id: String,
+  session: Arc<ShellSession>,
+  event_id: Option<String>,
 ) -> anyhow::Result<()> {
-    let started = SessionEventData::SessionShellStarted {
-        session_id: session_id.clone(),
-        shell: session.info(),
-    };
-    match event_id {
-        Some(event_id) => bus.publish_as(started, event_id).await?,
-        None => bus.publish(started).await?,
-    }
-    while !session.wait_settled(SETTLE_SLICE).await {}
+  let started = SessionEventData::SessionShellStarted { session_id: session_id.clone(), shell: session.info() };
+  match event_id {
+    Some(event_id) => bus.publish_as(started, event_id).await?,
+    None => bus.publish(started).await?,
+  }
+  while !session.wait_settled(SETTLE_SLICE).await {}
 
-    // Upstream reads the preview back by id; a session already dropped from
-    // the table has no capture left.
-    let output = shells
-        .get(session.id.as_str())
-        .map_or_else(user::unavailable_output, |live| {
-            let (page, _) = live.poll(0, PREVIEW_BYTES);
-            ShellOutput {
-                output: page.output,
-                cursor: i64::try_from(page.cursor).unwrap_or(i64::MAX),
-                size: i64::try_from(page.size).unwrap_or(i64::MAX),
-                truncated: page.truncated,
-            }
-        });
-    bus.publish(SessionEventData::SessionShellEnded {
-        session_id: session_id.clone(),
-        shell: session.info(),
-        output,
-    })
-    .await?;
-
-    // Upstream ignores `Session.NotFoundError` here: the session may have
-    // been deleted while the command ran.
-    if load_session(&db, &session_id).await?.is_none() {
-        return Ok(());
+  // Upstream reads the preview back by id; a session already dropped from
+  // the table has no capture left.
+  let output = shells.get(session.id.as_str()).map_or_else(user::unavailable_output, |live| {
+    let (page, _) = live.poll(0, PREVIEW_BYTES);
+    ShellOutput {
+      output: page.output,
+      cursor: i64::try_from(page.cursor).unwrap_or(i64::MAX),
+      size: i64::try_from(page.size).unwrap_or(i64::MAX),
+      truncated: page.truncated,
     }
-    enqueue(&bus, &session_id, user::user_notification(&session)).await
+  });
+  bus.publish(SessionEventData::SessionShellEnded { session_id: session_id.clone(), shell: session.info(), output }).await?;
+
+  // Upstream ignores `Session.NotFoundError` here: the session may have
+  // been deleted while the command ran.
+  if load_session(&db, &session_id).await?.is_none() {
+    return Ok(());
+  }
+  enqueue(&bus, &session_id, user::user_notification(&session)).await
 }
 
 /// Enqueue a steer synthetic without dispatching the runner (upstream
 /// `synthetic(.., { resume: false })`).
-async fn enqueue(
-    bus: &EventBus,
-    session_id: &str,
-    payload: SyntheticPayload,
-) -> anyhow::Result<()> {
-    bus.publish(SessionEventData::InboxEnqueued {
-        session_id: session_id.to_owned(),
-        inbox_id: id::id("msg"),
-        item: Item::Synthetic {
-            payload,
-            delivery: Delivery::Steer,
-        },
+async fn enqueue(bus: &EventBus, session_id: &str, payload: SyntheticPayload) -> anyhow::Result<()> {
+  bus
+    .publish(SessionEventData::InboxEnqueued {
+      session_id: session_id.to_owned(),
+      inbox_id: id::id("msg"),
+      item: Item::Synthetic { payload, delivery: Delivery::Steer },
     })
     .await
 }

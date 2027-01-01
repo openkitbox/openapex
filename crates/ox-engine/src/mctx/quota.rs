@@ -31,25 +31,25 @@ static LAST_THROTTLE_AT: AtomicI64 = AtomicI64::new(0);
 
 /// Whether `error` is the provider saying "not now" rather than "no".
 fn is_throttle(error: &ChatError) -> bool {
-    matches!(error, ChatError::Http { status, .. } if *status == 429 || *status == 529)
+  matches!(error, ChatError::Http { status, .. } if *status == 429 || *status == 529)
 }
 
 /// Note a completion failure at `now`. Only a throttle moves the clock;
 /// every other error is the caller's business.
 pub fn observe(error: &ChatError, now: i64) {
-    if is_throttle(error) {
-        LAST_THROTTLE_AT.fetch_max(now, Ordering::Relaxed);
-    }
+  if is_throttle(error) {
+    LAST_THROTTLE_AT.fetch_max(now, Ordering::Relaxed);
+  }
 }
 
 /// While the cool-down after the last throttle runs, the instant it ends;
 /// `None` when background work may start.
 #[must_use]
 pub fn cooling_until(now: i64) -> Option<i64> {
-    let last = LAST_THROTTLE_AT.load(Ordering::Relaxed);
-    if last == 0 {
-        return None;
-    }
-    let until = last.saturating_add(i64::try_from(COOLDOWN.as_millis()).unwrap_or(i64::MAX));
-    (now < until).then_some(until)
+  let last = LAST_THROTTLE_AT.load(Ordering::Relaxed);
+  if last == 0 {
+    return None;
+  }
+  let until = last.saturating_add(i64::try_from(COOLDOWN.as_millis()).unwrap_or(i64::MAX));
+  (now < until).then_some(until)
 }

@@ -12,22 +12,22 @@ use ox_tools::skills;
 
 #[handler]
 pub async fn list(req: &mut Request, res: &mut Response) {
-    let directory = directory_of(req);
-    let skills = skills::discover(std::path::Path::new(&directory));
-    let data: Vec<_> = skills
-        .iter()
-        .map(|skill| {
-            json!({
-                "id": skill.id,
-                "name": skill.name,
-                "description": skill.description,
-                "path": skill.path,
-                "content": skill.content,
-            })
-        })
-        .collect();
-    res.render(Json(json!({
-        "location": { "directory": directory },
-        "data": data,
-    })));
+  let directory = directory_of(req);
+  let skills = skills::discover(std::path::Path::new(&directory));
+  let data: Vec<_> = skills
+    .iter()
+    .map(|skill| {
+      json!({
+          "id": skill.id,
+          "name": skill.name,
+          "description": skill.description,
+          "path": skill.path,
+          "content": skill.content,
+      })
+    })
+    .collect();
+  res.render(Json(json!({
+      "location": { "directory": directory },
+      "data": data,
+  })));
 }

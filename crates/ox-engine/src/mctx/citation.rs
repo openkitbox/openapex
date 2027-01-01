@@ -37,9 +37,8 @@ const CLOSE: &str = "</mem-used>";
 /// A whole mark with the whitespace before it and, when nothing follows, the
 /// whitespace after it: stripping the usual trailing mark leaves no dangling
 /// blank lines, while a mark inside the text keeps the line break after it.
-static CITATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)\s*<mem-used>(.*?)</mem-used>[ \t]*(?:\s+$)?").expect("citation regex")
-});
+static CITATION: LazyLock<Regex> =
+  LazyLock::new(|| Regex::new(r"(?s)\s*<mem-used>(.*?)</mem-used>[ \t]*(?:\s+$)?").expect("citation regex"));
 
 /// Strip every citation mark from a finished reply.
 ///
@@ -50,36 +49,33 @@ static CITATION: LazyLock<Regex> = LazyLock::new(|| {
 /// else is not a memory id and is dropped.
 #[must_use]
 pub(crate) fn strip(text: &str) -> (Cow<'_, str>, Vec<String>) {
-    if !text.contains(OPEN) {
-        return (Cow::Borrowed(text), Vec::new());
+  if !text.contains(OPEN) {
+    return (Cow::Borrowed(text), Vec::new());
+  }
+  let mut ids: Vec<String> = Vec::new();
+  for capture in CITATION.captures_iter(text) {
+    for token in capture[1].split([',', ' ', '\t', '\n', '\r']) {
+      let id = token.trim().trim_start_matches('#');
+      if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) && !ids.iter().any(|seen| seen == id) {
+        ids.push(id.to_owned());
+      }
     }
-    let mut ids: Vec<String> = Vec::new();
-    for capture in CITATION.captures_iter(text) {
-        for token in capture[1].split([',', ' ', '\t', '\n', '\r']) {
-            let id = token.trim().trim_start_matches('#');
-            if !id.is_empty()
-                && id.bytes().all(|byte| byte.is_ascii_digit())
-                && !ids.iter().any(|seen| seen == id)
-            {
-                ids.push(id.to_owned());
-            }
-        }
-    }
-    let cleaned = CITATION.replace_all(text, "");
-    (cleaned, ids)
+  }
+  let cleaned = CITATION.replace_all(text, "");
+  (cleaned, ids)
 }
 
 /// Stamp the cited memories as used now. A failure is logged, not returned:
 /// the citation is a by-product of the reply and must never fail the step.
 pub(crate) async fn record(db: &Db, project: &str, ids: &[String], now: i64) {
-    if ids.is_empty() {
-        return;
-    }
-    let borrowed: Vec<&str> = ids.iter().map(String::as_str).collect();
-    if let Err(error) = record_use(db, project, &borrowed, now).await {
-        tracing::warn!(error = %error, "mem-used: record memory use failed");
-    }
-    tracing::debug!(count = ids.len(), "mem-used: memories cited");
+  if ids.is_empty() {
+    return;
+  }
+  let borrowed: Vec<&str> = ids.iter().map(String::as_str).collect();
+  if let Err(error) = record_use(db, project, &borrowed, now).await {
+    tracing::warn!(error = %error, "mem-used: record memory use failed");
+  }
+  tracing::debug!(count = ids.len(), "mem-used: memories cited");
 }
 
 /// A streaming filter that withholds a citation mark from the deltas.
@@ -92,72 +88,68 @@ pub(crate) async fn record(db: &Db, project: &str, ids: &[String], now: i64) {
 /// [`strip`] anyway. Holds at most the unfinished mark, never the reply.
 #[derive(Debug, Default)]
 pub(crate) struct CitationGate {
-    held: String,
+  held: String,
 }
 
 impl CitationGate {
-    /// Admit one delta: the text safe to show now, or `None` when all of it
-    /// is held back. A delta with no `<` passes through without a copy.
-    pub(crate) fn admit(&mut self, delta: String) -> Option<String> {
-        if self.held.is_empty() && !delta.contains('<') {
-            return (!delta.is_empty()).then_some(delta);
-        }
-        self.held.push_str(&delta);
-        let mut out = String::new();
-        loop {
-            let Some(start) = self.held.find('<') else {
-                out.push_str(&self.held);
-                self.held.clear();
-                break;
-            };
-            out.push_str(&self.held[..start]);
-            self.held.drain(..start);
-            match self.classify() {
-                Held::Partial => break,
-                Held::NotAMark => {
-                    out.push('<');
-                    self.held.drain(..1);
-                }
-                Held::Closed(end) => {
-                    self.held.drain(..end);
-                }
-            }
-        }
-        (!out.is_empty()).then_some(out)
+  /// Admit one delta: the text safe to show now, or `None` when all of it
+  /// is held back. A delta with no `<` passes through without a copy.
+  pub(crate) fn admit(&mut self, delta: String) -> Option<String> {
+    if self.held.is_empty() && !delta.contains('<') {
+      return (!delta.is_empty()).then_some(delta);
     }
+    self.held.push_str(&delta);
+    let mut out = String::new();
+    loop {
+      let Some(start) = self.held.find('<') else {
+        out.push_str(&self.held);
+        self.held.clear();
+        break;
+      };
+      out.push_str(&self.held[..start]);
+      self.held.drain(..start);
+      match self.classify() {
+        Held::Partial => break,
+        Held::NotAMark => {
+          out.push('<');
+          self.held.drain(..1);
+        }
+        Held::Closed(end) => {
+          self.held.drain(..end);
+        }
+      }
+    }
+    (!out.is_empty()).then_some(out)
+  }
 
-    /// Release whatever the gate still holds when the stream ends. The gate
-    /// is empty afterwards, so a second call (another flush path) is a no-op.
-    pub(crate) fn finish(&mut self) -> Option<String> {
-        (!self.held.is_empty()).then(|| std::mem::take(&mut self.held))
-    }
+  /// Release whatever the gate still holds when the stream ends. The gate
+  /// is empty afterwards, so a second call (another flush path) is a no-op.
+  pub(crate) fn finish(&mut self) -> Option<String> {
+    (!self.held.is_empty()).then(|| std::mem::take(&mut self.held))
+  }
 
-    /// What the held text (which starts with `<`) is so far.
-    fn classify(&self) -> Held {
-        let held = self.held.as_str();
-        if held.len() < OPEN.len() {
-            return if OPEN.starts_with(held) {
-                Held::Partial
-            } else {
-                Held::NotAMark
-            };
-        }
-        if !held.starts_with(OPEN) {
-            return Held::NotAMark;
-        }
-        match held[OPEN.len()..].find(CLOSE) {
-            Some(at) => Held::Closed(OPEN.len() + at + CLOSE.len()),
-            None => Held::Partial,
-        }
+  /// What the held text (which starts with `<`) is so far.
+  fn classify(&self) -> Held {
+    let held = self.held.as_str();
+    if held.len() < OPEN.len() {
+      return if OPEN.starts_with(held) { Held::Partial } else { Held::NotAMark };
     }
+    if !held.starts_with(OPEN) {
+      return Held::NotAMark;
+    }
+    match held[OPEN.len()..].find(CLOSE) {
+      Some(at) => Held::Closed(OPEN.len() + at + CLOSE.len()),
+      None => Held::Partial,
+    }
+  }
 }
 
 /// The gate's reading of its held text.
 enum Held {
-    /// Could still become (or complete) a mark: keep holding.
-    Partial,
-    /// Cannot be a mark: the leading `<` is ordinary text.
-    NotAMark,
-    /// A complete mark ends at this byte offset: drop it.
-    Closed(usize),
+  /// Could still become (or complete) a mark: keep holding.
+  Partial,
+  /// Cannot be a mark: the leading `<` is ordinary text.
+  NotAMark,
+  /// A complete mark ends at this byte offset: drop it.
+  Closed(usize),
 }

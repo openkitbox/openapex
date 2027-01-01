@@ -46,417 +46,335 @@ static LOG_GUARDS: OnceLock<Vec<WorkerGuard>> = OnceLock::new();
 
 #[derive(Debug, Default, Eq, PartialEq)]
 struct LogOutputs {
-    stdout: bool,
-    log_file: Option<PathBuf>,
-    exit_when_idle: bool,
-    service: bool,
-    home: Option<PathBuf>,
-    alma_listen: Option<String>,
+  stdout: bool,
+  log_file: Option<PathBuf>,
+  exit_when_idle: bool,
+  service: bool,
+  home: Option<PathBuf>,
+  alma_listen: Option<String>,
 }
 
 /// What the command line asks `ox` to run.
 #[derive(Debug, Eq, PartialEq)]
 enum Command {
-    Serve(LogOutputs),
-    Acp(Option<String>, LogOutputs),
+  Serve(LogOutputs),
+  Acp(Option<String>, LogOutputs),
 }
 
-const USAGE: &str =
-    "usage: opencode-rs [flags] | opencode-rs serve [flags] | opencode-rs acp [flags]";
+const USAGE: &str = "usage: opencode-rs [flags] | opencode-rs serve [flags] | opencode-rs acp [flags]";
 
 fn parse_command<I, S>(args: I) -> Result<Command>
 where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+  I: IntoIterator<Item = S>,
+  S: AsRef<str>,
 {
-    let mut args = args.into_iter();
-    let Some(first) = args.next() else {
-        return Ok(Command::Serve(LogOutputs::default()));
-    };
-    match first.as_ref() {
-        "serve" => Ok(Command::Serve(parse_server_args(args)?)),
-        "acp" => {
-            let (explicit_base, outputs) = parse_acp_args(args)?;
-            Ok(Command::Acp(explicit_base, outputs))
-        }
-        flag if flag.starts_with('-') => {
-            let server_args = std::iter::once(first).chain(args);
-            Ok(Command::Serve(parse_server_args(server_args)?))
-        }
-        other => anyhow::bail!("unknown subcommand `{other}`; {USAGE}"),
+  let mut args = args.into_iter();
+  let Some(first) = args.next() else {
+    return Ok(Command::Serve(LogOutputs::default()));
+  };
+  match first.as_ref() {
+    "serve" => Ok(Command::Serve(parse_server_args(args)?)),
+    "acp" => {
+      let (explicit_base, outputs) = parse_acp_args(args)?;
+      Ok(Command::Acp(explicit_base, outputs))
     }
+    flag if flag.starts_with('-') => {
+      let server_args = std::iter::once(first).chain(args);
+      Ok(Command::Serve(parse_server_args(server_args)?))
+    }
+    other => anyhow::bail!("unknown subcommand `{other}`; {USAGE}"),
+  }
 }
 
 fn parse_server_args<I, S>(args: I) -> Result<LogOutputs>
 where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+  I: IntoIterator<Item = S>,
+  S: AsRef<str>,
 {
-    let mut outputs = LogOutputs::default();
-    let mut stdout_flag = None;
-    let mut args = args.into_iter();
-    while let Some(argument) = args.next() {
-        match argument.as_ref() {
-            "--log-file" => {
-                let Some(path) = args.next() else {
-                    anyhow::bail!("--log-file needs a path argument");
-                };
-                if path.as_ref().starts_with('-') {
-                    anyhow::bail!("--log-file needs a path argument");
-                }
-                outputs.log_file = Some(PathBuf::from(path.as_ref()));
-            }
-            "--home" => {
-                let path = args.next().context("--home needs a data directory")?;
-                anyhow::ensure!(outputs.home.is_none(), "duplicate --home");
-                let path = PathBuf::from(path.as_ref());
-                anyhow::ensure!(path.is_absolute(), "--home requires an absolute path");
-                outputs.home = Some(path);
-            }
-            "--alma-listen" => {
-                let addr = args
-                    .next()
-                    .context("--alma-listen needs a host:port argument")?;
-                anyhow::ensure!(
-                    !addr.as_ref().starts_with('-'),
-                    "--alma-listen needs a host:port argument"
-                );
-                outputs.alma_listen = Some(addr.as_ref().to_owned());
-            }
-            "--exit-when-idle" => outputs.exit_when_idle = true,
-            "--service" => outputs.service = true,
-            "--stdout" => set_stdout_flag(&mut outputs, &mut stdout_flag, true)?,
-            "--no-stdout" => set_stdout_flag(&mut outputs, &mut stdout_flag, false)?,
-            other => anyhow::bail!("unknown argument `{other}`"),
+  let mut outputs = LogOutputs::default();
+  let mut stdout_flag = None;
+  let mut args = args.into_iter();
+  while let Some(argument) = args.next() {
+    match argument.as_ref() {
+      "--log-file" => {
+        let Some(path) = args.next() else {
+          anyhow::bail!("--log-file needs a path argument");
+        };
+        if path.as_ref().starts_with('-') {
+          anyhow::bail!("--log-file needs a path argument");
         }
+        outputs.log_file = Some(PathBuf::from(path.as_ref()));
+      }
+      "--home" => {
+        let path = args.next().context("--home needs a data directory")?;
+        anyhow::ensure!(outputs.home.is_none(), "duplicate --home");
+        let path = PathBuf::from(path.as_ref());
+        anyhow::ensure!(path.is_absolute(), "--home requires an absolute path");
+        outputs.home = Some(path);
+      }
+      "--alma-listen" => {
+        let addr = args.next().context("--alma-listen needs a host:port argument")?;
+        anyhow::ensure!(!addr.as_ref().starts_with('-'), "--alma-listen needs a host:port argument");
+        outputs.alma_listen = Some(addr.as_ref().to_owned());
+      }
+      "--exit-when-idle" => outputs.exit_when_idle = true,
+      "--service" => outputs.service = true,
+      "--stdout" => set_stdout_flag(&mut outputs, &mut stdout_flag, true)?,
+      "--no-stdout" => set_stdout_flag(&mut outputs, &mut stdout_flag, false)?,
+      other => anyhow::bail!("unknown argument `{other}`"),
     }
-    if outputs.home.is_some() {
-        anyhow::ensure!(!outputs.service, "--home cannot be used with --service");
-        anyhow::ensure!(outputs.log_file.is_none(), "--home uses its own log file");
-    }
-    Ok(outputs)
+  }
+  if outputs.home.is_some() {
+    anyhow::ensure!(!outputs.service, "--home cannot be used with --service");
+    anyhow::ensure!(outputs.log_file.is_none(), "--home uses its own log file");
+  }
+  Ok(outputs)
 }
 
 fn parse_acp_args<I, S>(args: I) -> Result<(Option<String>, LogOutputs)>
 where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+  I: IntoIterator<Item = S>,
+  S: AsRef<str>,
 {
-    let mut explicit_base = None;
-    let mut outputs = LogOutputs::default();
-    let mut args = args.into_iter();
-    while let Some(argument) = args.next() {
-        match argument.as_ref() {
-            "--server" => {
-                let Some(url) = args.next() else {
-                    anyhow::bail!("ox acp: --server needs a URL argument");
-                };
-                explicit_base = Some(url.as_ref().to_owned());
-            }
-            "--log-file" => {
-                let Some(path) = args.next() else {
-                    anyhow::bail!("ox acp: --log-file needs a path argument");
-                };
-                if path.as_ref().starts_with('-') {
-                    anyhow::bail!("ox acp: --log-file needs a path argument");
-                }
-                outputs.log_file = Some(PathBuf::from(path.as_ref()));
-            }
-            "--no-stdout" => outputs.stdout = false,
-            "--stdout" => anyhow::bail!(
-                "ACP stdout is reserved for NDJSON; use --log-file or the default stderr logs"
-            ),
-            other => anyhow::bail!("ox acp: unknown argument `{other}`"),
+  let mut explicit_base = None;
+  let mut outputs = LogOutputs::default();
+  let mut args = args.into_iter();
+  while let Some(argument) = args.next() {
+    match argument.as_ref() {
+      "--server" => {
+        let Some(url) = args.next() else {
+          anyhow::bail!("ox acp: --server needs a URL argument");
+        };
+        explicit_base = Some(url.as_ref().to_owned());
+      }
+      "--log-file" => {
+        let Some(path) = args.next() else {
+          anyhow::bail!("ox acp: --log-file needs a path argument");
+        };
+        if path.as_ref().starts_with('-') {
+          anyhow::bail!("ox acp: --log-file needs a path argument");
         }
+        outputs.log_file = Some(PathBuf::from(path.as_ref()));
+      }
+      "--no-stdout" => outputs.stdout = false,
+      "--stdout" => anyhow::bail!("ACP stdout is reserved for NDJSON; use --log-file or the default stderr logs"),
+      other => anyhow::bail!("ox acp: unknown argument `{other}`"),
     }
-    Ok((explicit_base, outputs))
+  }
+  Ok((explicit_base, outputs))
 }
 
-fn set_stdout_flag(
-    outputs: &mut LogOutputs,
-    previous: &mut Option<bool>,
-    enabled: bool,
-) -> Result<()> {
-    if previous
-        .replace(enabled)
-        .is_some_and(|previous| previous != enabled)
-    {
-        anyhow::bail!("cannot combine --stdout and --no-stdout");
-    }
-    outputs.stdout = enabled;
-    Ok(())
+fn set_stdout_flag(outputs: &mut LogOutputs, previous: &mut Option<bool>, enabled: bool) -> Result<()> {
+  if previous.replace(enabled).is_some_and(|previous| previous != enabled) {
+    anyhow::bail!("cannot combine --stdout and --no-stdout");
+  }
+  outputs.stdout = enabled;
+  Ok(())
 }
 
 fn split_log_path(path: &Path) -> (PathBuf, String) {
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("ox.log")
-        .to_owned();
-    (directory.to_owned(), filename)
+  let directory = path.parent().unwrap_or_else(|| Path::new("."));
+  let filename = path.file_name().and_then(|name| name.to_str()).unwrap_or("ox.log").to_owned();
+  (directory.to_owned(), filename)
 }
 
 fn rolling_log_writer(path: &Path) -> Result<(NonBlocking, WorkerGuard)> {
-    let (directory, filename) = split_log_path(path);
-    let appender = tracing_appender::rolling::Builder::new()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix(filename)
-        .build(&directory)
-        .with_context(|| format!("failed to open log file `{}`", path.display()))?;
-    Ok(tracing_appender::non_blocking(appender))
+  let (directory, filename) = split_log_path(path);
+  let appender = tracing_appender::rolling::Builder::new()
+    .rotation(tracing_appender::rolling::Rotation::DAILY)
+    .filename_prefix(filename)
+    .build(&directory)
+    .with_context(|| format!("failed to open log file `{}`", path.display()))?;
+  Ok(tracing_appender::non_blocking(appender))
 }
 
 /// Load `~/.ox/ox.toml`.
 fn load_config() -> Result<ox::config::Config> {
-    ox::config::Config::load()
+  ox::config::Config::load()
 }
 
-fn load_service() -> Result<(
-    ox_server::service::ServiceConfig,
-    ox_server::service::ServicePaths,
-)> {
-    let paths = ox_schema::service::service_paths();
-    let config = ox_server::service::load_or_create_config(
-        &paths.config_path,
-        ox_server::service::DEFAULT_PORT,
-    )
-    .with_context(|| {
-        format!(
-            "failed to load service config {}",
-            paths.config_path.display()
-        )
-    })?;
-    Ok((config, paths))
+fn load_service() -> Result<(ox_server::service::ServiceConfig, ox_server::service::ServicePaths)> {
+  let paths = ox_schema::service::service_paths();
+  let config = ox_server::service::load_or_create_config(&paths.config_path, ox_server::service::DEFAULT_PORT)
+    .with_context(|| format!("failed to load service config {}", paths.config_path.display()))?;
+  Ok((config, paths))
 }
 
 fn serve_options(outputs: &LogOutputs) -> ox::ServeOptions {
-    ox::ServeOptions {
-        exit_when_idle: outputs.exit_when_idle,
-        ..ox::ServeOptions::default()
-    }
+  ox::ServeOptions { exit_when_idle: outputs.exit_when_idle, ..ox::ServeOptions::default() }
 }
 
 fn alma_companion_starter(listen: String) -> ox::CompanionStarter {
-    Box::new(move |app_state| {
-        Box::pin(async move {
-            let settings_path = ox_schema::paths::ox_home().join("alma-settings.json");
-            let listener =
-                ox::alma::AlmaListener::start(&listen, app_state, Some(settings_path)).await?;
-            let finish: ox::CompanionFinish = Box::pin(async move {
-                listener.finish().await;
-            });
-            Ok(finish)
-        })
+  Box::new(move |app_state| {
+    Box::pin(async move {
+      let settings_path = ox_schema::paths::ox_home().join("alma-settings.json");
+      let listener = ox::alma::AlmaListener::start(&listen, app_state, Some(settings_path)).await?;
+      let finish: ox::CompanionFinish = Box::pin(async move {
+        listener.finish().await;
+      });
+      Ok(finish)
     })
+  })
 }
 
 fn main() -> Result<()> {
-    let mut command = parse_command(std::env::args().skip(1))?;
-    if let Command::Serve(outputs) = &mut command
-        && let Some(path) = &outputs.home
-    {
-        let path = prepare_home(path)?;
-        ox_schema::paths::set_ox_home(path.clone())
-            .map_err(|_| anyhow::anyhow!("OX data directory already initialized"))?;
-        outputs.log_file = Some(path.join("ox.log"));
-    }
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(run_command(command))
+  let mut command = parse_command(std::env::args().skip(1))?;
+  if let Command::Serve(outputs) = &mut command
+    && let Some(path) = &outputs.home
+  {
+    let path = prepare_home(path)?;
+    ox_schema::paths::set_ox_home(path.clone()).map_err(|_| anyhow::anyhow!("OX data directory already initialized"))?;
+    outputs.log_file = Some(path.join("ox.log"));
+  }
+  tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run_command(command))
 }
 
 // A dedicated development data root, not a security sandbox.
 fn prepare_home(path: &Path) -> Result<PathBuf> {
-    prepare_home_with_default(path, &ox_schema::paths::default_ox_home())
+  prepare_home_with_default(path, &ox_schema::paths::default_ox_home())
 }
 
 const HOME_MARKER: &str = ".ox-development-home";
 const HOME_MARKER_CONTENT: &[u8] = b"ox-development-home-v1\n";
 
 fn prepare_home_with_default(path: &Path, default: &Path) -> Result<PathBuf> {
-    use std::io::{Read, Write};
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-    anyhow::ensure!(
-        path.is_absolute()
-            && !path
-                .components()
-                .any(|c| c == std::path::Component::ParentDir),
-        "--home needs an absolute directory without '..'"
-    );
-    let parent = path
-        .parent()
-        .context("--home needs a parent directory")?
-        .canonicalize()?;
-    let path = parent.join(path.file_name().context("--home needs a directory name")?);
-    let canonical_default = match default.canonicalize() {
-        Ok(path) => path,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default
-            .parent()
-            .context("default OX parent missing")?
-            .canonicalize()?
-            .join(default.file_name().context("default OX name missing")?),
-        Err(e) => return Err(e.into()),
-    };
-    for production in [default, canonical_default.as_path()] {
-        anyhow::ensure!(
-            !path.starts_with(production) && !production.starts_with(&path),
-            "--home must be separate from the default OX directory"
-        );
+  use std::io::{Read, Write};
+  use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+  anyhow::ensure!(
+    path.is_absolute() && !path.components().any(|c| c == std::path::Component::ParentDir),
+    "--home needs an absolute directory without '..'"
+  );
+  let parent = path.parent().context("--home needs a parent directory")?.canonicalize()?;
+  let path = parent.join(path.file_name().context("--home needs a directory name")?);
+  let canonical_default = match default.canonicalize() {
+    Ok(path) => path,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      default.parent().context("default OX parent missing")?.canonicalize()?.join(default.file_name().context("default OX name missing")?)
     }
-    // SAFETY: geteuid has no arguments or memory preconditions.
-    let uid = unsafe { libc::geteuid() };
-    let fresh = match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(e) => return Err(e.into()),
-    };
-    let meta = std::fs::symlink_metadata(&path)?;
+    Err(e) => return Err(e.into()),
+  };
+  for production in [default, canonical_default.as_path()] {
     anyhow::ensure!(
-        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700,
-        "--home must be a private owned directory, not a symlink"
+      !path.starts_with(production) && !production.starts_with(&path),
+      "--home must be separate from the default OX directory"
     );
-    let marker = path.join(HOME_MARKER);
-    if fresh {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&marker)?
-            .write_all(HOME_MARKER_CONTENT)?;
-    } else {
-        let meta = std::fs::symlink_metadata(&marker).context("--home is not initialized by OX")?;
+  }
+  // SAFETY: geteuid has no arguments or memory preconditions.
+  let uid = unsafe { libc::geteuid() };
+  let fresh = match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+    Ok(()) => true,
+    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+    Err(e) => return Err(e.into()),
+  };
+  let meta = std::fs::symlink_metadata(&path)?;
+  anyhow::ensure!(
+    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700,
+    "--home must be a private owned directory, not a symlink"
+  );
+  let marker = path.join(HOME_MARKER);
+  if fresh {
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&marker)?.write_all(HOME_MARKER_CONTENT)?;
+  } else {
+    let meta = std::fs::symlink_metadata(&marker).context("--home is not initialized by OX")?;
+    anyhow::ensure!(meta.is_file() && meta.uid() == uid && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1, "invalid --home marker");
+    let mut bytes = Vec::new();
+    std::fs::OpenOptions::new()
+      .read(true)
+      .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+      .open(&marker)?
+      .take((HOME_MARKER_CONTENT.len() + 1) as u64)
+      .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes == HOME_MARKER_CONTENT, "invalid --home marker contents");
+    // Refuse existing link aliases throughout the dedicated tree. This is
+    // a startup check, not protection against concurrent modifications.
+    let mut dirs = vec![path.clone()];
+    while let Some(dir) = dirs.pop() {
+      for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = std::fs::symlink_metadata(entry.path())?;
         anyhow::ensure!(
-            meta.is_file()
-                && meta.uid() == uid
-                && meta.mode() & 0o777 == 0o600
-                && meta.nlink() == 1,
-            "invalid --home marker"
+          meta.uid() == uid && !meta.file_type().is_symlink() && (meta.is_dir() || meta.nlink() == 1),
+          "unsafe entry in --home: {}",
+          entry.path().display()
         );
-        let mut bytes = Vec::new();
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&marker)?
-            .take((HOME_MARKER_CONTENT.len() + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        anyhow::ensure!(
-            bytes == HOME_MARKER_CONTENT,
-            "invalid --home marker contents"
-        );
-        // Refuse existing link aliases throughout the dedicated tree. This is
-        // a startup check, not protection against concurrent modifications.
-        let mut dirs = vec![path.clone()];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
-                let meta = std::fs::symlink_metadata(entry.path())?;
-                anyhow::ensure!(
-                    meta.uid() == uid
-                        && !meta.file_type().is_symlink()
-                        && (meta.is_dir() || meta.nlink() == 1),
-                    "unsafe entry in --home: {}",
-                    entry.path().display()
-                );
-                if meta.is_dir() {
-                    dirs.push(entry.path());
-                }
-            }
+        if meta.is_dir() {
+          dirs.push(entry.path());
         }
+      }
     }
-    Ok(path)
+  }
+  Ok(path)
 }
 
 async fn run_command(command: Command) -> Result<()> {
-    match command {
-        Command::Acp(explicit_base, outputs) => {
-            if let Some(base) = &explicit_base {
-                ox::acp::validate_base(base)?;
-            }
-            init_tracing(&outputs, true)?;
-            let config = load_config()?;
-            ox::acp::run(explicit_base, config).await
-        }
-        Command::Serve(outputs) => {
-            init_tracing(&outputs, false)?;
-            let mut config = load_config()?;
-            if let Some(addr) = &outputs.alma_listen {
-                config.alma.listen = Some(addr.clone());
-            }
-            if outputs.home.is_some() {
-                config.db_path = ox_schema::paths::ox_home().join("ox.db");
-                config.listen = "127.0.0.1:0".to_owned();
-            }
-            let companion = config.alma.listen.clone().map(alma_companion_starter);
-            if outputs.service {
-                let (service, paths) = load_service()?;
-                let idle = outputs
-                    .exit_when_idle
-                    .then_some(ox::ServeOptions::default().grace);
-                return ox::run_service_with_companion(
-                    config,
-                    service,
-                    paths.registration_path,
-                    idle,
-                    companion,
-                )
-                .await;
-            }
-            tracing::info!(
-                listen = %config.listen,
-                alma_listen = ?config.alma.listen,
-                db = %config.db_path.display(),
-                providers = config.llm.providers.len(),
-                models = config.llm.models.len(),
-                "starting ox"
-            );
-            ox::run_with_companion(config, serve_options(&outputs), companion).await
-        }
+  match command {
+    Command::Acp(explicit_base, outputs) => {
+      if let Some(base) = &explicit_base {
+        ox::acp::validate_base(base)?;
+      }
+      init_tracing(&outputs, true)?;
+      let config = load_config()?;
+      ox::acp::run(explicit_base, config).await
     }
+    Command::Serve(outputs) => {
+      init_tracing(&outputs, false)?;
+      let mut config = load_config()?;
+      if let Some(addr) = &outputs.alma_listen {
+        config.alma.listen = Some(addr.clone());
+      }
+      if outputs.home.is_some() {
+        config.db_path = ox_schema::paths::ox_home().join("ox.db");
+        config.listen = "127.0.0.1:0".to_owned();
+      }
+      let companion = config.alma.listen.clone().map(alma_companion_starter);
+      if outputs.service {
+        let (service, paths) = load_service()?;
+        let idle = outputs.exit_when_idle.then_some(ox::ServeOptions::default().grace);
+        return ox::run_service_with_companion(config, service, paths.registration_path, idle, companion).await;
+      }
+      tracing::info!(
+          listen = %config.listen,
+          alma_listen = ?config.alma.listen,
+          db = %config.db_path.display(),
+          providers = config.llm.providers.len(),
+          models = config.llm.models.len(),
+          "starting ox"
+      );
+      ox::run_with_companion(config, serve_options(&outputs), companion).await
+    }
+  }
 }
 
 fn init_tracing(outputs: &LogOutputs, acp: bool) -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let mut guards = Vec::new();
-    let mut writer = if acp {
-        Some(BoxMakeWriter::new(std::io::stderr))
-    } else if outputs.stdout {
-        Some(BoxMakeWriter::new(std::io::stdout))
-    } else {
-        None
-    };
+  let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+  let mut guards = Vec::new();
+  let mut writer = if acp {
+    Some(BoxMakeWriter::new(std::io::stderr))
+  } else if outputs.stdout {
+    Some(BoxMakeWriter::new(std::io::stdout))
+  } else {
+    None
+  };
 
-    // Server mode logs to ~/.ox/ox.log by default. ACP keeps stderr unless
-    // --log-file is explicit because its stdout is reserved for NDJSON.
-    let log_file = outputs
-        .log_file
-        .clone()
-        .or_else(|| (!acp).then(ox_schema::paths::server_log_path));
-    if let Some(path) = &log_file {
-        let (file_writer, guard) = rolling_log_writer(path)?;
-        guards.push(guard);
-        let file_writer = BoxMakeWriter::new(file_writer);
-        writer = Some(match writer {
-            Some(writer) => BoxMakeWriter::new(writer.and(file_writer)),
-            None => file_writer,
-        });
-    }
+  // Server mode logs to ~/.ox/ox.log by default. ACP keeps stderr unless
+  // --log-file is explicit because its stdout is reserved for NDJSON.
+  let log_file = outputs.log_file.clone().or_else(|| (!acp).then(ox_schema::paths::server_log_path));
+  if let Some(path) = &log_file {
+    let (file_writer, guard) = rolling_log_writer(path)?;
+    guards.push(guard);
+    let file_writer = BoxMakeWriter::new(file_writer);
+    writer = Some(match writer {
+      Some(writer) => BoxMakeWriter::new(writer.and(file_writer)),
+      None => file_writer,
+    });
+  }
 
-    let subscriber = tracing_subscriber::registry().with(filter);
-    if let Some(writer) = writer {
-        subscriber
-            .with(tracing_subscriber::fmt::layer().with_writer(writer))
-            .try_init()
-            .context("failed to initialize tracing")?;
-    } else {
-        subscriber
-            .try_init()
-            .context("failed to initialize tracing")?;
-    }
-    LOG_GUARDS
-        .set(guards)
-        .map_err(|_| anyhow::anyhow!("tracing guards already initialized"))?;
-    Ok(())
+  let subscriber = tracing_subscriber::registry().with(filter);
+  if let Some(writer) = writer {
+    subscriber.with(tracing_subscriber::fmt::layer().with_writer(writer)).try_init().context("failed to initialize tracing")?;
+  } else {
+    subscriber.try_init().context("failed to initialize tracing")?;
+  }
+  LOG_GUARDS.set(guards).map_err(|_| anyhow::anyhow!("tracing guards already initialized"))?;
+  Ok(())
 }

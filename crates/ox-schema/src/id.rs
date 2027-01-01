@@ -38,49 +38,44 @@ static STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
 /// Shared by ID generation and API handlers.
 #[must_use]
 pub fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+  SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 /// Encode the 12-char hex time portion: low 48 bits of
 /// `timestamp * 0x1000 + counter` as 6 big-endian bytes.
 fn encode_time(timestamp: u64, counter: u64) -> String {
-    // TIME_MASK caps the value at 48 bits, so `{value:012x}` is exactly the
-    // 6-byte big-endian hex upstream produces per byte.
-    let value = timestamp.wrapping_mul(0x1000).wrapping_add(counter) & TIME_MASK;
-    let mut hex = String::with_capacity(TIME_HEX_CHARS);
-    write!(hex, "{value:012x}").expect("writing to a String never fails");
-    hex
+  // TIME_MASK caps the value at 48 bits, so `{value:012x}` is exactly the
+  // 6-byte big-endian hex upstream produces per byte.
+  let value = timestamp.wrapping_mul(0x1000).wrapping_add(counter) & TIME_MASK;
+  let mut hex = String::with_capacity(TIME_HEX_CHARS);
+  write!(hex, "{value:012x}").expect("writing to a String never fails");
+  hex
 }
 
 /// Generate the 26-char ascending ID body for the current time.
 fn ascending_body(timestamp: u64) -> String {
-    let counter = {
-        let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        let counter = if timestamp != state.0 { 1 } else { state.1 + 1 };
-        *state = (timestamp, counter);
-        counter
-    };
+  let counter = {
+    let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let counter = if timestamp != state.0 { 1 } else { state.1 + 1 };
+    *state = (timestamp, counter);
+    counter
+  };
 
-    let mut body = encode_time(timestamp, counter);
+  let mut body = encode_time(timestamp, counter);
 
-    let mut rng = rand::rng();
-    let random: Vec<u8> = (0..(BODY_LENGTH - TIME_HEX_CHARS))
-        .map(|_| rng.random::<u8>())
-        .collect();
-    for byte in random {
-        body.push(CHARS[(byte % 62) as usize] as char);
-    }
-    body
+  let mut rng = rand::rng();
+  let random: Vec<u8> = (0..(BODY_LENGTH - TIME_HEX_CHARS)).map(|_| rng.random::<u8>()).collect();
+  for byte in random {
+    body.push(CHARS[(byte % 62) as usize] as char);
+  }
+  body
 }
 
 /// Generate an ascending ID with the given prefix, e.g. `id("ses")` ->
 /// `"ses_019a2b..."`.
 #[must_use]
 pub fn id(prefix: &str) -> String {
-    format!("{prefix}_{}", ascending_body(now_millis() as u64))
+  format!("{prefix}_{}", ascending_body(now_millis() as u64))
 }
 
 /// Derive a deterministic message ID from a durable event ID by swapping the
@@ -92,8 +87,8 @@ pub fn id(prefix: &str) -> String {
 /// only when present; otherwise the body is reused verbatim.
 #[must_use]
 pub fn from_event(event_id: &str) -> String {
-    match event_id.strip_prefix("evt_") {
-        Some(body) => format!("msg_{body}"),
-        None => format!("msg_{event_id}"),
-    }
+  match event_id.strip_prefix("evt_") {
+    Some(body) => format!("msg_{body}"),
+    None => format!("msg_{event_id}"),
+  }
 }

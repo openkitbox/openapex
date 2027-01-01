@@ -18,53 +18,39 @@ use std::collections::BTreeMap;
 /// The providers with a stored key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Credentials {
-    /// Provider id → secret.
-    providers: BTreeMap<String, Credential>,
+  /// Provider id → secret.
+  providers: BTreeMap<String, Credential>,
 }
 
 /// One provider's stored secret.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Credential {
-    /// The bearer/`x-api-key` value.
-    pub api_key: Option<String>,
+  /// The bearer/`x-api-key` value.
+  pub api_key: Option<String>,
 }
 
 impl Credentials {
-    /// The stored key for `provider`, if any. An empty value counts as absent
-    /// — `/connect` never stores one, but a hand-edited database can.
-    #[must_use]
-    pub fn key(&self, provider: &str) -> Option<&str> {
-        self.providers
-            .get(provider)?
-            .api_key
-            .as_deref()
-            .filter(|key| !key.is_empty())
-    }
+  /// The stored key for `provider`, if any. An empty value counts as absent
+  /// — `/connect` never stores one, but a hand-edited database can.
+  #[must_use]
+  pub fn key(&self, provider: &str) -> Option<&str> {
+    self.providers.get(provider)?.api_key.as_deref().filter(|key| !key.is_empty())
+  }
 
-    /// Store (or replace) `provider`'s key.
-    pub fn set(&mut self, provider: impl Into<String>, api_key: impl Into<String>) {
-        self.providers.insert(
-            provider.into(),
-            Credential {
-                api_key: Some(api_key.into()),
-            },
-        );
-    }
+  /// Store (or replace) `provider`'s key.
+  pub fn set(&mut self, provider: impl Into<String>, api_key: impl Into<String>) {
+    self.providers.insert(provider.into(), Credential { api_key: Some(api_key.into()) });
+  }
 
-    /// Drop `provider`'s key. Returns whether anything was removed.
-    pub fn remove(&mut self, provider: &str) -> bool {
-        self.providers
-            .remove(provider)
-            .and_then(|credential| credential.api_key)
-            .is_some()
-    }
+  /// Drop `provider`'s key. Returns whether anything was removed.
+  pub fn remove(&mut self, provider: &str) -> bool {
+    self.providers.remove(provider).and_then(|credential| credential.api_key).is_some()
+  }
 
-    /// Whether no provider has a key — the "is ox connected to anything?"
-    /// question the provider listing asks.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.providers
-            .values()
-            .all(|credential| credential.api_key.as_deref().is_none_or(str::is_empty))
-    }
+  /// Whether no provider has a key — the "is ox connected to anything?"
+  /// question the provider listing asks.
+  #[must_use]
+  pub fn is_empty(&self) -> bool {
+    self.providers.values().all(|credential| credential.api_key.as_deref().is_none_or(str::is_empty))
+  }
 }

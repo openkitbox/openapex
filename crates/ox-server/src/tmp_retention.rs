@@ -31,32 +31,29 @@ const MAX_RETENTION_DAYS: u32 = 3_650;
 /// `newest_ms` is `None` when any part could not be measured (kept).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
-    pub(crate) name: OsString,
-    pub(crate) newest_ms: Option<i64>,
+  pub(crate) name: OsString,
+  pub(crate) newest_ms: Option<i64>,
 }
 
 /// What one [`sweep_once`] found and did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SweepReport {
-    pub(crate) scanned: usize,
-    pub(crate) deleted: usize,
-    pub(crate) failed: usize,
+  pub(crate) scanned: usize,
+  pub(crate) deleted: usize,
+  pub(crate) failed: usize,
 }
 
 /// Epoch-millisecond cutoff below which an entry is expired. Days are clamped
 /// to a decade and the subtraction saturates, so no input can wrap the cutoff.
 pub(crate) fn cutoff_ms(now_ms: i64, days: u32) -> i64 {
-    let window = i64::from(days.min(MAX_RETENTION_DAYS)) * DAY_MS;
-    now_ms.saturating_sub(window)
+  let window = i64::from(days.min(MAX_RETENTION_DAYS)) * DAY_MS;
+  now_ms.saturating_sub(window)
 }
 
 /// Entries whose newest mtime is strictly older than the cutoff. An entry that
 /// could not be measured (`None`) is never selected.
 pub(crate) fn expired(entries: &[Entry], cutoff_ms: i64) -> Vec<&Entry> {
-    entries
-        .iter()
-        .filter(|e| e.newest_ms.is_some_and(|m| m < cutoff_ms))
-        .collect()
+  entries.iter().filter(|e| e.newest_ms.is_some_and(|m| m < cutoff_ms)).collect()
 }
 
 /// Measure every direct child of `dir`. Fails only if `dir` cannot be listed.
@@ -67,92 +64,74 @@ pub(crate) fn expired(entries: &[Entry], cutoff_ms: i64) -> Vec<&Entry> {
 /// the entry is then certain to be kept. Any error while measuring an entry
 /// yields `None` for that entry only.
 pub(crate) fn scan(dir: &Path, cutoff_ms: i64) -> io::Result<Vec<Entry>> {
-    let mut out = Vec::new();
-    for child in fs::read_dir(dir)? {
-        let child = child?;
-        let newest_ms = newest_mtime(&child, cutoff_ms).ok();
-        out.push(Entry {
-            name: child.file_name(),
-            newest_ms,
-        });
-    }
-    Ok(out)
+  let mut out = Vec::new();
+  for child in fs::read_dir(dir)? {
+    let child = child?;
+    let newest_ms = newest_mtime(&child, cutoff_ms).ok();
+    out.push(Entry { name: child.file_name(), newest_ms });
+  }
+  Ok(out)
 }
 
 /// Newest mtime in `top` and beneath it, or early once it reaches `cutoff_ms`.
 /// Iterative: the stack holds one path per pending directory.
 fn newest_mtime(top: &fs::DirEntry, cutoff_ms: i64) -> io::Result<i64> {
-    let meta = top.metadata()?;
-    let mut newest = mtime_ms(&meta)?;
-    if newest >= cutoff_ms || !meta.is_dir() {
+  let meta = top.metadata()?;
+  let mut newest = mtime_ms(&meta)?;
+  if newest >= cutoff_ms || !meta.is_dir() {
+    return Ok(newest);
+  }
+  let mut stack = vec![top.path()];
+  while let Some(dir) = stack.pop() {
+    for child in fs::read_dir(&dir)? {
+      let child = child?;
+      // `DirEntry::metadata` does not follow symlinks.
+      let meta = child.metadata()?;
+      newest = newest.max(mtime_ms(&meta)?);
+      if newest >= cutoff_ms {
         return Ok(newest);
+      }
+      if meta.is_dir() {
+        stack.push(child.path());
+      }
     }
-    let mut stack = vec![top.path()];
-    while let Some(dir) = stack.pop() {
-        for child in fs::read_dir(&dir)? {
-            let child = child?;
-            // `DirEntry::metadata` does not follow symlinks.
-            let meta = child.metadata()?;
-            newest = newest.max(mtime_ms(&meta)?);
-            if newest >= cutoff_ms {
-                return Ok(newest);
-            }
-            if meta.is_dir() {
-                stack.push(child.path());
-            }
-        }
-    }
-    Ok(newest)
+  }
+  Ok(newest)
 }
 
 /// Milliseconds since the epoch; a pre-epoch or unavailable mtime is an error
 /// so the entry is kept.
 fn mtime_ms(meta: &Metadata) -> io::Result<i64> {
-    let since_epoch = meta
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    i64::try_from(since_epoch.as_millis()).map_err(io::Error::other)
+  let since_epoch = meta.modified()?.duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+  i64::try_from(since_epoch.as_millis()).map_err(io::Error::other)
 }
 
 /// One retention pass over `dir`: delete expired top-level entries. `dir`
 /// itself is never deleted; one entry failing is logged and skipped.
 pub(crate) fn sweep_once(dir: &Path, now_ms: i64, days: u32) -> io::Result<SweepReport> {
-    let cutoff = cutoff_ms(now_ms, days);
-    let entries = scan(dir, cutoff)?;
-    let mut report = SweepReport {
-        scanned: entries.len(),
-        ..SweepReport::default()
-    };
-    for entry in expired(&entries, cutoff) {
-        let path = dir.join(&entry.name);
-        match remove_entry(&path) {
-            Ok(()) => report.deleted += 1,
-            Err(error) => {
-                report.failed += 1;
-                tracing::warn!(path = %path.display(), error = %error, "tmp retention: deleting entry failed");
-            }
-        }
+  let cutoff = cutoff_ms(now_ms, days);
+  let entries = scan(dir, cutoff)?;
+  let mut report = SweepReport { scanned: entries.len(), ..SweepReport::default() };
+  for entry in expired(&entries, cutoff) {
+    let path = dir.join(&entry.name);
+    match remove_entry(&path) {
+      Ok(()) => report.deleted += 1,
+      Err(error) => {
+        report.failed += 1;
+        tracing::warn!(path = %path.display(), error = %error, "tmp retention: deleting entry failed");
+      }
     }
-    if report.deleted > 0 {
-        tracing::info!(
-            deleted = report.deleted,
-            failed = report.failed,
-            days,
-            "tmp retention: deleted expired tmp entries"
-        );
-    }
-    Ok(report)
+  }
+  if report.deleted > 0 {
+    tracing::info!(deleted = report.deleted, failed = report.failed, days, "tmp retention: deleted expired tmp entries");
+  }
+  Ok(report)
 }
 
 /// Real directories are removed recursively; files and symlinks (the link
 /// itself, never its target) with `remove_file`.
 fn remove_entry(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    }
+  if fs::symlink_metadata(path)?.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }
 }
 
 /// Sweep once now and then every [`SWEEP_INTERVAL`]. `days == 0` disables
@@ -162,31 +141,27 @@ fn remove_entry(path: &Path) -> io::Result<()> {
 /// blocking sweep already started is awaited to completion — a shutdown must
 /// not report success while a recursive delete is still walking `<ox_home>/tmp`
 /// — and `stop` is observed at the sleep boundary.
-pub(crate) fn spawn_sweeper(
-    dir: PathBuf,
-    days: u32,
-    stop: tokio_util::sync::CancellationToken,
-) -> Option<tokio::task::JoinHandle<()>> {
-    if days == 0 {
-        return None;
-    }
-    Some(tokio::spawn(async move {
-        loop {
-            let target = dir.clone();
-            let now = ox_schema::id::now_millis();
-            match tokio::task::spawn_blocking(move || sweep_once(&target, now, days)).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(error = %error, "tmp retention: sweep failed");
-                }
-                Err(error) => {
-                    tracing::warn!(error = %error, "tmp retention: sweep task failed");
-                }
-            }
-            tokio::select! {
-                () = stop.cancelled() => return,
-                () = tokio::time::sleep(SWEEP_INTERVAL) => {}
-            }
+pub(crate) fn spawn_sweeper(dir: PathBuf, days: u32, stop: tokio_util::sync::CancellationToken) -> Option<tokio::task::JoinHandle<()>> {
+  if days == 0 {
+    return None;
+  }
+  Some(tokio::spawn(async move {
+    loop {
+      let target = dir.clone();
+      let now = ox_schema::id::now_millis();
+      match tokio::task::spawn_blocking(move || sweep_once(&target, now, days)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+          tracing::warn!(error = %error, "tmp retention: sweep failed");
         }
-    }))
+        Err(error) => {
+          tracing::warn!(error = %error, "tmp retention: sweep task failed");
+        }
+      }
+      tokio::select! {
+          () = stop.cancelled() => return,
+          () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+      }
+    }
+  }))
 }

@@ -12,10 +12,10 @@ use std::borrow::Cow;
 /// boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeadTail<'text> {
-    /// The kept prefix, `text[..x]`: at most the requested head bytes.
-    pub head: &'text str,
-    /// The kept suffix, `text[y..]`: at most the budget left after the head.
-    pub tail: &'text str,
+  /// The kept prefix, `text[..x]`: at most the requested head bytes.
+  pub head: &'text str,
+  /// The kept suffix, `text[y..]`: at most the budget left after the head.
+  pub tail: &'text str,
 }
 
 /// Reduce `text` to a `cap`-byte content budget: `head` bytes from the front,
@@ -49,55 +49,47 @@ pub struct HeadTail<'text> {
 /// Neither case needs a debug-only gate: the tail budget is derived from the
 /// clamped head, so the arithmetic cannot underflow in any profile.
 #[must_use]
-pub fn bound_head_tail<'text, Note>(
-    text: &'text str,
-    cap: usize,
-    head: usize,
-    note: Note,
-) -> Cow<'text, str>
+pub fn bound_head_tail<'text, Note>(text: &'text str, cap: usize, head: usize, note: Note) -> Cow<'text, str>
 where
-    Note: FnOnce(HeadTail<'text>) -> String,
+  Note: FnOnce(HeadTail<'text>) -> String,
 {
-    if text.len() <= cap {
-        return Cow::Borrowed(text);
-    }
-    // Clamp the head into the budget first: with `head <= cap` guaranteed by
-    // construction, the tail budget is a plain remainder that never wraps.
-    let head_bytes = head.min(cap);
-    // The tail budget comes from the *clamped* head, not the snapped one, so
-    // head + tail never exceeds `cap` and a mid-character cut costs one byte
-    // rather than borrowing from the tail.
-    let tail_bytes = cap.saturating_sub(head_bytes);
-    let head_end = floor_char_boundary(text, head_bytes);
-    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_bytes));
-    let kept = HeadTail {
-        head: &text[..head_end],
-        tail: &text[tail_start..],
-    };
-    let marker = note(kept);
-    // Two allocations on this path: the note's own string and this buffer,
-    // sized for both halves plus the marker and the newlines around it.
-    let mut out = String::with_capacity(kept.head.len() + kept.tail.len() + marker.len() + 2);
-    out.push_str(kept.head);
-    out.push('\n');
-    out.push_str(&marker);
-    out.push('\n');
-    out.push_str(kept.tail);
-    Cow::Owned(out)
+  if text.len() <= cap {
+    return Cow::Borrowed(text);
+  }
+  // Clamp the head into the budget first: with `head <= cap` guaranteed by
+  // construction, the tail budget is a plain remainder that never wraps.
+  let head_bytes = head.min(cap);
+  // The tail budget comes from the *clamped* head, not the snapped one, so
+  // head + tail never exceeds `cap` and a mid-character cut costs one byte
+  // rather than borrowing from the tail.
+  let tail_bytes = cap.saturating_sub(head_bytes);
+  let head_end = floor_char_boundary(text, head_bytes);
+  let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_bytes));
+  let kept = HeadTail { head: &text[..head_end], tail: &text[tail_start..] };
+  let marker = note(kept);
+  // Two allocations on this path: the note's own string and this buffer,
+  // sized for both halves plus the marker and the newlines around it.
+  let mut out = String::with_capacity(kept.head.len() + kept.tail.len() + marker.len() + 2);
+  out.push_str(kept.head);
+  out.push('\n');
+  out.push_str(&marker);
+  out.push('\n');
+  out.push_str(kept.tail);
+  Cow::Owned(out)
 }
 
 /// The largest index `<= at` that starts a character.
 fn floor_char_boundary(s: &str, mut at: usize) -> usize {
-    while at > 0 && !s.is_char_boundary(at) {
-        at -= 1;
-    }
-    at
+  while at > 0 && !s.is_char_boundary(at) {
+    at -= 1;
+  }
+  at
 }
 
 /// The smallest index `>= at` that starts a character.
 fn ceil_char_boundary(s: &str, mut at: usize) -> usize {
-    while at < s.len() && !s.is_char_boundary(at) {
-        at += 1;
-    }
-    at
+  while at < s.len() && !s.is_char_boundary(at) {
+    at += 1;
+  }
+  at
 }

@@ -34,8 +34,8 @@ use ox_schema::permission::{Effect, Rule};
 /// Whether the user drives the agent or `subagent` spawns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    Primary,
-    Subagent,
+  Primary,
+  Subagent,
 }
 
 /// Which static system layer a built-in agent receives.
@@ -45,40 +45,40 @@ pub enum Mode {
 /// workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemLayer {
-    /// Harness, tool guidance, engineering standards, and mode workflow.
-    Default,
-    /// The read-only file-search contract, also used by the fail-closed fallback.
-    Explore,
-    /// The read-only reviewer's contract and engineering lens.
-    Review,
-    /// The strict Rust code-review lens, built on the reviewer's contract.
-    RustExpert,
-    /// The design direction and review lens, with no implementation workflow.
-    Designer,
+  /// Harness, tool guidance, engineering standards, and mode workflow.
+  Default,
+  /// The read-only file-search contract, also used by the fail-closed fallback.
+  Explore,
+  /// The read-only reviewer's contract and engineering lens.
+  Review,
+  /// The strict Rust code-review lens, built on the reviewer's contract.
+  RustExpert,
+  /// The design direction and review lens, with no implementation workflow.
+  Designer,
 }
 
 /// Which registered tools an agent sees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tools {
-    /// Every registered tool.
-    All,
-    /// Every registered tool except these names.
-    Without(&'static [&'static str]),
-    /// Exactly these names: the agent's complete visible toolset.
-    Only(&'static [&'static str]),
+  /// Every registered tool.
+  All,
+  /// Every registered tool except these names.
+  Without(&'static [&'static str]),
+  /// Exactly these names: the agent's complete visible toolset.
+  Only(&'static [&'static str]),
 }
 
 /// One built-in agent.
 #[derive(Debug)]
 pub struct Agent {
-    pub id: &'static str,
-    pub mode: Mode,
-    /// Selects the static system layer; the text lives in `ox-engine::prompt`.
-    pub system: SystemLayer,
-    pub tools: Tools,
-    /// Static upstream rule set, in evaluation order. Shared by the wire
-    /// surface and the engine; never copied into a second table.
-    pub permissions: &'static [Rule],
+  pub id: &'static str,
+  pub mode: Mode,
+  /// Selects the static system layer; the text lives in `ox-engine::prompt`.
+  pub system: SystemLayer,
+  pub tools: Tools,
+  /// Static upstream rule set, in evaluation order. Shared by the wire
+  /// surface and the engine; never copied into a second table.
+  pub permissions: &'static [Rule],
 }
 
 /// The agent a session uses when none is named.
@@ -120,31 +120,14 @@ pub(crate) const CHILD_EXCLUDED_TOOLS: &[&str] = &["question"];
 /// `question` (no UI watches a child), and every MCP tool, whose side effects
 /// cannot be judged statically. Enforced by registry membership, so a call to
 /// an excluded tool fails as an unknown tool.
-pub(crate) const READ_ONLY_TOOLS: &[&str] = &[
-    "capability_search",
-    "ctx_expand",
-    "ctx_memory",
-    "ctx_note",
-    "ctx_reduce",
-    "ctx_search",
-    "glob",
-    "grep",
-    "read",
-    "skill",
-    "webfetch",
-];
+pub(crate) const READ_ONLY_TOOLS: &[&str] =
+  &["capability_search", "ctx_expand", "ctx_memory", "ctx_note", "ctx_reduce", "ctx_search", "glob", "grep", "read", "skill", "webfetch"];
 
 /// The complete toolset an automation-run child session may use. `Tools::Only`
 /// is an allow-list, not an addition: T8 wiring uses this to derive the
 /// unattended tool registry, so a script cannot reach the whole built-in set.
-pub const AUTOMATION_TOOLS: Tools = Tools::Only(&[
-    "automation_create",
-    "automation_update",
-    "automation_list",
-    "automation_pause",
-    "automation_resume",
-    "automation_delete",
-]);
+pub const AUTOMATION_TOOLS: Tools =
+  Tools::Only(&["automation_create", "automation_update", "automation_list", "automation_pause", "automation_resume", "automation_delete"]);
 
 /// The toolset of the `review` and `rust-expert` agents.
 ///
@@ -157,16 +140,7 @@ pub const AUTOMATION_TOOLS: Tools = Tools::Only(&[
 /// Enforcement is registry membership: `ToolRegistry::only`
 /// (`crates/ox-tools/src/contract.rs`) filters by name, and calling a name
 /// outside this set fails as an unknown tool.
-pub(crate) const REVIEW_TOOLS: &[&str] = &[
-    "capability_search",
-    "ctx_expand",
-    "ctx_search",
-    "glob",
-    "grep",
-    "read",
-    "skill",
-    "webfetch",
-];
+pub(crate) const REVIEW_TOOLS: &[&str] = &["capability_search", "ctx_expand", "ctx_search", "glob", "grep", "read", "skill", "webfetch"];
 
 /// The complete toolset of the `designer` agent.
 ///
@@ -174,79 +148,52 @@ pub(crate) const REVIEW_TOOLS: &[&str] = &[
 /// design system and reference material is enough. The `ctx_*` writers,
 /// `subagent` and `question` are absent (a child has no UI to answer a form),
 /// and no implementation or verification tool is included.
-pub(crate) const DESIGN_TOOLS: &[&str] = &[
-    "capability_search",
-    "ctx_search",
-    "glob",
-    "grep",
-    "read",
-    "skill",
-    "webfetch",
-];
+pub(crate) const DESIGN_TOOLS: &[&str] = &["capability_search", "ctx_search", "glob", "grep", "read", "skill", "webfetch"];
 
 /// Upstream's `Agent.Info.default` rules (`schema/src/agent.ts:38-52`).
-const BASE_RULES: &[(&str, &str, Effect)] = &[
-    ("*", "*", Effect::Allow),
-    ("read", "*.env", Effect::Ask),
-    ("read", "*.env.*", Effect::Ask),
-    ("read", "*.env.example", Effect::Allow),
-];
+const BASE_RULES: &[(&str, &str, Effect)] =
+  &[("*", "*", Effect::Allow), ("read", "*.env", Effect::Ask), ("read", "*.env.*", Effect::Ask), ("read", "*.env.example", Effect::Allow)];
 
 /// Build a rule set once; strings are owned because `Rule` is the wire type
 /// shared with the engine, but this runs only when the static table is first
 /// touched, never per request or per tool call.
 fn rules(entries: &[(&str, &str, Effect)]) -> Vec<Rule> {
-    entries
-        .iter()
-        .map(|&(action, resource, effect)| Rule {
-            action: action.into(),
-            resource: resource.into(),
-            effect,
-        })
-        .collect()
+  entries.iter().map(|&(action, resource, effect)| Rule { action: action.into(), resource: resource.into(), effect }).collect()
 }
 
 fn with_rules(base: &[(&str, &str, Effect)], extra: &[(&str, &str, Effect)]) -> Vec<Rule> {
-    let mut result = rules(base);
-    result.extend(rules(extra));
-    result
+  let mut result = rules(base);
+  result.extend(rules(extra));
+  result
 }
 
 /// The primary agent: upstream's default rules plus `question` (`plugin/agent.ts:56-61`).
-static APEX_RULES: LazyLock<Vec<Rule>> =
-    LazyLock::new(|| with_rules(BASE_RULES, &[("question", "*", Effect::Allow)]));
+static APEX_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| with_rules(BASE_RULES, &[("question", "*", Effect::Allow)]));
 
 /// The general subagent: upstream's default rules minus forms and spawning
 /// children (`plugin/agent.ts:63-72`).
-static GENERAL_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
-    with_rules(
-        BASE_RULES,
-        &[
-            ("question", "*", Effect::Deny),
-            ("subagent", "*", Effect::Deny),
-        ],
-    )
-});
+static GENERAL_RULES: LazyLock<Vec<Rule>> =
+  LazyLock::new(|| with_rules(BASE_RULES, &[("question", "*", Effect::Deny), ("subagent", "*", Effect::Deny)]));
 
 /// Read-only agents: upstream's explore rules (`plugin/agent.ts:74-93`), with
 /// `skill` added for ox's own read-only skill loader. `review`, `rust-expert`
 /// and `designer` use the same permission set; their toolsets are non-mutating
 /// subsets of these capabilities.
 static READ_ONLY_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
-    rules(&[
-        ("*", "*", Effect::Deny),
-        ("grep", "*", Effect::Allow),
-        ("glob", "*", Effect::Allow),
-        ("webfetch", "*", Effect::Allow),
-        ("websearch", "*", Effect::Allow),
-        ("read", "*", Effect::Allow),
-        ("read", "*.env", Effect::Ask),
-        ("read", "*.env.*", Effect::Ask),
-        ("read", "*.env.example", Effect::Allow),
-        ("skill", "*", Effect::Allow),
-        ("subagent", "*", Effect::Deny),
-        ("external_directory", "*", Effect::Allow),
-    ])
+  rules(&[
+    ("*", "*", Effect::Deny),
+    ("grep", "*", Effect::Allow),
+    ("glob", "*", Effect::Allow),
+    ("webfetch", "*", Effect::Allow),
+    ("websearch", "*", Effect::Allow),
+    ("read", "*", Effect::Allow),
+    ("read", "*.env", Effect::Ask),
+    ("read", "*.env.*", Effect::Ask),
+    ("read", "*.env.example", Effect::Allow),
+    ("skill", "*", Effect::Allow),
+    ("subagent", "*", Effect::Deny),
+    ("external_directory", "*", Effect::Allow),
+  ])
 });
 
 /// No rule may ever match for an agent id outside the table.
@@ -254,62 +201,56 @@ static UNKNOWN_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| rules(&[("*", "*", 
 
 /// The built-in agents in display order. The first entry is the default agent.
 static AGENTS: LazyLock<[Agent; 6]> = LazyLock::new(|| {
-    [
-        Agent {
-            id: APEX_ID,
-            mode: Mode::Primary,
-            system: SystemLayer::Default,
-            tools: Tools::All,
-            permissions: &APEX_RULES,
-        },
-        Agent {
-            id: SUBAGENT_AGENT,
-            mode: Mode::Subagent,
-            system: SystemLayer::Default,
-            tools: Tools::Without(CHILD_EXCLUDED_TOOLS),
-            permissions: &GENERAL_RULES,
-        },
-        Agent {
-            id: READ_ONLY_AGENT,
-            mode: Mode::Subagent,
-            system: SystemLayer::Explore,
-            tools: Tools::Only(READ_ONLY_TOOLS),
-            permissions: &READ_ONLY_RULES,
-        },
-        Agent {
-            id: REVIEW_AGENT,
-            mode: Mode::Subagent,
-            system: SystemLayer::Review,
-            tools: Tools::Only(REVIEW_TOOLS),
-            permissions: &READ_ONLY_RULES,
-        },
-        Agent {
-            id: RUST_EXPERT_AGENT,
-            mode: Mode::Subagent,
-            system: SystemLayer::RustExpert,
-            tools: Tools::Only(REVIEW_TOOLS),
-            permissions: &READ_ONLY_RULES,
-        },
-        Agent {
-            id: DESIGNER_AGENT,
-            mode: Mode::Subagent,
-            system: SystemLayer::Designer,
-            tools: Tools::Only(DESIGN_TOOLS),
-            permissions: &READ_ONLY_RULES,
-        },
-    ]
+  [
+    Agent { id: APEX_ID, mode: Mode::Primary, system: SystemLayer::Default, tools: Tools::All, permissions: &APEX_RULES },
+    Agent {
+      id: SUBAGENT_AGENT,
+      mode: Mode::Subagent,
+      system: SystemLayer::Default,
+      tools: Tools::Without(CHILD_EXCLUDED_TOOLS),
+      permissions: &GENERAL_RULES,
+    },
+    Agent {
+      id: READ_ONLY_AGENT,
+      mode: Mode::Subagent,
+      system: SystemLayer::Explore,
+      tools: Tools::Only(READ_ONLY_TOOLS),
+      permissions: &READ_ONLY_RULES,
+    },
+    Agent {
+      id: REVIEW_AGENT,
+      mode: Mode::Subagent,
+      system: SystemLayer::Review,
+      tools: Tools::Only(REVIEW_TOOLS),
+      permissions: &READ_ONLY_RULES,
+    },
+    Agent {
+      id: RUST_EXPERT_AGENT,
+      mode: Mode::Subagent,
+      system: SystemLayer::RustExpert,
+      tools: Tools::Only(REVIEW_TOOLS),
+      permissions: &READ_ONLY_RULES,
+    },
+    Agent {
+      id: DESIGNER_AGENT,
+      mode: Mode::Subagent,
+      system: SystemLayer::Designer,
+      tools: Tools::Only(DESIGN_TOOLS),
+      permissions: &READ_ONLY_RULES,
+    },
+  ]
 });
 
 /// Every built-in agent, in display order.
 #[must_use]
 pub fn all() -> &'static [Agent] {
-    &AGENTS[..]
+  &AGENTS[..]
 }
 
 /// The built-in agent with this id, if any.
 #[must_use]
 pub fn get(id: &str) -> Option<&'static Agent> {
-    AGENTS.iter().find(|agent| agent.id == id)
+  AGENTS.iter().find(|agent| agent.id == id)
 }
 
 /// Look up a built-in agent ignoring outer whitespace and ASCII case.
@@ -318,47 +259,45 @@ pub fn get(id: &str) -> Option<&'static Agent> {
 /// returned record always carries the canonical lowercase [`Agent::id`].
 #[must_use]
 pub fn get_ignore_ascii_case(id: &str) -> Option<&'static Agent> {
-    let trimmed = id.trim();
-    AGENTS
-        .iter()
-        .find(|agent| agent.id.eq_ignore_ascii_case(trimmed))
+  let trimmed = id.trim();
+  AGENTS.iter().find(|agent| agent.id.eq_ignore_ascii_case(trimmed))
 }
 
 /// Whether `id` is a built-in review agent (`review` or `rust-expert`).
 #[must_use]
 pub fn is_review_agent(id: &str) -> bool {
-    matches!(id, REVIEW_AGENT | RUST_EXPERT_AGENT)
+  matches!(id, REVIEW_AGENT | RUST_EXPERT_AGENT)
 }
 
 /// The static rules for an agent id, or a deny-all rule set for an unknown id.
 /// This is the single source consumed by both `agent.list` and the engine.
 #[must_use]
 pub fn permissions(id: &str) -> &'static [Rule] {
-    get(id).map_or(&UNKNOWN_RULES[..], |agent| agent.permissions)
+  get(id).map_or(&UNKNOWN_RULES[..], |agent| agent.permissions)
 }
 
 /// The agent a session uses when none is named (`apex`).
 #[must_use]
 pub fn default_agent() -> &'static Agent {
-    // The table's first entry is the default agent.
-    &AGENTS[0]
+  // The table's first entry is the default agent.
+  &AGENTS[0]
 }
 
 /// The agent a `subagent` child uses by default (`general`).
 #[must_use]
 pub fn subagent_default() -> &'static Agent {
-    builtin(SUBAGENT_AGENT)
+  builtin(SUBAGENT_AGENT)
 }
 
 /// The read-only subagent (`explore`).
 #[must_use]
 pub fn read_only() -> &'static Agent {
-    builtin(READ_ONLY_AGENT)
+  builtin(READ_ONLY_AGENT)
 }
 
 /// Look up an id the table is known to contain.
 fn builtin(id: &str) -> &'static Agent {
-    get(id).expect("the built-in agent table always contains its named ids")
+  get(id).expect("the built-in agent table always contains its named ids")
 }
 
 #[cfg(test)]

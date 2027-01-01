@@ -28,112 +28,102 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryMode {
-    /// The default: memories are injected and extractions promoted.
-    #[default]
-    On,
-    /// The session is memory-blind: nothing injected, nothing promoted.
-    Off,
+  /// The default: memories are injected and extractions promoted.
+  #[default]
+  On,
+  /// The session is memory-blind: nothing injected, nothing promoted.
+  Off,
 }
 
 impl MemoryMode {
-    /// Whether memory takes part in this session at all.
-    #[must_use]
-    pub fn is_on(self) -> bool {
-        matches!(self, Self::On)
-    }
+  /// Whether memory takes part in this session at all.
+  #[must_use]
+  pub fn is_on(self) -> bool {
+    matches!(self, Self::On)
+  }
 
-    /// Parse the wire/CLI spelling (`on` / `off`, case-insensitive).
-    #[must_use]
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "on" => Some(Self::On),
-            "off" => Some(Self::Off),
-            _ => None,
-        }
+  /// Parse the wire/CLI spelling (`on` / `off`, case-insensitive).
+  #[must_use]
+  pub fn parse(text: &str) -> Option<Self> {
+    match text.trim().to_ascii_lowercase().as_str() {
+      "on" => Some(Self::On),
+      "off" => Some(Self::Off),
+      _ => None,
     }
+  }
 
-    /// The wire spelling.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::On => "on",
-            Self::Off => "off",
-        }
+  /// The wire spelling.
+  #[must_use]
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::On => "on",
+      Self::Off => "off",
     }
+  }
 }
 
 /// Why a session's historian extractions are not promoted to memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Withheld {
-    /// The user switched memory off for the session.
-    MemoryOff,
-    /// The session carries external content ([`crate::mctx::taint`]).
-    Tainted,
+  /// The user switched memory off for the session.
+  MemoryOff,
+  /// The session carries external content ([`crate::mctx::taint`]).
+  Tainted,
 }
 
 impl Withheld {
-    /// The reason as it reads in a log line.
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::MemoryOff => "session memory is off",
-            Self::Tainted => "session carries external content",
-        }
+  /// The reason as it reads in a log line.
+  pub(crate) fn as_str(self) -> &'static str {
+    match self {
+      Self::MemoryOff => "session memory is off",
+      Self::Tainted => "session carries external content",
     }
+  }
 }
 
 /// Set the session's switch. `On` deletes the row (the default is implicit),
 /// `Off` writes it; both are idempotent.
 pub async fn set(db: &Db, session_id: &str, mode: MemoryMode) -> Result<()> {
-    let key = ox_schema::support::memory_mode_key(session_id);
-    let conn = db.acquire_write().await?;
-    match mode {
-        MemoryMode::On => {
-            conn.execute("DELETE FROM kv WHERE key = ?1", [key.as_str()])
-                .await
-                .with_context(|| format!("switch memory on for session {session_id}"))?;
-        }
-        MemoryMode::Off => {
-            let now = now_millis();
-            conn.execute(
-                "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = ?3",
-                (key.as_str(), MemoryMode::Off.as_str(), now),
-            )
-            .await
-            .with_context(|| format!("switch memory off for session {session_id}"))?;
-        }
+  let key = ox_schema::support::memory_mode_key(session_id);
+  let conn = db.acquire_write().await?;
+  match mode {
+    MemoryMode::On => {
+      conn
+        .execute("DELETE FROM kv WHERE key = ?1", [key.as_str()])
+        .await
+        .with_context(|| format!("switch memory on for session {session_id}"))?;
     }
-    Ok(())
+    MemoryMode::Off => {
+      let now = now_millis();
+      conn
+        .execute(
+          "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = ?3",
+          (key.as_str(), MemoryMode::Off.as_str(), now),
+        )
+        .await
+        .with_context(|| format!("switch memory off for session {session_id}"))?;
+    }
+  }
+  Ok(())
 }
 
 /// The session's switch (`On` when no row exists).
 pub async fn mode_of(db: &Db, session_id: &str) -> Result<MemoryMode> {
-    let conn = db.acquire().await?;
-    let mut stmt = conn
-        .prepare("SELECT 1 FROM kv WHERE key = ?1")
-        .await
-        .context("read session memory mode")?;
-    let row = optional(
-        &mut stmt,
-        [ox_schema::support::memory_mode_key(session_id).as_str()],
-    )
-    .await
-    .context("read session memory mode")?;
-    Ok(if row.is_some() {
-        MemoryMode::Off
-    } else {
-        MemoryMode::On
-    })
+  let conn = db.acquire().await?;
+  let mut stmt = conn.prepare("SELECT 1 FROM kv WHERE key = ?1").await.context("read session memory mode")?;
+  let row = optional(&mut stmt, [ox_schema::support::memory_mode_key(session_id).as_str()]).await.context("read session memory mode")?;
+  Ok(if row.is_some() { MemoryMode::Off } else { MemoryMode::On })
 }
 
 /// Whether the session's extractions may become memory, and if not, why.
 /// The switch is checked first: it is the user's explicit word.
 pub(crate) async fn promotion_withheld(db: &Db, session_id: &str) -> Result<Option<Withheld>> {
-    if !mode_of(db, session_id).await?.is_on() {
-        return Ok(Some(Withheld::MemoryOff));
-    }
-    if crate::mctx::taint::is_tainted(db, session_id).await? {
-        return Ok(Some(Withheld::Tainted));
-    }
-    Ok(None)
+  if !mode_of(db, session_id).await?.is_on() {
+    return Ok(Some(Withheld::MemoryOff));
+  }
+  if crate::mctx::taint::is_tainted(db, session_id).await? {
+    return Ok(Some(Withheld::Tainted));
+  }
+  Ok(None)
 }

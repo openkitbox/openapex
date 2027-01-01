@@ -60,9 +60,9 @@ const KEEPALIVE_RETRIES: u32 = 3;
 /// legitimately stay silent for minutes, and keepalive judges the network,
 /// not the model.
 pub fn http_client() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .tcp_keepalive(KEEPALIVE_IDLE)
-        .tcp_keepalive_interval(KEEPALIVE_INTERVAL)
-        .tcp_keepalive_retries(KEEPALIVE_RETRIES)
+  reqwest::Client::builder()
+    .user_agent(USER_AGENT)
+    .tcp_keepalive(KEEPALIVE_IDLE)
+    .tcp_keepalive_interval(KEEPALIVE_INTERVAL)
+    .tcp_keepalive_retries(KEEPALIVE_RETRIES)
 }

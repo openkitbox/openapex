@@ -24,8 +24,7 @@ const SYSTEM_REMINDER_TAG_PATTERN: &str = r"(?i)<(\s*/?\s*system[-_]reminder)";
 
 /// Literal pattern only: compile failure is a programmer bug, not a runtime
 /// input error.
-static SYSTEM_REMINDER_TAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(SYSTEM_REMINDER_TAG_PATTERN).expect("system-reminder tag regex"));
+static SYSTEM_REMINDER_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(SYSTEM_REMINDER_TAG_PATTERN).expect("system-reminder tag regex"));
 
 /// HTML-escape the leading `<` of every `system-reminder` tag in `content`, so
 /// untrusted text cannot break out of or forge harness framing.
@@ -33,5 +32,5 @@ static SYSTEM_REMINDER_TAG: LazyLock<Regex> =
 /// Content without such a tag is returned borrowed and byte-identical:
 /// `replace_all` allocates only on a match, so the common case stays zero-copy.
 pub fn neutralize_reminder_tags(content: &str) -> Cow<'_, str> {
-    SYSTEM_REMINDER_TAG.replace_all(content, "&lt;$1")
+  SYSTEM_REMINDER_TAG.replace_all(content, "&lt;$1")
 }

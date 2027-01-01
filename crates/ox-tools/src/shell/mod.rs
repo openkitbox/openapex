@@ -39,10 +39,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{
-    fail, object_param, ok_text, optional_bool, optional_nonneg_int, optional_str, param,
-    required_str, resolve_path,
-};
+use super::{fail, object_param, ok_text, optional_bool, optional_nonneg_int, optional_str, param, required_str, resolve_path};
 
 /// Upstream `ShellTool.DEFAULT_TIMEOUT_MS`.
 pub const DEFAULT_TIMEOUT_MS: u64 = 2 * 60 * 1_000;
@@ -54,7 +51,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 2 * 60 * 1_000;
 /// foreground run keeps the default.
 #[must_use]
 pub fn default_timeout_ms(owned: bool) -> u64 {
-    if owned { 0 } else { DEFAULT_TIMEOUT_MS }
+  if owned { 0 } else { DEFAULT_TIMEOUT_MS }
 }
 
 /// How long `run` observes before handing back an owned session.
@@ -70,237 +67,190 @@ pub(crate) const MAX_BYTES: usize = 50 * 1024;
 const BACKGROUND_INSTRUCTION: &str = "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes.";
 
 pub struct ShellTool {
-    /// Live sessions started by `run`, shared with the `/api/shell` handlers.
-    sessions: Arc<sessions::ShellSessions>,
-    /// Optional completion delivery; background runs fail closed without it.
-    completion: Option<completion::SessionSink>,
-    /// Optional job registry a blocking foreground run registers in.
-    jobs: Option<Arc<Jobs>>,
+  /// Live sessions started by `run`, shared with the `/api/shell` handlers.
+  sessions: Arc<sessions::ShellSessions>,
+  /// Optional completion delivery; background runs fail closed without it.
+  completion: Option<completion::SessionSink>,
+  /// Optional job registry a blocking foreground run registers in.
+  jobs: Option<Arc<Jobs>>,
 }
 
 impl ShellTool {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            sessions: Arc::new(sessions::ShellSessions::new()),
-            completion: None,
-            jobs: None,
-        }
-    }
+  #[must_use]
+  pub fn new() -> Self {
+    Self { sessions: Arc::new(sessions::ShellSessions::new()), completion: None, jobs: None }
+  }
 
-    /// A shell tool over a caller-provided session table, so a test can
-    /// inspect the sessions it started.
-    pub fn with_sessions(sessions: Arc<sessions::ShellSessions>) -> Self {
-        Self {
-            sessions,
-            completion: None,
-            jobs: None,
-        }
-    }
+  /// A shell tool over a caller-provided session table, so a test can
+  /// inspect the sessions it started.
+  pub fn with_sessions(sessions: Arc<sessions::ShellSessions>) -> Self {
+    Self { sessions, completion: None, jobs: None }
+  }
 
-    /// Install the sink background runs report their terminal state through.
-    pub fn with_completion(mut self, completion: completion::SessionSink) -> Self {
-        self.completion = Some(completion);
-        self
-    }
+  /// Install the sink background runs report their terminal state through.
+  pub fn with_completion(mut self, completion: completion::SessionSink) -> Self {
+    self.completion = Some(completion);
+    self
+  }
 
-    /// Install the job registry `session.background` uses to hand a blocking
-    /// foreground run to the background. Only runs that also have a
-    /// completion sink register, so a backgrounded run is always notified.
-    pub fn with_jobs(mut self, jobs: Arc<Jobs>) -> Self {
-        self.jobs = Some(jobs);
-        self
-    }
+  /// Install the job registry `session.background` uses to hand a blocking
+  /// foreground run to the background. Only runs that also have a
+  /// completion sink register, so a backgrounded run is always notified.
+  pub fn with_jobs(mut self, jobs: Arc<Jobs>) -> Self {
+    self.jobs = Some(jobs);
+    self
+  }
 }
 
 impl Default for ShellTool {
-    fn default() -> Self {
-        Self::new()
-    }
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl Tool for ShellTool {
-    fn owes_wakeup(&self, session: &str) -> bool {
-        self.sessions.owes_wakeup(session)
-    }
-    fn name(&self) -> &str {
-        "shell"
-    }
+  fn owes_wakeup(&self, session: &str) -> bool {
+    self.sessions.owes_wakeup(session)
+  }
+  fn name(&self) -> &str {
+    "shell"
+  }
 
-    fn definition(&self) -> ToolDef {
-        let mut lines = vec!["Execute a shell command and return its output.".to_owned()];
-        lines.push(format!(
-            "Commands run on {} using {}.",
-            os_name(),
-            self.sessions.shell_name()
-        ));
-        lines.push("Quote file paths containing spaces or special characters.".to_owned());
-        lines.push("Prefer dedicated tools over shell commands when possible, except content search, which uses `rg`.".to_owned());
-        lines.push(
-            "When output is large, the full result is saved to a file and a truncated preview is returned."
-                .to_owned(),
-        );
-        lines.push(
-            "Rely on automatic truncation unless filtering the output is more useful.".to_owned(),
-        );
-        lines.push(
-            "Commands accept an optional timeout; a command handed back at once (yield_time_ms=0) has no timeout by default."
-                .to_owned(),
-        );
-        if self.completion.is_some() {
-            lines.push(
+  fn definition(&self) -> ToolDef {
+    let mut lines = vec!["Execute a shell command and return its output.".to_owned()];
+    lines.push(format!("Commands run on {} using {}.", os_name(), self.sessions.shell_name()));
+    lines.push("Quote file paths containing spaces or special characters.".to_owned());
+    lines.push("Prefer dedicated tools over shell commands when possible, except content search, which uses `rg`.".to_owned());
+    lines.push("When output is large, the full result is saved to a file and a truncated preview is returned.".to_owned());
+    lines.push("Rely on automatic truncation unless filtering the output is more useful.".to_owned());
+    lines
+      .push("Commands accept an optional timeout; a command handed back at once (yield_time_ms=0) has no timeout by default.".to_owned());
+    if self.completion.is_some() {
+      lines.push(
                 "Pass yield_time_ms=0 to return at once with an owned session and be notified when the command completes; that is this tool's only way to run a command in the background."
                     .to_owned(),
             );
-        } else {
-            lines.push(
+    } else {
+      lines.push(
                 "Passing yield_time_ms=0 is unavailable in this runtime (no completion notifications); use a foreground command or an existing session."
                     .to_owned(),
             );
-        }
-        lines.push(
-            "When to use: run builds, tests, formatters, and version control, or any command no dedicated tool covers."
-                .to_owned(),
-        );
-        lines.push(
+    }
+    lines.push("When to use: run builds, tests, formatters, and version control, or any command no dedicated tool covers.".to_owned());
+    lines.push(
             "When NOT to use: read, write, edit, glob, or grep a file (each has a dedicated tool), print a file with cat, or search text with grep (use `rg`). Never detach with &, nohup, or setsid; pass yield_time_ms=0 instead."
                 .to_owned(),
         );
-        ToolDef::function(
-            "shell",
-            lines.join(" "),
-            object_param(
-                vec![
-                    (
-                        "action",
-                        json!({
-                            "type": "string",
-                            "enum": ["run", "interact", "stop"],
-                            "description": "run starts a command; interact observes an owned session; stop terminates one. Defaults to run.",
-                        }),
-                    ),
-                    (
-                        "command",
-                        param(
-                            "string",
-                            "Shell command string to execute. Required for action=run.",
-                        ),
-                    ),
-                    (
-                        "workdir",
-                        param(
-                            "string",
-                            "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
-                        ),
-                    ),
-                    (
-                        "timeout",
-                        super::int_param(
-                            0,
-                            "Timeout in milliseconds for the whole session. Set to 0 to disable the timeout. Defaults to 120000 for foreground commands and to 0 (no timeout) for a command that returns at once (yield_time_ms=0). A foreground command that outlives its yield window and moves to the background loses its timeout and runs until it exits or is stopped.",
-                        ),
-                    ),
-                    (
-                        "yield_time_ms",
-                        super::int_param(
-                            0,
-                            "How long to observe before returning. For run, defaults to 30000; 0 returns an owned session at once (background). For interact, defaults to 5000.",
-                        ),
-                    ),
-                    (
-                        "session_id",
-                        param(
-                            "string",
-                            "Owned session handle returned by an earlier run or interact. Required for action=interact and action=stop.",
-                        ),
-                    ),
-                    (
-                        "cursor",
-                        super::int_param(
-                            0,
-                            "Byte offset to read output from for action=interact. Defaults to 0, which returns the whole retained tail.",
-                        ),
-                    ),
-                    (
-                        "force",
-                        param(
-                            "boolean",
-                            "For action=stop, terminate immediately instead of asking the process to exit. Defaults to false.",
-                        ),
-                    ),
-                ],
-                &[],
+    ToolDef::function(
+      "shell",
+      lines.join(" "),
+      object_param(
+        vec![
+          (
+            "action",
+            json!({
+                "type": "string",
+                "enum": ["run", "interact", "stop"],
+                "description": "run starts a command; interact observes an owned session; stop terminates one. Defaults to run.",
+            }),
+          ),
+          ("command", param("string", "Shell command string to execute. Required for action=run.")),
+          (
+            "workdir",
+            param(
+              "string",
+              "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
             ),
-        )
-    }
+          ),
+          (
+            "timeout",
+            super::int_param(
+              0,
+              "Timeout in milliseconds for the whole session. Set to 0 to disable the timeout. Defaults to 120000 for foreground commands and to 0 (no timeout) for a command that returns at once (yield_time_ms=0). A foreground command that outlives its yield window and moves to the background loses its timeout and runs until it exits or is stopped.",
+            ),
+          ),
+          (
+            "yield_time_ms",
+            super::int_param(
+              0,
+              "How long to observe before returning. For run, defaults to 30000; 0 returns an owned session at once (background). For interact, defaults to 5000.",
+            ),
+          ),
+          (
+            "session_id",
+            param("string", "Owned session handle returned by an earlier run or interact. Required for action=interact and action=stop."),
+          ),
+          (
+            "cursor",
+            super::int_param(
+              0,
+              "Byte offset to read output from for action=interact. Defaults to 0, which returns the whole retained tail.",
+            ),
+          ),
+          ("force", param("boolean", "For action=stop, terminate immediately instead of asking the process to exit. Defaults to false.")),
+        ],
+        &[],
+      ),
+    )
+  }
 
-    fn execute(
-        &self,
-        ctx: ToolContext,
-        input: Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = ToolOutput> + Send + '_>> {
-        Box::pin(async move { run(self, &ctx, &input).await })
-    }
+  fn execute(&self, ctx: ToolContext, input: Value) -> std::pin::Pin<Box<dyn Future<Output = ToolOutput> + Send + '_>> {
+    Box::pin(async move { run(self, &ctx, &input).await })
+  }
 }
 
 fn os_name() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "macOS"
-    } else if cfg!(target_os = "windows") {
-        "Windows"
-    } else if cfg!(target_os = "linux") {
-        "Linux"
-    } else {
-        "the host OS"
-    }
+  if cfg!(target_os = "macos") {
+    "macOS"
+  } else if cfg!(target_os = "windows") {
+    "Windows"
+  } else if cfg!(target_os = "linux") {
+    "Linux"
+  } else {
+    "the host OS"
+  }
 }
 
 /// The `shell` action (upstream splits these across `shell` and
 /// `write_stdin`; one tool with a discriminator keeps the schema flat).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
-    Run,
-    Interact,
-    Stop,
+  Run,
+  Interact,
+  Stop,
 }
 
 fn action_of(input: &Value) -> Result<Action, ToolOutput> {
-    match input.get("action") {
-        None | Some(Value::Null) => Ok(Action::Run),
-        Some(Value::String(action)) => match action.as_str() {
-            "run" => Ok(Action::Run),
-            "interact" => Ok(Action::Interact),
-            "stop" => Ok(Action::Stop),
-            other => Err(super::invalid_arguments(
-                "shell",
-                &[(
-                    "action",
-                    format!("Expected one of \"run\" | \"interact\" | \"stop\", got \"{other}\""),
-                )],
-                input,
-            )),
-        },
-        Some(other) => Err(super::invalid_arguments(
-            "shell",
-            &[(
-                "action",
-                format!("Expected one of \"run\" | \"interact\" | \"stop\", got {other}"),
-            )],
-            input,
-        )),
-    }
+  match input.get("action") {
+    None | Some(Value::Null) => Ok(Action::Run),
+    Some(Value::String(action)) => match action.as_str() {
+      "run" => Ok(Action::Run),
+      "interact" => Ok(Action::Interact),
+      "stop" => Ok(Action::Stop),
+      other => Err(super::invalid_arguments(
+        "shell",
+        &[("action", format!("Expected one of \"run\" | \"interact\" | \"stop\", got \"{other}\""))],
+        input,
+      )),
+    },
+    Some(other) => Err(super::invalid_arguments(
+      "shell",
+      &[("action", format!("Expected one of \"run\" | \"interact\" | \"stop\", got {other}"))],
+      input,
+    )),
+  }
 }
 
 async fn run(tool: &ShellTool, ctx: &ToolContext, input: &Value) -> ToolOutput {
-    let action = match action_of(input) {
-        Ok(action) => action,
-        Err(output) => return output,
-    };
-    match action {
-        Action::Run => run_command(tool, ctx, input).await,
-        Action::Interact => interact(tool, input).await,
-        Action::Stop => stop(tool, input).await,
-    }
+  let action = match action_of(input) {
+    Ok(action) => action,
+    Err(output) => return output,
+  };
+  match action {
+    Action::Run => run_command(tool, ctx, input).await,
+    Action::Interact => interact(tool, input).await,
+    Action::Stop => stop(tool, input).await,
+  }
 }
 
 /// Start one command. Fast commands settle inside the yield window and return
@@ -308,428 +258,367 @@ async fn run(tool: &ShellTool, ctx: &ToolContext, input: &Value) -> ToolOutput {
 /// when `session.background` releases its job) returns its `session_id` and
 /// keeps running in the background.
 async fn run_command(tool: &ShellTool, ctx: &ToolContext, input: &Value) -> ToolOutput {
-    let command = match required_str("shell", input, "command") {
-        Ok(command) => command,
-        Err(output) => return output,
-    };
-    let workdir = match optional_str("shell", input, "workdir") {
-        Ok(workdir) => workdir,
-        Err(output) => return output,
-    };
-    let timeout = match optional_nonneg_int("shell", input, "timeout") {
-        Ok(value) => value,
-        Err(output) => return output,
-    };
-    // `background` was a parameter before the session model replaced it with a
-    // zero yield window. The schema no longer offers it, so a call that still
-    // sends it is answered with what to use instead of being run in the
-    // foreground for its whole yield window.
-    if let Some(sent) = input.get("background").filter(|value| !value.is_null()) {
-        return super::invalid_arguments(
-            "shell",
-            &[(
-                "background",
-                format!("Not a parameter; pass yield_time_ms=0 instead (got {sent})"),
-            )],
-            input,
-        );
-    }
-    // A zero yield window hands the run back as an owned session at once; any
-    // other value waits out the window.
-    let yield_ms = match optional_nonneg_int("shell", input, "yield_time_ms") {
-        Ok(value) => value.unwrap_or(DEFAULT_YIELD_MS),
-        Err(output) => return output,
-    };
-    // Upstream prepare() failures and spawn failures are both wrapped by the
-    // execute mapError, so the model only sees the generic message.
-    let wrap = |_cause: String| fail(format!("Unable to execute command: {command}"));
-    let workdir: PathBuf = match workdir {
-        Some(workdir) => {
-            let absolute = resolve_path(&ctx.directory, workdir);
-            match std::fs::metadata(&absolute) {
-                Err(_) => {
-                    return wrap(format!(
-                        "Working directory does not exist: {}",
-                        absolute.display()
-                    ));
-                }
-                Ok(metadata) if !metadata.is_dir() => {
-                    return wrap(format!(
-                        "Working directory is not a directory: {}",
-                        absolute.display()
-                    ));
-                }
-                Ok(_) => absolute,
-            }
+  let command = match required_str("shell", input, "command") {
+    Ok(command) => command,
+    Err(output) => return output,
+  };
+  let workdir = match optional_str("shell", input, "workdir") {
+    Ok(workdir) => workdir,
+    Err(output) => return output,
+  };
+  let timeout = match optional_nonneg_int("shell", input, "timeout") {
+    Ok(value) => value,
+    Err(output) => return output,
+  };
+  // `background` was a parameter before the session model replaced it with a
+  // zero yield window. The schema no longer offers it, so a call that still
+  // sends it is answered with what to use instead of being run in the
+  // foreground for its whole yield window.
+  if let Some(sent) = input.get("background").filter(|value| !value.is_null()) {
+    return super::invalid_arguments(
+      "shell",
+      &[("background", format!("Not a parameter; pass yield_time_ms=0 instead (got {sent})"))],
+      input,
+    );
+  }
+  // A zero yield window hands the run back as an owned session at once; any
+  // other value waits out the window.
+  let yield_ms = match optional_nonneg_int("shell", input, "yield_time_ms") {
+    Ok(value) => value.unwrap_or(DEFAULT_YIELD_MS),
+    Err(output) => return output,
+  };
+  // Upstream prepare() failures and spawn failures are both wrapped by the
+  // execute mapError, so the model only sees the generic message.
+  let wrap = |_cause: String| fail(format!("Unable to execute command: {command}"));
+  let workdir: PathBuf = match workdir {
+    Some(workdir) => {
+      let absolute = resolve_path(&ctx.directory, workdir);
+      match std::fs::metadata(&absolute) {
+        Err(_) => {
+          return wrap(format!("Working directory does not exist: {}", absolute.display()));
         }
-        None => ctx.directory.clone(),
-    };
-    let timeout_ms = timeout.unwrap_or_else(|| default_timeout_ms(yield_ms == 0));
-    if yield_ms == 0 && tool.completion.is_none() {
-        return fail(
-            "Background shell completion notification is unavailable; run in the foreground or configure a completion sink.".to_owned(),
-        );
-    }
-    // Every owned run carries the sink. A run handed back at once is armed
-    // from the start; a foreground run is gated until `hand_back`, so a
-    // command that settles inside its window returns inline and never
-    // notifies, while one that overflows is notified exactly once.
-    let completion = tool.completion.as_ref().map(|sink| {
-        let sink = Arc::clone(sink);
-        let session_id = ctx.session_id.clone();
-        Arc::new(move |completion| sink(&session_id, completion)) as sessions::CompletionCallback
-    });
-    let foreground = yield_ms > 0;
-    let session = match tool.sessions.spawn(sessions::SpawnRequest {
-        command: command.to_owned(),
-        cwd: workdir,
-        // Upstream keeps foreground model commands alive while the call's
-        // timeout moves them to the background. The session deadline remains
-        // for the no-sink fail-closed path and for explicit background runs.
-        timeout_ms: Some(timeout_ms)
-            .filter(|timeout| *timeout > 0)
-            .filter(|_| !(foreground && tool.completion.is_some())),
-        completion,
-        foreground,
-        owner: Some(sessions::Owner {
-            session_id: ctx.session_id.clone(),
-            directory: ctx.directory.to_string_lossy().into_owned(),
-        }),
-        metadata: Record::new(),
-    }) {
-        Ok(session) => session,
-        Err(_) => return wrap("spawn failed".to_owned()),
-    };
-    let event_directory = ctx.directory.to_string_lossy().into_owned();
-    let job_generation = if yield_ms == 0 {
-        tool.jobs.as_ref().map(|jobs| {
-            register_shell_job(jobs, &session, &ctx.session_id, command, &event_directory)
-        })
-    } else {
-        None
-    };
-    // A foreground run that can be notified blocks its session as a job, so
-    // `session.background` can end the window early (upstream `jobs.block`,
-    // titled with the command the model sent).
-    let guard = match &tool.jobs {
-        Some(jobs) if yield_ms > 0 && tool.completion.is_some() => {
-            Some(jobs.block(&session.id, "shell", command, &ctx.session_id))
+        Ok(metadata) if !metadata.is_dir() => {
+          return wrap(format!("Working directory is not a directory: {}", absolute.display()));
         }
-        _ => None,
+        Ok(_) => absolute,
+      }
+    }
+    None => ctx.directory.clone(),
+  };
+  let timeout_ms = timeout.unwrap_or_else(|| default_timeout_ms(yield_ms == 0));
+  if yield_ms == 0 && tool.completion.is_none() {
+    return fail(
+      "Background shell completion notification is unavailable; run in the foreground or configure a completion sink.".to_owned(),
+    );
+  }
+  // Every owned run carries the sink. A run handed back at once is armed
+  // from the start; a foreground run is gated until `hand_back`, so a
+  // command that settles inside its window returns inline and never
+  // notifies, while one that overflows is notified exactly once.
+  let completion = tool.completion.as_ref().map(|sink| {
+    let sink = Arc::clone(sink);
+    let session_id = ctx.session_id.clone();
+    Arc::new(move |completion| sink(&session_id, completion)) as sessions::CompletionCallback
+  });
+  let foreground = yield_ms > 0;
+  let session = match tool.sessions.spawn(sessions::SpawnRequest {
+    command: command.to_owned(),
+    cwd: workdir,
+    // Upstream keeps foreground model commands alive while the call's
+    // timeout moves them to the background. The session deadline remains
+    // for the no-sink fail-closed path and for explicit background runs.
+    timeout_ms: Some(timeout_ms).filter(|timeout| *timeout > 0).filter(|_| !(foreground && tool.completion.is_some())),
+    completion,
+    foreground,
+    owner: Some(sessions::Owner { session_id: ctx.session_id.clone(), directory: ctx.directory.to_string_lossy().into_owned() }),
+    metadata: Record::new(),
+  }) {
+    Ok(session) => session,
+    Err(_) => return wrap("spawn failed".to_owned()),
+  };
+  let event_directory = ctx.directory.to_string_lossy().into_owned();
+  let job_generation = if yield_ms == 0 {
+    tool.jobs.as_ref().map(|jobs| register_shell_job(jobs, &session, &ctx.session_id, command, &event_directory))
+  } else {
+    None
+  };
+  // A foreground run that can be notified blocks its session as a job, so
+  // `session.background` can end the window early (upstream `jobs.block`,
+  // titled with the command the model sent).
+  let guard = match &tool.jobs {
+    Some(jobs) if yield_ms > 0 && tool.completion.is_some() => Some(jobs.block(&session.id, "shell", command, &ctx.session_id)),
+    _ => None,
+  };
+  // Wait for the yield window, an interruption, a fast exit, or a
+  // user-requested background; the last one takes the overflow path below.
+  if yield_ms > 0 {
+    let backgrounded = async {
+      match &guard {
+        Some(guard) => guard.backgrounded().await,
+        None => std::future::pending::<()>().await,
+      }
     };
-    // Wait for the yield window, an interruption, a fast exit, or a
-    // user-requested background; the last one takes the overflow path below.
-    if yield_ms > 0 {
-        let backgrounded = async {
-            match &guard {
-                Some(guard) => guard.backgrounded().await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let timed_out = async {
-            if tool.completion.is_some() && timeout_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        tokio::select! {
-            _ = session.wait_settled(Duration::from_millis(yield_ms)) => {}
-            () = ctx.cancellation.cancelled() => {}
-            () = backgrounded => {}
-            () = timed_out => {}
-        }
+    let timed_out = async {
+      if tool.completion.is_some() && timeout_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+      } else {
+        std::future::pending::<()>().await;
+      }
+    };
+    tokio::select! {
+        _ = session.wait_settled(Duration::from_millis(yield_ms)) => {}
+        () = ctx.cancellation.cancelled() => {}
+        () = backgrounded => {}
+        () = timed_out => {}
     }
-    if ctx.cancellation.is_cancelled() {
-        session.stop(true).await;
-        if let Some(generation) = job_generation
-            && let Some(jobs) = &tool.jobs
-        {
-            jobs.complete(
-                &session.id,
-                generation.generation,
-                crate::jobs::JobStatus::Cancelled,
-                None,
-            );
-        }
-        return wrap("command cancelled".to_owned());
-    }
-    if yield_ms == 0 {
-        // Handed back at once, whatever the process has done since: the
-        // completion notice carries the outcome, so this response must not
-        // also carry it (upstream `backgroundResult`).
-        return background_result(&session.id);
-    }
-    // Past the window: settle the hand-back race under the session's gate. A
-    // run that settled first is returned inline (and never notifies); one
-    // still running becomes a background job whose settle notifies once.
-    // Without a sink there is nothing to notify through, so the run stays an
-    // `interact`-addressed session.
-    if tool.completion.is_some() && session.hand_back() == sessions::HandBack::Background {
-        if let Some(jobs) = &tool.jobs {
-            register_shell_job(jobs, &session, &ctx.session_id, command, &event_directory);
-        }
-        return background_result(&session.id);
-    }
-    let (page, exit) = session.poll(0, usize::MAX);
+  }
+  if ctx.cancellation.is_cancelled() {
+    session.stop(true).await;
     if let Some(generation) = job_generation
-        && let Some(jobs) = &tool.jobs
+      && let Some(jobs) = &tool.jobs
     {
-        let status = match exit.status {
-            Some(sessions::Status::Killed) => crate::jobs::JobStatus::Cancelled,
-            _ => crate::jobs::JobStatus::Completed,
-        };
-        jobs.complete(&session.id, generation.generation, status, None);
+      jobs.complete(&session.id, generation.generation, crate::jobs::JobStatus::Cancelled, None);
     }
-    if exit
-        .status
-        .is_some_and(|status| status != sessions::Status::Running)
-    {
-        // Settled: this is the ordinary one-shot result; the model reads the
-        // same capture the paged output serves.
-        return settled_output(&session.id, timeout_ms, &page.output, exit).with_metadata(json!({
-            "status": "completed",
-            "shellID": session.id,
-            "truncated": false,
-            "exit": exit.code,
-        }));
+    return wrap("command cancelled".to_owned());
+  }
+  if yield_ms == 0 {
+    // Handed back at once, whatever the process has done since: the
+    // completion notice carries the outcome, so this response must not
+    // also carry it (upstream `backgroundResult`).
+    return background_result(&session.id);
+  }
+  // Past the window: settle the hand-back race under the session's gate. A
+  // run that settled first is returned inline (and never notifies); one
+  // still running becomes a background job whose settle notifies once.
+  // Without a sink there is nothing to notify through, so the run stays an
+  // `interact`-addressed session.
+  if tool.completion.is_some() && session.hand_back() == sessions::HandBack::Background {
+    if let Some(jobs) = &tool.jobs {
+      register_shell_job(jobs, &session, &ctx.session_id, command, &event_directory);
     }
-    // Still running and no sink to notify through: hand the model an owned
-    // handle to observe with `interact`; its timeout still applies.
-    let tail = truncate_for_model(&page.output);
-    let mut text = if tail.is_empty() {
-        "(no output yet)".to_owned()
-    } else {
-        tail
+    return background_result(&session.id);
+  }
+  let (page, exit) = session.poll(0, usize::MAX);
+  if let Some(generation) = job_generation
+    && let Some(jobs) = &tool.jobs
+  {
+    let status = match exit.status {
+      Some(sessions::Status::Killed) => crate::jobs::JobStatus::Cancelled,
+      _ => crate::jobs::JobStatus::Completed,
     };
-    text.push_str(&format!(
-        "\n\nCommand is still running as shell session {}. Call shell with \
+    jobs.complete(&session.id, generation.generation, status, None);
+  }
+  if exit.status.is_some_and(|status| status != sessions::Status::Running) {
+    // Settled: this is the ordinary one-shot result; the model reads the
+    // same capture the paged output serves.
+    return settled_output(&session.id, timeout_ms, &page.output, exit).with_metadata(json!({
+        "status": "completed",
+        "shellID": session.id,
+        "truncated": false,
+        "exit": exit.code,
+    }));
+  }
+  // Still running and no sink to notify through: hand the model an owned
+  // handle to observe with `interact`; its timeout still applies.
+  let tail = truncate_for_model(&page.output);
+  let mut text = if tail.is_empty() { "(no output yet)".to_owned() } else { tail };
+  text.push_str(&format!(
+    "\n\nCommand is still running as shell session {}. Call shell with \
          action=\"interact\" and session_id={} to observe it, or action=\"stop\" to \
          terminate it. Do not start the same command again.",
-        session.id, session.id
-    ));
-    ok_text(text).with_metadata(json!({
-        "status": "running",
-        "shellID": session.id,
-    }))
+    session.id, session.id
+  ));
+  ok_text(text).with_metadata(json!({
+      "status": "running",
+      "shellID": session.id,
+  }))
 }
 
 /// Register the durable row and cancellation hook for a shell that owns the
 /// background handoff. The callback stops the same session; no second
 /// execution registry is created.
 fn register_shell_job(
-    jobs: &Jobs,
-    session: &Arc<sessions::ShellSession>,
-    session_id: &str,
-    command: &str,
-    directory: &str,
+  jobs: &Jobs,
+  session: &Arc<sessions::ShellSession>,
+  session_id: &str,
+  command: &str,
+  directory: &str,
 ) -> crate::jobs::JobGeneration {
-    let generation = jobs.register_running_at(
-        &session.id,
-        session_id,
-        "shell",
-        command,
-        Some(json!({
-            "shellID": session.id.clone(),
-            "command": command,
-        })),
-        Some(directory.to_owned()),
-    );
-    let shell = Arc::clone(session);
-    jobs.register_cancel(
-        &session.id,
-        Arc::new(move || {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let shell = Arc::clone(&shell);
-                handle.spawn(async move { shell.stop(true).await });
-                true
-            } else {
-                false
-            }
-        }),
-    );
-    generation
+  let generation = jobs.register_running_at(
+    &session.id,
+    session_id,
+    "shell",
+    command,
+    Some(json!({
+        "shellID": session.id.clone(),
+        "command": command,
+    })),
+    Some(directory.to_owned()),
+  );
+  let shell = Arc::clone(session);
+  jobs.register_cancel(
+    &session.id,
+    Arc::new(move || {
+      if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let shell = Arc::clone(&shell);
+        handle.spawn(async move { shell.stop(true).await });
+        true
+      } else {
+        false
+      }
+    }),
+  );
+  generation
 }
 
 /// The `running` response of a run handed back to the background (upstream
 /// `backgroundResult`).
 fn background_result(session_id: &str) -> ToolOutput {
-    let text = format!(
-        "Command moved to the background (shell ID: {session_id}).\n{BACKGROUND_INSTRUCTION}"
-    );
-    ok_text(text).with_metadata(json!({
-        "status": "running",
-        "shellID": session_id,
-    }))
+  let text = format!("Command moved to the background (shell ID: {session_id}).\n{BACKGROUND_INSTRUCTION}");
+  ok_text(text).with_metadata(json!({
+      "status": "running",
+      "shellID": session_id,
+  }))
 }
 
 /// The `interact` reply for a running session whose completion is delivered
 /// automatically: the same no-poll guidance as a background hand-back.
 fn still_running_notice(session_id: &str) -> String {
-    format!(
-        "\n\nstatus: running (shell ID: {session_id}).\n{BACKGROUND_INSTRUCTION} \
+  format!(
+    "\n\nstatus: running (shell ID: {session_id}).\n{BACKGROUND_INSTRUCTION} \
          To terminate it, call shell with action=\"stop\" and session_id={session_id}."
-    )
+  )
 }
 
 /// The model-facing text for a settled session.
-fn settled_output(
-    session_id: &str,
-    timeout_ms: u64,
-    text: &str,
-    exit: sessions::Exit,
-) -> ToolOutput {
-    let (text, truncated, total_lines, shown_lines) = truncate_output(text);
-    let notice = match exit.status {
-        Some(sessions::Status::Timeout) => Some("Timed out before completion".to_owned()),
-        _ => exit_notice_parts(exit.code, exit.signal),
-    };
-    let mut output = if text.is_empty() {
-        "(no output)".to_owned()
-    } else {
-        text
-    };
-    if truncated {
-        output.push_str(&format!(
-            "\n\n[showing lines {}-{} of {total_lines}; full output is paged through \
+fn settled_output(session_id: &str, timeout_ms: u64, text: &str, exit: sessions::Exit) -> ToolOutput {
+  let (text, truncated, total_lines, shown_lines) = truncate_output(text);
+  let notice = match exit.status {
+    Some(sessions::Status::Timeout) => Some("Timed out before completion".to_owned()),
+    _ => exit_notice_parts(exit.code, exit.signal),
+  };
+  let mut output = if text.is_empty() { "(no output)".to_owned() } else { text };
+  if truncated {
+    output.push_str(&format!(
+      "\n\n[showing lines {}-{} of {total_lines}; full output is paged through \
              GET /api/shell/{session_id}/output]",
-            total_lines - shown_lines + 1,
-            total_lines,
-        ));
-    }
-    if notice.as_deref() == Some("Timed out before completion") {
-        output.push_str(&format!(
-            "\n\nCommand exceeded timeout of {timeout_ms} ms. Retry with a larger timeout if the \
+      total_lines - shown_lines + 1,
+      total_lines,
+    ));
+  }
+  if notice.as_deref() == Some("Timed out before completion") {
+    output.push_str(&format!(
+      "\n\nCommand exceeded timeout of {timeout_ms} ms. Retry with a larger timeout if the \
              command is expected to take longer."
-        ));
-    }
-    let mut messages: Vec<String> = vec![output];
-    if let Some(notice) = notice {
-        messages.push(notice);
-    }
-    ok_text(messages.join("\n\n"))
+    ));
+  }
+  let mut messages: Vec<String> = vec![output];
+  if let Some(notice) = notice {
+    messages.push(notice);
+  }
+  ok_text(messages.join("\n\n"))
 }
 
 /// Observe an owned session.
 async fn interact(tool: &ShellTool, input: &Value) -> ToolOutput {
-    let Some(session_id) = input.get("session_id").and_then(Value::as_str) else {
-        return super::invalid_arguments(
-            "shell",
-            &[(
-                "session_id",
-                "Missing required field for action=interact".to_owned(),
-            )],
-            input,
-        );
-    };
-    let Some(session) = tool.sessions.get(session_id) else {
-        return fail(format!("Unknown shell session: {session_id}"));
-    };
-    let yield_time_ms = match optional_nonneg_int("shell", input, "yield_time_ms") {
-        Ok(value) => value.unwrap_or(DEFAULT_INTERACT_YIELD_MS),
-        Err(output) => return output,
-    };
-    let cursor = match optional_nonneg_int("shell", input, "cursor") {
-        Ok(value) => value.unwrap_or(0),
-        Err(output) => return output,
-    };
-    // Wait for output to change (or for the process to settle) rather than
-    // sleeping a fixed poll interval.
-    let deadline = Duration::from_millis(yield_time_ms);
-    if session.settled() {
-        // Nothing to wait for; report what is already buffered.
-    } else {
-        tokio::select! {
-            () = session.wait_change(deadline) => {}
-            _ = session.wait_settled(deadline) => {}
-        }
+  let Some(session_id) = input.get("session_id").and_then(Value::as_str) else {
+    return super::invalid_arguments("shell", &[("session_id", "Missing required field for action=interact".to_owned())], input);
+  };
+  let Some(session) = tool.sessions.get(session_id) else {
+    return fail(format!("Unknown shell session: {session_id}"));
+  };
+  let yield_time_ms = match optional_nonneg_int("shell", input, "yield_time_ms") {
+    Ok(value) => value.unwrap_or(DEFAULT_INTERACT_YIELD_MS),
+    Err(output) => return output,
+  };
+  let cursor = match optional_nonneg_int("shell", input, "cursor") {
+    Ok(value) => value.unwrap_or(0),
+    Err(output) => return output,
+  };
+  // Wait for output to change (or for the process to settle) rather than
+  // sleeping a fixed poll interval.
+  let deadline = Duration::from_millis(yield_time_ms);
+  if session.settled() {
+    // Nothing to wait for; report what is already buffered.
+  } else {
+    tokio::select! {
+        () = session.wait_change(deadline) => {}
+        _ = session.wait_settled(deadline) => {}
     }
-    let (page, exit) = session.poll(cursor, usize::MAX);
-    let settled = exit
-        .status
-        .is_some_and(|status| status != sessions::Status::Running);
-    let tail = truncate_for_model(&page.output);
-    let mut text = if tail.is_empty() {
-        "(no new output)".to_owned()
-    } else {
-        tail
-    };
-    if settled {
-        if let Some(notice) = exit_notice_parts(exit.code, exit.signal) {
-            text.push_str(&format!("\n\n{notice}"));
-        }
-    } else if session.notifies_on_completion() {
-        // The completion is delivered automatically, so this reply must not
-        // invite another observe; the output above stays available.
-        text.push_str(&still_running_notice(session_id));
-    } else {
-        text.push_str(&format!(
-            "\n\nCommand is still running as shell session {session_id}. Interact again to \
+  }
+  let (page, exit) = session.poll(cursor, usize::MAX);
+  let settled = exit.status.is_some_and(|status| status != sessions::Status::Running);
+  let tail = truncate_for_model(&page.output);
+  let mut text = if tail.is_empty() { "(no new output)".to_owned() } else { tail };
+  if settled {
+    if let Some(notice) = exit_notice_parts(exit.code, exit.signal) {
+      text.push_str(&format!("\n\n{notice}"));
+    }
+  } else if session.notifies_on_completion() {
+    // The completion is delivered automatically, so this reply must not
+    // invite another observe; the output above stays available.
+    text.push_str(&still_running_notice(session_id));
+  } else {
+    text.push_str(&format!(
+      "\n\nCommand is still running as shell session {session_id}. Interact again to \
              observe, or stop it with action=\"stop\"."
-        ));
-    }
-    ok_text(text).with_metadata(json!({
-        "status": if settled { "completed" } else { "running" },
-        "shellID": session.id,
-        "cursor": page.cursor,
-        "truncated": page.truncated,
-    }))
+    ));
+  }
+  ok_text(text).with_metadata(json!({
+      "status": if settled { "completed" } else { "running" },
+      "shellID": session.id,
+      "cursor": page.cursor,
+      "truncated": page.truncated,
+  }))
 }
 
 /// Terminate an owned session.
 async fn stop(tool: &ShellTool, input: &Value) -> ToolOutput {
-    let Some(session_id) = input.get("session_id").and_then(Value::as_str) else {
-        return super::invalid_arguments(
-            "shell",
-            &[(
-                "session_id",
-                "Missing required field for action=stop".to_owned(),
-            )],
-            input,
-        );
-    };
-    let Some(session) = tool.sessions.get(session_id) else {
-        return fail(format!("Unknown shell session: {session_id}"));
-    };
-    let force = match optional_bool("shell", input, "force") {
-        Ok(value) => value.unwrap_or(false),
-        Err(output) => return output,
-    };
-    session.stop(force).await;
-    ok_text(format!("Stopped shell session {session_id}.")).with_metadata(json!({
-        "status": "completed",
-        "shellID": session.id,
-    }))
+  let Some(session_id) = input.get("session_id").and_then(Value::as_str) else {
+    return super::invalid_arguments("shell", &[("session_id", "Missing required field for action=stop".to_owned())], input);
+  };
+  let Some(session) = tool.sessions.get(session_id) else {
+    return fail(format!("Unknown shell session: {session_id}"));
+  };
+  let force = match optional_bool("shell", input, "force") {
+    Ok(value) => value.unwrap_or(false),
+    Err(output) => return output,
+  };
+  session.stop(force).await;
+  ok_text(format!("Stopped shell session {session_id}.")).with_metadata(json!({
+      "status": "completed",
+      "shellID": session.id,
+  }))
 }
 
 /// Upstream `notice` (shell/result.ts), from the recorded exit instead of a
 /// live `ExitStatus` (the watcher owns the child).
 pub(crate) fn exit_notice_parts(code: Option<i32>, signal: Option<i32>) -> Option<String> {
-    if let Some(signal) = signal.and_then(signal_name_of) {
-        return Some(format!("Killed by {signal}"));
-    }
-    match code {
-        Some(0) | None => None,
-        Some(code) => Some(format!("Exited with code {code}")),
-    }
+  if let Some(signal) = signal.and_then(signal_name_of) {
+    return Some(format!("Killed by {signal}"));
+  }
+  match code {
+    Some(0) | None => None,
+    Some(code) => Some(format!("Exited with code {code}")),
+  }
 }
 
 pub(crate) fn signal_name_of(signal: i32) -> Option<&'static str> {
-    Some(match signal {
-        2 => "SIGINT",
-        6 => "SIGABRT",
-        9 => "SIGKILL",
-        11 => "SIGSEGV",
-        13 => "SIGPIPE",
-        15 => "SIGTERM",
-        _ => return None,
-    })
+  Some(match signal {
+    2 => "SIGINT",
+    6 => "SIGABRT",
+    9 => "SIGKILL",
+    11 => "SIGSEGV",
+    13 => "SIGPIPE",
+    15 => "SIGTERM",
+    _ => return None,
+  })
 }
 
 /// The tail the model reads from a session's capture: the same byte and line
 /// caps as a one-shot result, so a chatty server cannot flood the context.
 fn truncate_for_model(raw: &str) -> String {
-    truncate_output(raw).0
+  truncate_output(raw).0
 }
 
 /// Upstream capture truncation (shell.ts `result`): the last `MAX_BYTES` of
@@ -738,28 +627,24 @@ fn truncate_for_model(raw: &str) -> String {
 /// +1 when the page doesn't end with a newline), and the number of shown
 /// lines (page-relative, capped at `MAX_LINES`).
 pub(crate) fn truncate_output(raw: &str) -> (String, bool, usize, usize) {
-    let bytes = raw.as_bytes();
-    let page = if bytes.len() > MAX_BYTES {
-        let mut start = bytes.len() - MAX_BYTES;
-        while start > 0 && !raw.is_char_boundary(start) {
-            start -= 1;
-        }
-        &raw[start..]
-    } else {
-        raw
-    };
-    let truncated_bytes = bytes.len() > MAX_BYTES;
-    let mut lines: Vec<&str> = page.split('\n').collect();
-    if page.ends_with('\n') {
-        lines.pop();
+  let bytes = raw.as_bytes();
+  let page = if bytes.len() > MAX_BYTES {
+    let mut start = bytes.len() - MAX_BYTES;
+    while start > 0 && !raw.is_char_boundary(start) {
+      start -= 1;
     }
-    let truncated = truncated_bytes || lines.len() > MAX_LINES;
-    let total = raw.matches('\n').count() + usize::from(!page.ends_with('\n'));
-    let shown = lines.len().min(MAX_LINES);
-    let text = if lines.len() > MAX_LINES {
-        lines[lines.len() - MAX_LINES..].join("\n")
-    } else {
-        page.to_owned()
-    };
-    (text, truncated, total, shown)
+    &raw[start..]
+  } else {
+    raw
+  };
+  let truncated_bytes = bytes.len() > MAX_BYTES;
+  let mut lines: Vec<&str> = page.split('\n').collect();
+  if page.ends_with('\n') {
+    lines.pop();
+  }
+  let truncated = truncated_bytes || lines.len() > MAX_LINES;
+  let total = raw.matches('\n').count() + usize::from(!page.ends_with('\n'));
+  let shown = lines.len().min(MAX_LINES);
+  let text = if lines.len() > MAX_LINES { lines[lines.len() - MAX_LINES..].join("\n") } else { page.to_owned() };
+  (text, truncated, total, shown)
 }

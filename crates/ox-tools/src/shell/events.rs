@@ -18,17 +18,17 @@ use super::sessions::{Notice, ShellSessions};
 /// `shell.deleted { id }`.
 #[must_use]
 pub fn frame(notice: Notice) -> (&'static str, Value) {
-    match notice {
-        Notice::Created(info) => ("shell.created", json!({ "info": info })),
-        Notice::Exited { id, exit, status } => {
-            let mut data = json!({ "id": id, "status": status });
-            if let Some(code) = exit {
-                data["exit"] = json!(code);
-            }
-            ("shell.exited", data)
-        }
-        Notice::Deleted { id } => ("shell.deleted", json!({ "id": id })),
+  match notice {
+    Notice::Created(info) => ("shell.created", json!({ "info": info })),
+    Notice::Exited { id, exit, status } => {
+      let mut data = json!({ "id": id, "status": status });
+      if let Some(code) = exit {
+        data["exit"] = json!(code);
+      }
+      ("shell.exited", data)
     }
+    Notice::Deleted { id } => ("shell.deleted", json!({ "id": id })),
+  }
 }
 
 /// Publish the shared table's notices on `bus`, stamped with the owning
@@ -36,8 +36,8 @@ pub fn frame(notice: Notice) -> (&'static str, Value) {
 /// The composition root calls this once per boot; a later call replaces the
 /// bus, as [`crate::form::init`] does.
 pub fn init(sessions: &ShellSessions, bus: EventBus) {
-    sessions.set_observer(std::sync::Arc::new(move |directory, notice| {
-        let (kind, data) = frame(notice);
-        bus.broadcast_ephemeral(kind, data, Some(directory));
-    }));
+  sessions.set_observer(std::sync::Arc::new(move |directory, notice| {
+    let (kind, data) = frame(notice);
+    bus.broadcast_ephemeral(kind, data, Some(directory));
+  }));
 }
