@@ -2,7 +2,7 @@
 
 #![cfg(unix)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +12,7 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::InitializeResponse;
 use ox_acp_client::{AcpHub, TurnLease};
 use ox_llm::config::AcpProviderConfig;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn temp_dir(label: &str) -> PathBuf {
   static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -412,6 +412,215 @@ async fn force_shutdown_does_not_block_on_active_turn_lease_in_drain() {
     .await
     .expect("drain_and_shutdown must finish once lease drops")
     .expect("drain task must not panic");
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn fake_codex_config(
+  pid_file: &Path,
+  rpc_log: Option<&Path>,
+  models_result: &Value,
+  thread_start_result: Option<&Value>,
+) -> AcpProviderConfig {
+  let init_result = serde_json::to_string(&json!({
+    "userAgent": "codex-fake/1.0",
+    "codexHome": "/tmp",
+    "platformFamily": "unix",
+    "platformOs": "macos",
+  }))
+  .expect("serialize fake codex initialize result");
+  let models_json = serde_json::to_string(models_result).expect("serialize fake codex model/list result");
+  let thread_start_json =
+    thread_start_result.map(|value| serde_json::to_string(value).expect("serialize fake codex thread/start result")).unwrap_or_default();
+  let script = r#"
+printf '%s\n' "$$" > "$PID_FILE.tmp" && mv "$PID_FILE.tmp" "$PID_FILE"
+while IFS= read -r line; do
+  if [ -n "${RPC_LOG:-}" ]; then
+    printf '%s\n' "$line" >> "$RPC_LOG"
+  fi
+  method=$(printf '%s' "$line" | sed -nE 's/.*"method"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p')
+  id=$(printf '%s' "$line" | sed -nE 's/.*"id"[[:space:]]*:[[:space:]]*("[^"]*"|[0-9]+).*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$INIT_RESULT"
+      ;;
+    initialized)
+      ;;
+    model/list)
+      printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$MODELS_RESULT"
+      ;;
+    thread/start)
+      printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$THREAD_START_RESULT"
+      ;;
+    thread/unsubscribe)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"status":"unsubscribed"}}\n' "$id"
+      ;;
+    *)
+      if [ -n "$id" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#;
+  let mut env = serde_json::Map::new();
+  env.insert("PID_FILE".to_owned(), json!(pid_file.display().to_string()));
+  env.insert("INIT_RESULT".to_owned(), json!(init_result));
+  env.insert("MODELS_RESULT".to_owned(), json!(models_json));
+  if !thread_start_json.is_empty() {
+    env.insert("THREAD_START_RESULT".to_owned(), json!(thread_start_json));
+  }
+  if let Some(log_path) = rpc_log {
+    env.insert("RPC_LOG".to_owned(), json!(log_path.display().to_string()));
+  }
+  serde_json::from_value(json!({
+      "command": ["/bin/sh", "-c", script],
+      "process_mode": "shared",
+      "environment": env,
+      "timeout": {
+          "startup": 5000,
+          "request": 5000,
+      }
+  }))
+  .expect("deserialize fake codex AcpProviderConfig")
+}
+
+#[tokio::test]
+async fn codex_crash_marks_connection_dead_and_hub_respawns() {
+  let dir = temp_dir("codex-crash-respawn");
+  let pid_file = dir.join("codex.pid");
+  let models_result = json!({
+    "data": [
+      {
+        "id": "gpt-5-codex",
+        "displayName": "GPT-5 Codex",
+        "isDefault": true,
+        "defaultReasoningEffort": "medium",
+        "supportedReasoningEfforts": [
+          { "reasoningEffort": "medium" }
+        ]
+      }
+    ],
+    "nextCursor": null
+  });
+
+  let mut configs = BTreeMap::new();
+  configs.insert("codex".to_owned(), fake_codex_config(&pid_file, None, &models_result, None));
+  let codex_providers = BTreeSet::from(["codex".to_owned()]);
+
+  let hub = AcpHub::new_with_codex(dir.clone(), configs, codex_providers, None);
+  let conn1 = hub.connect("codex", "sess-1").await.expect("connect first codex child");
+  assert!(conn1.is_alive(), "first codex connection must be alive");
+  let pid1 = read_pid(&pid_file);
+  assert!(pid_exists(pid1), "first codex child pid {pid1} must be running");
+
+  let kill_status = Command::new("kill")
+    .args(["-9", &pid1.to_string()])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status()
+    .expect("invoke kill -9 on codex child");
+  assert!(kill_status.success(), "kill -9 on codex child pid {pid1} must succeed");
+
+  assert!(wait_until(Duration::from_secs(5), || !conn1.is_alive()).await, "codex connection must report dead after child crash");
+
+  let conn2 = hub.connect("codex", "sess-2").await.expect("hub must respawn codex child after crash");
+  assert!(conn2.is_alive(), "respawned codex connection must be alive");
+  let pid2 = read_pid(&pid_file);
+  assert_ne!(pid2, pid1, "respawned codex child must have a new PID");
+  assert!(pid_exists(pid2), "respawned codex child pid {pid2} must be running");
+
+  drop(conn1);
+  drop(conn2);
+  tokio::time::timeout(Duration::from_secs(5), hub.shutdown()).await.expect("hub.shutdown must complete promptly after codex respawn");
+  assert!(!pid_exists(pid2), "respawned codex child pid {pid2} must be reaped after shutdown");
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn codex_probe_provider_models_discovers_per_model_efforts_and_unsubscribes_thread() {
+  let dir = temp_dir("codex-probe-models");
+  let pid_file = dir.join("codex.pid");
+  let rpc_log = dir.join("rpc.log");
+  let models_result = json!({
+    "data": [
+      {
+        "id": "gpt-5-codex",
+        "displayName": "GPT-5 Codex",
+        "isDefault": true,
+        "defaultReasoningEffort": "low",
+        "supportedReasoningEfforts": [
+          { "reasoningEffort": "low" },
+          { "reasoningEffort": "high" }
+        ]
+      },
+      {
+        "id": "o4-mini-codex",
+        "displayName": "o4-mini Codex",
+        "isDefault": false,
+        "defaultReasoningEffort": "medium",
+        "supportedReasoningEfforts": [
+          { "reasoningEffort": "medium" }
+        ]
+      },
+      {
+        "id": "gpt-4.1-mini",
+        "displayName": "GPT-4.1 Mini",
+        "isDefault": false,
+        "supportedReasoningEfforts": []
+      }
+    ],
+    "nextCursor": null
+  });
+  let thread_start_result = json!({
+    "thread": { "id": "thr-probe-1" },
+    "model": "gpt-5-codex",
+    "reasoningEffort": "low"
+  });
+
+  let mut configs = BTreeMap::new();
+  configs.insert("codex".to_owned(), fake_codex_config(&pid_file, Some(&rpc_log), &models_result, Some(&thread_start_result)));
+  let codex_providers = BTreeSet::from(["codex".to_owned()]);
+
+  let hub = AcpHub::new_with_codex(dir.clone(), configs, codex_providers, None);
+  let models = hub.probe_provider_models("codex").await.expect("probe codex models");
+
+  assert_eq!(models.len(), 3, "expected all 3 models from model/list, got {models:?}");
+
+  let by_id: BTreeMap<&str, (bool, Vec<&str>)> = models
+    .iter()
+    .map(|entry| {
+      let levels: Vec<&str> = entry.supported_reasoning_levels.iter().map(|level| level.effort.as_str()).collect();
+      (entry.id.as_str(), (entry.reasoning, levels))
+    })
+    .collect();
+  assert_eq!(by_id.get("gpt-5-codex"), Some(&(true, vec!["low", "high"])), "default model must carry its own supported efforts");
+  assert_eq!(by_id.get("o4-mini-codex"), Some(&(true, vec!["medium"])), "non-default reasoning model must carry its own supported efforts");
+  assert_eq!(by_id.get("gpt-4.1-mini"), Some(&(false, Vec::new())), "non-reasoning model must have empty supported efforts");
+
+  let discovered = hub.discovered_config("codex").expect("discovered config must be recorded for codex");
+  assert!(discovered.per_model_reasoning_known, "per_model_reasoning_known must be true for codex discovery");
+
+  let unsubscribed = wait_until(Duration::from_secs(5), || {
+    let Ok(contents) = std::fs::read_to_string(&rpc_log) else {
+      return false;
+    };
+    contents.lines().any(|line| {
+      serde_json::from_str::<Value>(line).is_ok_and(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("thread/unsubscribe")
+          && msg.pointer("/params/threadId").and_then(Value::as_str) == Some("thr-probe-1")
+      })
+    })
+  })
+  .await;
+  assert!(unsubscribed, "fake codex subprocess must receive thread/unsubscribe for thr-probe-1");
+
+  let pid = read_pid(&pid_file);
+  assert!(pid_exists(pid), "shared codex child pid {pid} should be running before shutdown");
+
+  tokio::time::timeout(Duration::from_secs(5), hub.shutdown()).await.expect("hub.shutdown must complete promptly after codex probe");
+  assert!(!pid_exists(pid), "codex child pid {pid} must be reaped after shutdown");
 
   let _ = std::fs::remove_dir_all(&dir);
 }

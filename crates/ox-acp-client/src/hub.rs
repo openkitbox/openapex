@@ -536,7 +536,7 @@ async fn spawn_and_handshake(
 
   let startup_timeout = Duration::from_millis(cfg.timeout.startup);
   let connection = match if codex {
-    crate::codex::spawn_connection(provider.to_owned(), stdin, stdout, cfg, cfg.permission_mode, permission_handler, startup_timeout).await
+    crate::codex::spawn_connection(provider.to_owned(), stdin, stdout, cfg, permission_handler, startup_timeout).await
   } else {
     AcpConnection::connect(provider.to_owned(), stdin, stdout, cfg.permission_mode, permission_handler, startup_timeout).await
   } {
